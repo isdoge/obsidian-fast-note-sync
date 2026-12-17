@@ -37,12 +37,10 @@ function loadTs(relPath, extra = {}) {
 for (const localeFile of ["zh-CN.ts", "zh-TW.ts", "en.ts", "ja.ts", "ko.ts"]) {
   const mod = loadTs(`src/i18n/locales/${localeFile}`);
   const dict = mod.default;
-  assert.equal(
-    typeof dict["ui.version.upgrade_container_hint"],
-    "string",
-    `${localeFile} must define ui.version.upgrade_container_hint`
-  );
-  assert.ok(dict["ui.version.upgrade_container_hint"].trim().length > 0);
+  for (const key of ["ui.version.upgrade_container_hint", "ui.version.upgrade_container_note"]) {
+    assert.equal(typeof dict[key], "string", `${localeFile} must define ${key}`);
+    assert.ok(dict[key].trim().length > 0);
+  }
 }
 
 // ── 2. HttpApiService: Lang header + /api/admin/check + /api/admin/upgrade ───
@@ -88,13 +86,20 @@ const {
   SERVER_CODE_UPGRADE_IN_CONTAINER,
 } = apiMod;
 
-assert.deepEqual({ ...parseAdminCheckStatus(200, { code: 1, data: { isAdmin: true, inContainer: true } }) }, {
+assert.deepEqual({ ...parseAdminCheckStatus(200, { code: 1, data: { isAdmin: true, inContainer: true, upgradeDisabled: false } }) }, {
   isAdmin: true,
   inContainer: true,
+  upgradeDisabled: false,
+});
+assert.deepEqual({ ...parseAdminCheckStatus(200, { code: 1, data: { isAdmin: true, inContainer: true, upgradeDisabled: true } }) }, {
+  isAdmin: true,
+  inContainer: true,
+  upgradeDisabled: true,
 });
 assert.deepEqual({ ...parseAdminCheckStatus(200, { code: 1, data: { isAdmin: true } }) }, {
   isAdmin: true,
   inContainer: undefined,
+  upgradeDisabled: undefined,
 });
 assert.deepEqual({ ...parseAdminCheckStatus(403, null) }, { isAdmin: false });
 
@@ -223,10 +228,12 @@ function makePluginHarness(upgradeImpl) {
   );
   assert.deepEqual(events, ["api:adminUpgrade:latest"]);
   assert.equal(mgr.isServerInContainer(), true);
+  assert.equal(mgr.isServerUpgradeDisabled(), true);
 
-  // Changing serverVersion invalidates the cached container flag until re-probed
+  // Changing serverVersion invalidates the cached container flags until re-probed
   meta.set("serverVersion", "3.9.5");
   assert.equal(mgr.isServerInContainer(), false);
+  assert.equal(mgr.isServerUpgradeDisabled(), false);
 }
 
 // 3b. Generic failure (e.g. 541 upgrade in progress): must NOT disconnect WebSocket

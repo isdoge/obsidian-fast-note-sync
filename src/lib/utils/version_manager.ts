@@ -25,6 +25,8 @@ export class ServerUpgradeInContainerError extends Error {
 export class VersionManager {
     private serverContainerScope: string | null = null;
     private serverInContainerFlag = false;
+    private serverUpgradeDisabledScope: string | null = null;
+    private serverUpgradeDisabledFlag = false;
 
     constructor(private plugin: FastSync) {
         // 在实例化时立即对版本进行校验与清洗，确保插件升级重载后红点能第一时间消除
@@ -50,6 +52,21 @@ export class VersionManager {
     public setServerInContainer(inContainer: boolean): void {
         this.serverContainerScope = this.getServerContainerScope();
         this.serverInContainerFlag = inContainer;
+    }
+
+    /**
+     * 当前连接的服务端是否已禁用原地升级（例如显式关闭 container-in-place-upgrade 或旧版返回 540）
+     */
+    public isServerUpgradeDisabled(): boolean {
+        return this.serverUpgradeDisabledScope === this.getServerContainerScope() && this.serverUpgradeDisabledFlag;
+    }
+
+    /**
+     * 记录当前连接的服务端原地升级禁用标记（随服务端地址或版本变化自动失效）
+     */
+    public setServerUpgradeDisabled(disabled: boolean): void {
+        this.serverUpgradeDisabledScope = this.getServerContainerScope();
+        this.serverUpgradeDisabledFlag = disabled;
     }
 
     /**
@@ -339,6 +356,7 @@ export class VersionManager {
         if (!result.ok) {
             if (result.inContainer) {
                 this.setServerInContainer(true);
+                this.setServerUpgradeDisabled(true);
                 throw new ServerUpgradeInContainerError(result.message || $("ui.version.upgrade_container_hint"));
             }
             throw new Error(result.message || $("ui.version.upgrade_fail"));

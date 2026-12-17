@@ -2640,7 +2640,10 @@ body .suggestion-container {
   margin-top: 20px;
   padding-top: 20px;
   display: flex;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
+  gap: 10px;
   border-top: 1px dashed var(--background-modifier-border);
 }
 
@@ -2677,6 +2680,14 @@ body .suggestion-container {
 .fns-upgrade-container-hint .fns-upgrade-container-hint-icon {
   flex-shrink: 0;
   color: var(--interactive-accent);
+}
+
+.fns-upgrade-container-note {
+  max-width: 520px;
+  color: var(--text-muted);
+  font-size: 0.85em;
+  line-height: 1.5;
+  text-align: center;
 }
 
 .fns-version-uptodate {
