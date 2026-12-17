@@ -2662,6 +2662,23 @@ body .suggestion-container {
   animation: rotate 1.5s linear infinite;
 }
 
+.fns-upgrade-container-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: 0.9em;
+  line-height: 1.5;
+}
+.fns-upgrade-container-hint .fns-upgrade-container-hint-icon {
+  flex-shrink: 0;
+  color: var(--interactive-accent);
+}
+
 .fns-version-uptodate {
   display: flex;
   align-items: center;
@@ -3367,6 +3384,27 @@ body .suggestion-container {
 .fns-status-bar-item {
   display: flex;
   align-items: center;
+}
+
+/* Read-only / manual mode indicator / 只读·手动同步模式指示 */
+.fns-status-bar-mode-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: var(--cursor-link);
+}
+
+.fns-status-bar-mode-item.fns-hidden {
+  display: none;
+}
+
+.fns-status-bar-mode-icon {
+  display: flex;
+  align-items: center;
+}
+
+.fns-status-bar-mode-text {
+  font-size: 11px;
 }
 
 .fns-phase-label {

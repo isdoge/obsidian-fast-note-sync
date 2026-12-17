@@ -332,6 +332,7 @@ export default {
   "ui.version.upgrade_success": "升級成功並已重新連線",
   "ui.version.upgrade_plugin_success": "外掛升級並重新載入成功",
   "ui.version.upgrade_fail": "升級請求失敗",
+  "ui.version.upgrade_container_hint": "伺服器執行於容器中，不支援原地升級；請拉取新映像檔並重建容器完成更新。",
   "ui.version.plugin_changelog": "外掛更新日誌",
   "ui.version.server_changelog": "伺服器更新日誌",
   "ui.version.upgrading_plugin": "正在升級外掛...",

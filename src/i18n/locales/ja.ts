@@ -332,6 +332,7 @@ export default {
   "ui.version.upgrade_success": "アップグレードに成功し、再接続しました",
   "ui.version.upgrade_plugin_success": "プラグインのアップグレードと再読み込みに成功しました",
   "ui.version.upgrade_fail": "アップグレードリクエストに失敗しました",
+  "ui.version.upgrade_container_hint": "サーバーはコンテナ内で動作しているため、その場でのアップグレードはできません。新しいイメージを取得してコンテナを再作成してください。",
   "ui.version.plugin_changelog": "プラグインの更新履歴",
   "ui.version.server_changelog": "サーバーの更新履歴",
   "ui.version.upgrading_plugin": "プラグインをアップグレード中...",

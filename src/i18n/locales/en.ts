@@ -332,6 +332,7 @@ export default {
   "ui.version.upgrade_success": "Upgrade successful and reconnected",
   "ui.version.upgrade_plugin_success": "Plugin upgraded and reloaded successfully",
   "ui.version.upgrade_fail": "Upgrade request failed",
+  "ui.version.upgrade_container_hint": "Server runs in a container and cannot be upgraded in place. Pull the new image and recreate the container to update.",
   "ui.version.plugin_changelog": "Plugin Changelog",
   "ui.version.server_changelog": "Server Changelog",
   "ui.version.upgrading_plugin": "Upgrading plugin...",

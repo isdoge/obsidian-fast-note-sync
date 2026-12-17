@@ -5,6 +5,7 @@ import * as React from "react";
 import type FastSync from "../main";
 import { dumpError } from "../lib/utils/helpers";
 import { showSyncNotice } from "../lib/utils/helpers";
+import { ServerUpgradeInContainerError } from "../lib/utils/version_manager";
 import { $ } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
 
@@ -63,6 +64,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
     const serverHistory = serverInfo.history;
 
     const [isAdmin, setIsAdmin] = React.useState(false);
+    const [inContainer, setInContainer] = React.useState(() => plugin.versionManager.isServerInContainer());
     const abortControllerRef = React.useRef<AbortController | null>(null);
     const isMounted = React.useRef(true);
 
@@ -79,11 +81,16 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
 
     React.useEffect(() => {
         if (type === 'server') {
-            void plugin.api.checkAdmin(abortControllerRef.current?.signal).then(res => {
-                if (isMounted.current) setIsAdmin(res);
+            void plugin.api.checkAdminStatus(abortControllerRef.current?.signal).then(res => {
+                if (!isMounted.current) return;
+                setIsAdmin(res.isAdmin);
+                if (typeof res.inContainer === "boolean") {
+                    plugin.versionManager.setServerInContainer(res.inContainer);
+                    setInContainer(res.inContainer);
+                }
             });
         }
-    }, [type, plugin.api]);
+    }, [type, plugin]);
 
     const handleUpgrade = async () => {
         setIsUpgrading(true);
@@ -94,8 +101,13 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
             
             if (isMounted.current) setUpgradeStatus("");
         } catch (e) {
-            dumpError("Upgrade server error:", e);
-            showSyncNotice($("ui.version.upgrade_fail") + ": " + (e instanceof Error ? e.message : String(e)));
+            if (e instanceof ServerUpgradeInContainerError) {
+                if (isMounted.current) setInContainer(true);
+                showSyncNotice(e.message);
+            } else {
+                dumpError("Upgrade server error:", e);
+                showSyncNotice($("ui.version.upgrade_fail") + ": " + (e instanceof Error ? e.message : String(e)));
+            }
         } finally {
             if (isMounted.current) setIsUpgrading(false);
         }
@@ -148,7 +160,8 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
                         isNew={serverIsNew}
                         changelog={serverNewChangelog || serverCurrentChangelog || serverBaseChangelog}
                         history={serverHistory}
-                        canUpgrade={serverIsNew && isAdmin}
+                        canUpgrade={serverIsNew && isAdmin && !inContainer}
+                        containerHint={serverIsNew && isAdmin && inContainer ? $("ui.version.upgrade_container_hint") : undefined}
                         onUpgrade={() => { void handleUpgrade(); }}
                         isUpgrading={isUpgrading}
                         status={upgradeStatus}
@@ -226,11 +239,11 @@ const ChangelogHistoryItem = ({
 };
 
 const VersionItem = ({
-    title, current, latest, isNew, changelog, history, canUpgrade, onUpgrade, isUpgrading, status, isPlugin, app
+    title, current, latest, isNew, changelog, history, canUpgrade, containerHint, onUpgrade, isUpgrading, status, isPlugin, app
 }: {
     title: string; current: string; latest: string; isNew: boolean; changelog?: string;
     history?: { version: string; changelogContent: string }[];
-    canUpgrade?: boolean; onUpgrade?: () => void; isUpgrading?: boolean; status?: string; isPlugin: boolean;
+    canUpgrade?: boolean; containerHint?: string; onUpgrade?: () => void; isUpgrading?: boolean; status?: string; isPlugin: boolean;
     app: App;
 }) => {
     const [firstHistoryOpen, setFirstHistoryOpen] = React.useState(false);
@@ -348,20 +361,27 @@ const VersionItem = ({
                 </div>
             )}
 
-            {canUpgrade && (
+            {(canUpgrade || containerHint) && (
                 <div className="fns-upgrade-actions">
-                    <button
-                        className={`fns-upgrade-btn ${isUpgrading ? 'is-loading' : 'mod-cta'}`}
-                        disabled={isUpgrading}
-                        onClick={onUpgrade}
-                    >
-                        <LucideIcon 
-                            icon={isUpgrading ? "refresh-cw" : "arrow-up-circle"} 
-                            size={16} 
-                            className={isUpgrading ? "is-spinning" : ""} 
-                        />
-                        {isUpgrading ? status : (isPlugin ? $("ui.version.upgrade_plugin") : $("ui.version.upgrade_server"))}
-                    </button>
+                    {containerHint ? (
+                        <div className="fns-upgrade-container-hint" role="status">
+                            <LucideIcon icon="info" size={16} className="fns-upgrade-container-hint-icon" />
+                            <span>{containerHint}</span>
+                        </div>
+                    ) : (
+                        <button
+                            className={`fns-upgrade-btn ${isUpgrading ? 'is-loading' : 'mod-cta'}`}
+                            disabled={isUpgrading}
+                            onClick={onUpgrade}
+                        >
+                            <LucideIcon
+                                icon={isUpgrading ? "refresh-cw" : "arrow-up-circle"}
+                                size={16}
+                                className={isUpgrading ? "is-spinning" : ""}
+                            />
+                            {isUpgrading ? status : (isPlugin ? $("ui.version.upgrade_plugin") : $("ui.version.upgrade_server"))}
+                        </button>
+                    )}
                 </div>
             )}
 

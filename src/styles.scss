@@ -3002,6 +3002,24 @@ body .suggestion-container {
   }
 }
 
+.fns-upgrade-container-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: 0.9em;
+  line-height: 1.5;
+
+  .fns-upgrade-container-hint-icon {
+    flex-shrink: 0;
+    color: var(--interactive-accent);
+  }
+}
+
 .fns-version-uptodate {
   display: flex;
   align-items: center;
