@@ -333,6 +333,7 @@ export default {
   "ui.version.upgrade_plugin_success": "플러그인 업그레이드 및 재로드 성공",
   "ui.version.upgrade_fail": "업그레이드 요청 실패",
   "ui.version.upgrade_container_hint": "서버가 컨테이너에서 실행 중이므로 제자리 업그레이드를 지원하지 않습니다. 새 이미지를 받아 컨테이너를 다시 생성하여 업데이트하세요.",
+  "ui.version.upgrade_container_note": "서버가 컨테이너에서 실행 중이며 바로 업그레이드할 수 있습니다. 추후 컨테이너를 다시 생성하기 전에 이전 버전으로 되돌아가지 않도록 이미지 태그도 함께 변경하세요.",
   "ui.version.plugin_changelog": "플러그인 업데이트 기록",
   "ui.version.server_changelog": "서버 업데이트 기록",
   "ui.version.upgrading_plugin": "플러그인 업그레이드 중...",

@@ -177,6 +177,8 @@ export interface AdminCheckStatus {
     isAdmin: boolean;
     /** 服务端明确返回布尔值时为 true/false；旧版服务端未返回该字段时为 undefined */
     inContainer?: boolean;
+    /** 服务端明确返回原地升级禁用标记时为 true/false；旧版未返回时为 undefined */
+    upgradeDisabled?: boolean;
 }
 
 /** 服务端原地升级请求结果 */
@@ -193,10 +195,11 @@ export function parseAdminCheckStatus(status: number, json: unknown): AdminCheck
     if (status !== 200 || !json || typeof json !== "object") {
         return { isAdmin: false };
     }
-    const res = json as ApiResponse<{ isAdmin?: unknown; inContainer?: unknown }>;
+    const res = json as ApiResponse<{ isAdmin?: unknown; inContainer?: unknown; upgradeDisabled?: unknown }>;
     const isAdmin = res.data?.isAdmin === true;
     const inContainer = typeof res.data?.inContainer === "boolean" ? res.data.inContainer : undefined;
-    return { isAdmin, inContainer };
+    const upgradeDisabled = typeof res.data?.upgradeDisabled === "boolean" ? res.data.upgradeDisabled : undefined;
+    return { isAdmin, inContainer, upgradeDisabled };
 }
 
 export function parseAdminUpgradeResult(status: number, json: unknown): AdminUpgradeResult {

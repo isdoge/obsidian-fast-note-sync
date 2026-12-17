@@ -65,6 +65,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
 
     const [isAdmin, setIsAdmin] = React.useState(false);
     const [inContainer, setInContainer] = React.useState(() => plugin.versionManager.isServerInContainer());
+    const [upgradeDisabled, setUpgradeDisabled] = React.useState(() => plugin.versionManager.isServerUpgradeDisabled());
     const abortControllerRef = React.useRef<AbortController | null>(null);
     const isMounted = React.useRef(true);
 
@@ -88,6 +89,10 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
                     plugin.versionManager.setServerInContainer(res.inContainer);
                     setInContainer(res.inContainer);
                 }
+                if (typeof res.upgradeDisabled === "boolean") {
+                    plugin.versionManager.setServerUpgradeDisabled(res.upgradeDisabled);
+                    setUpgradeDisabled(res.upgradeDisabled);
+                }
             });
         }
     }, [type, plugin]);
@@ -102,7 +107,10 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
             if (isMounted.current) setUpgradeStatus("");
         } catch (e) {
             if (e instanceof ServerUpgradeInContainerError) {
-                if (isMounted.current) setInContainer(true);
+                if (isMounted.current) {
+                    setInContainer(true);
+                    setUpgradeDisabled(true);
+                }
                 showSyncNotice(e.message);
             } else {
                 dumpError("Upgrade server error:", e);
@@ -160,8 +168,9 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
                         isNew={serverIsNew}
                         changelog={serverNewChangelog || serverCurrentChangelog || serverBaseChangelog}
                         history={serverHistory}
-                        canUpgrade={serverIsNew && isAdmin && !inContainer}
-                        containerHint={serverIsNew && isAdmin && inContainer ? $("ui.version.upgrade_container_hint") : undefined}
+                        canUpgrade={serverIsNew && isAdmin && !upgradeDisabled}
+                        containerHint={serverIsNew && isAdmin && upgradeDisabled ? $("ui.version.upgrade_container_hint") : undefined}
+                        containerNote={serverIsNew && isAdmin && inContainer && !upgradeDisabled ? $("ui.version.upgrade_container_note") : undefined}
                         onUpgrade={() => { void handleUpgrade(); }}
                         isUpgrading={isUpgrading}
                         status={upgradeStatus}
@@ -239,11 +248,11 @@ const ChangelogHistoryItem = ({
 };
 
 const VersionItem = ({
-    title, current, latest, isNew, changelog, history, canUpgrade, containerHint, onUpgrade, isUpgrading, status, isPlugin, app
+    title, current, latest, isNew, changelog, history, canUpgrade, containerHint, containerNote, onUpgrade, isUpgrading, status, isPlugin, app
 }: {
     title: string; current: string; latest: string; isNew: boolean; changelog?: string;
     history?: { version: string; changelogContent: string }[];
-    canUpgrade?: boolean; containerHint?: string; onUpgrade?: () => void; isUpgrading?: boolean; status?: string; isPlugin: boolean;
+    canUpgrade?: boolean; containerHint?: string; containerNote?: string; onUpgrade?: () => void; isUpgrading?: boolean; status?: string; isPlugin: boolean;
     app: App;
 }) => {
     const [firstHistoryOpen, setFirstHistoryOpen] = React.useState(false);
@@ -369,18 +378,25 @@ const VersionItem = ({
                             <span>{containerHint}</span>
                         </div>
                     ) : (
-                        <button
-                            className={`fns-upgrade-btn ${isUpgrading ? 'is-loading' : 'mod-cta'}`}
-                            disabled={isUpgrading}
-                            onClick={onUpgrade}
-                        >
-                            <LucideIcon
-                                icon={isUpgrading ? "refresh-cw" : "arrow-up-circle"}
-                                size={16}
-                                className={isUpgrading ? "is-spinning" : ""}
-                            />
-                            {isUpgrading ? status : (isPlugin ? $("ui.version.upgrade_plugin") : $("ui.version.upgrade_server"))}
-                        </button>
+                        <>
+                            <button
+                                className={`fns-upgrade-btn ${isUpgrading ? 'is-loading' : 'mod-cta'}`}
+                                disabled={isUpgrading}
+                                onClick={onUpgrade}
+                            >
+                                <LucideIcon
+                                    icon={isUpgrading ? "refresh-cw" : "arrow-up-circle"}
+                                    size={16}
+                                    className={isUpgrading ? "is-spinning" : ""}
+                                />
+                                {isUpgrading ? status : (isPlugin ? $("ui.version.upgrade_plugin") : $("ui.version.upgrade_server"))}
+                            </button>
+                            {containerNote && (
+                                <div className="fns-upgrade-container-note" role="note">
+                                    {containerNote}
+                                </div>
+                            )}
+                        </>
                     )}
                 </div>
             )}

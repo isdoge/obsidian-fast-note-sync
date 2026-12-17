@@ -332,6 +332,7 @@ export default {
   "ui.version.upgrade_plugin_success": "插件升级并重载成功",
   "ui.version.upgrade_fail": "升级请求失败",
   "ui.version.upgrade_container_hint": "服务端运行在容器中，不支持原地升级；请拉取新镜像并重建容器完成更新。",
+  "ui.version.upgrade_container_note": "当前服务端运行在容器中，可直接升级；以后重建容器前记得同步修改镜像版本号，以免退回旧版。",
   "ui.version.plugin_changelog": "插件更新日志",
   "ui.version.server_changelog": "服务端更新日志",
   "ui.version.upgrading_plugin": "正在升级插件...",
