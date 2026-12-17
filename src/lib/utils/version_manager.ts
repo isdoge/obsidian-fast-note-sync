@@ -8,12 +8,48 @@ import { $ } from "../../i18n/lang";
 
 
 /**
+ * 服务端运行在容器中、不支持原地升级的专用提示错误
+ */
+export class ServerUpgradeInContainerError extends Error {
+    public readonly inContainer = true;
+
+    constructor(message: string) {
+        super(message);
+        this.name = "ServerUpgradeInContainerError";
+    }
+}
+
+/**
  * 版本提示与自动升级管理器
  */
 export class VersionManager {
+    private serverContainerScope: string | null = null;
+    private serverInContainerFlag = false;
+
     constructor(private plugin: FastSync) {
         // 在实例化时立即对版本进行校验与清洗，确保插件升级重载后红点能第一时间消除
         this.validateAndRefreshTags();
+    }
+
+    private getServerContainerScope(): string {
+        const base = (this.plugin.runApi || this.plugin.settings?.api || "").replace(/\/+$/, "");
+        const ver = (this.plugin.localStorageManager.getMetadata("serverVersion") as string) || "";
+        return `${base}|${ver}`;
+    }
+
+    /**
+     * 当前连接的服务端是否已知运行在容器中
+     */
+    public isServerInContainer(): boolean {
+        return this.serverContainerScope === this.getServerContainerScope() && this.serverInContainerFlag;
+    }
+
+    /**
+     * 记录当前连接的服务端容器环境标记（随服务端地址或版本变化自动失效）
+     */
+    public setServerInContainer(inContainer: boolean): void {
+        this.serverContainerScope = this.getServerContainerScope();
+        this.serverInContainerFlag = inContainer;
     }
 
     /**
@@ -287,27 +323,29 @@ export class VersionManager {
     }
 
     /**
-     * 执行服务端升级核心逻辑 (请求升级、断连 WS、轮询 health 以重连)
+     * 执行服务端升级核心逻辑 (请求升级、服务端触发重启后断连 WS、轮询 health 以重连)
      */
     public async upgradeServer(onProgress: (status: string) => void, signal?: AbortSignal): Promise<void> {
         const plugin = this.plugin;
         onProgress($("ui.version.upgrading"));
 
-        // 1. 断开 WebSocket
-        plugin.websocket.unRegister();
-
-        // 2. 发起升级请求
+        // 1. 先发起升级请求；仅在服务端确认已触发重启后再断开 WebSocket，
+        // 避免容器部署拦截（540）或下载失败时无谓断连重连。
         const result = await plugin.api.adminUpgrade("latest");
         if (signal?.aborted) {
-            void plugin.websocket.register(); // 尝试恢复连接
             throw new Error("Upgrade aborted.");
         }
 
         if (!result.ok) {
-            void plugin.websocket.register(); // 尝试恢复连接
+            if (result.inContainer) {
+                this.setServerInContainer(true);
+                throw new ServerUpgradeInContainerError(result.message || $("ui.version.upgrade_container_hint"));
+            }
             throw new Error(result.message || $("ui.version.upgrade_fail"));
         }
 
+        // 2. 服务端已开始重启，断开当前 WebSocket 并接管重连轮询
+        plugin.websocket.unRegister();
         onProgress($("ui.version.waiting_server"));
 
         // 3. 递归轮询健康检查接口直到服务重启上线

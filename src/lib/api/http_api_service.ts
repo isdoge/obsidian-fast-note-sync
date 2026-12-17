@@ -172,6 +172,45 @@ export interface ApiResult<T = unknown> {
     data?: T;
 }
 
+/** 管理员权限及容器环境检查结果 */
+export interface AdminCheckStatus {
+    isAdmin: boolean;
+    /** 服务端明确返回布尔值时为 true/false；旧版服务端未返回该字段时为 undefined */
+    inContainer?: boolean;
+}
+
+/** 服务端原地升级请求结果 */
+export interface AdminUpgradeResult {
+    ok: boolean;
+    code?: number;
+    inContainer: boolean;
+    message?: string;
+}
+
+export const SERVER_CODE_UPGRADE_IN_CONTAINER = 540;
+
+export function parseAdminCheckStatus(status: number, json: unknown): AdminCheckStatus {
+    if (status !== 200 || !json || typeof json !== "object") {
+        return { isAdmin: false };
+    }
+    const res = json as ApiResponse<{ isAdmin?: unknown; inContainer?: unknown }>;
+    const isAdmin = res.data?.isAdmin === true;
+    const inContainer = typeof res.data?.inContainer === "boolean" ? res.data.inContainer : undefined;
+    return { isAdmin, inContainer };
+}
+
+export function parseAdminUpgradeResult(status: number, json: unknown): AdminUpgradeResult {
+    const res = (json && typeof json === "object" ? json : undefined) as ApiResponse | undefined;
+    const code = typeof res?.code === "number" ? res.code : undefined;
+    const ok = status === 200 && Boolean(code && code > 0 && code < 300);
+    return {
+        ok,
+        code,
+        inContainer: code === SERVER_CODE_UPGRADE_IN_CONTAINER,
+        message: typeof res?.message === "string" ? res.message : undefined,
+    };
+}
+
 /**
  * 判断请求 URL 是否与配置的 API 地址同源（协议 + 主机 + 端口）。
  * requestUrl 拿不到最终 URL，无法事后校验跳转，只能限定请求本身同源。
@@ -276,18 +315,35 @@ export class HttpApiService {
      * 服务端自动升级
      * 调用 /api/admin/upgrade
      */
-    async adminUpgrade(version: string = "latest"): Promise<{ ok: boolean; message?: string }> {
+    async adminUpgrade(version: string = "latest"): Promise<AdminUpgradeResult> {
         const endpoint = `/api/admin/upgrade?version=${version}`;
         try {
             const { status, json } = await this.request(endpoint, {
                 method: "GET"
             });
-            const res = json as ApiResponse | undefined;
-            // 失败时带回服务端说明（如容器内不支持原地升级、已有升级在进行）
-            return { ok: status === 200 && this.isSuccess(json), message: res?.message };
+            // 失败时带回服务端说明与错误码（如 540 容器内不支持原地升级、541 已有升级在进行）
+            return parseAdminUpgradeResult(status, json);
         } catch (e) {
             dumpError("adminUpgrade error:", e);
-            return { ok: false };
+            return { ok: false, inContainer: false };
+        }
+    }
+
+    /**
+     * 检查当前用户是否具有管理员权限及服务端是否运行在容器中
+     * GET /api/admin/check
+     */
+    async checkAdminStatus(signal?: AbortSignal): Promise<AdminCheckStatus> {
+        const endpoint = `/api/admin/check`;
+        try {
+            const { status, json } = await this.request(endpoint, {
+                method: "GET",
+                signal
+            });
+            return parseAdminCheckStatus(status, json);
+        } catch (e) {
+            dumpError("checkAdmin error:", e);
+            return { isAdmin: false };
         }
     }
 
@@ -296,19 +352,7 @@ export class HttpApiService {
      * GET /api/admin/check
      */
     async checkAdmin(signal?: AbortSignal): Promise<boolean> {
-        const endpoint = `/api/admin/check`;
-        try {
-            const { status, json } = await this.request(endpoint, {
-                method: "GET",
-                signal
-            });
-            // 根据用户提供的结构，isAdmin 位于 data 中
-            const res = json as ApiResponse<{ isAdmin: boolean }>;
-            return status === 200 && res.data?.isAdmin === true;
-        } catch (e) {
-            dumpError("checkAdmin error:", e);
-            return false;
-        }
+        return (await this.checkAdminStatus(signal)).isAdmin;
     }
 
     /**
@@ -336,8 +380,9 @@ export class HttpApiService {
         const base = (this.plugin.runApi || this.plugin.settings.api).replace(/\/+$/, "");
         const url = addRandomParam(base + endpoint);
 
-        // 默认 Header 标准化
+        // 默认 Header 标准化（默认附带当前界面语言，允许调用方通过 options.headers 覆盖）
         const headers: Record<string, string> = {
+            "Lang": getLocale() || "en",
             ...options.headers,
             "x-client": CLIENT_TYPE,
             "x-client-name": encodeURIComponent(this.plugin.getClientName()),
