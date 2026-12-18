@@ -216,7 +216,8 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
     const bodyInlined = conflict.serverContent !== "";
     let hasServerContent = false;
     let isBinary = false;
-    if (!conflict.serverDeleted && (kind === CONFLICT_KIND_NOTE || kind === CONFLICT_KIND_SETTING)) {
+    const missingNote = kind === CONFLICT_KIND_NOTE && conflict.reason === CONFLICT_REASON_SERVER_MISSING;
+    if (!missingNote && !conflict.serverDeleted && (kind === CONFLICT_KIND_NOTE || kind === CONFLICT_KIND_SETTING)) {
       if (bodyInlined) {
         if (kind === CONFLICT_KIND_SETTING) {
           const decoded = decodeConfigContent(conflict.serverContent);

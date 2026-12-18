@@ -634,6 +634,7 @@ export default {
   "ui.conflict.reason_local_deleted": "Deleted locally, modified remotely",
   "ui.conflict.reason_no_baseline": "No common baseline",
   "ui.conflict.reason_baseline_unverified": "Baseline cannot be verified",
+  "ui.conflict.accept_missing_note": "Use server state, back up and remove local note",
   "ui.conflict.reason_server_missing": "Missing on the server",
   "ui.conflict.reason_revision_changed": "Server revision changed",
   "ui.conflict.reason_unknown": "Unknown reason",

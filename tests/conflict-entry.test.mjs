@@ -195,4 +195,17 @@ function fixture(paths, file) {
   unifiedMeta = null;
 }
 
+
+// 缺失条目独立处置，不借用空文本编辑器的上传逻辑。
+for (const hasServerContent of [true, false]) {
+  conflictModals.length = 0;
+  remoteFetches.length = 0;
+  unifiedMeta = { kind: "note", reason: "server_missing", hasServerContent, localHashAtDetection: "detected" };
+  const { manager } = fixture(["old.md"], { path: "old.md" });
+  await manager.openConflictResolverForPath("old.md");
+  assert.equal(remoteFetches.length, 0);
+  assert.equal(conflictModals[0].options.missingNoteHash, "detected");
+  unifiedMeta = null;
+}
+
 console.log("Conflict entries: missing-file recovery/removal, visible errors and un-inlined remote bodies passed");

@@ -1,11 +1,12 @@
 import { normalizePath } from "obsidian";
 
 import { dump, dumpError, hashContent, hashContentAsync, hashFileAsync } from "../utils/helpers";
-import { CONFLICT_KIND_FOLDER, CONFLICT_KIND_NOTE, CONFLICT_KIND_SETTING, readUnifiedConflictMeta, clearConflictState } from "./conflict_store";
+import { CONFLICT_REASON_SERVER_MISSING, CONFLICT_KIND_FOLDER, CONFLICT_KIND_NOTE, CONFLICT_KIND_SETTING, readUnifiedConflictMeta, clearConflictState } from "./conflict_store";
 import { conflictBackupPaths, noteDeleteByPath, noteModify } from "./operator_note";
 import { fileDeleteByPath, fileModify } from "./operator_file";
 import { folderDeleteByPath, folderModify } from "./operator_folder";
 import { configModify } from "./operator_config";
+import { blockAliasedRemoteMutation } from "./remote_path_guard";
 import type FastSync from "../../main";
 
 /**
@@ -87,6 +88,8 @@ export async function loadRemoteNoteBody(
   path: string,
   meta: NonNullable<Awaited<ReturnType<typeof readUnifiedConflictMeta>>>,
 ): Promise<{ body: string; hash: string } | null> {
+  // 旧版可能为缺失条目留下零字节 .remote，不能把它当作真实空笔记。
+  if (meta.reason === CONFLICT_REASON_SERVER_MISSING) return null;
   const { remoteBackupPath } = conflictBackupPaths(plugin, path);
   const adapter = plugin.app.vault.adapter;
   if (meta.hasServerContent !== false && await adapter.exists(remoteBackupPath)) {
@@ -109,7 +112,62 @@ export async function loadRemoteNoteBody(
   }
 }
 
+/** 用户明确选择缺失的远端版本。只处置本地副本，不发 NoteModify / NoteDelete。 */
+export async function acceptMissingNote(plugin: FastSync, path: string, expectedHash: string): Promise<ConflictResolveResult> {
+  const result = await plugin.lockManager.withLock(path, async (): Promise<ConflictResolveResult> => {
+    const meta = await readUnifiedConflictMeta(plugin, path);
+    const vault = plugin.app.vault;
+    const file = vault.getFileByPath(path);
+    if (!plugin.syncState.conflictedPaths.has(path) || meta?.kind !== CONFLICT_KIND_NOTE ||
+        meta.reason !== CONFLICT_REASON_SERVER_MISSING || meta.serverRevision || meta.serverHash || meta.serverDeleted) {
+      return { path, ok: false, reason: "missing_remote" };
+    }
+    if (!file || file.path !== path) return { path, ok: false, reason: "missing_local" };
+    const busy = () => plugin.isIgnoredFile(path) || plugin.lastSyncPathDeleted.has(path) ||
+      plugin.pendingNoteModifies.has(path) || plugin.pendingNoteDeleteAcks.has(path);
+    if (busy() || blockAliasedRemoteMutation(plugin, file, path, "NoteDelete")) {
+      return { path, ok: false, reason: "error" };
+    }
+    const content = await vault.read(file);
+    if (!expectedHash || meta.localHashAtDetection !== expectedHash || await hashContentAsync(content) !== expectedHash) {
+      return { path, ok: false, reason: "new_edit" };
+    }
+    const { localBackupPath } = conflictBackupPaths(plugin, path);
+    if (!(await vault.adapter.exists(localBackupPath))) {
+      await vault.adapter.write(localBackupPath, content);
+    }
+    const latest = await readUnifiedConflictMeta(plugin, path);
+    if (await vault.adapter.read(localBackupPath) !== content) return { path, ok: false, reason: "error" };
+    if (latest?.reason !== meta.reason || latest.kind !== meta.kind || latest.serverHash || latest.serverRevision ||
+        latest.serverDeleted || latest.localHashAtDetection !== expectedHash || await vault.read(file) !== content ||
+        !plugin.syncState.conflictedPaths.has(path) || vault.getFileByPath(path) !== file || file.path !== path || busy()) {
+      return { path, ok: false, reason: "new_edit" };
+    }
+    // 已解决条目的临时备份下次同步会清理，只允许可恢复的回收站设置。
+    const trashOption = (vault as typeof vault & { getConfig?: (key: string) => unknown }).getConfig?.("trashOption");
+    if (trashOption !== "local" && trashOption !== "system") return { path, ok: false, reason: "error" };
+    plugin.addIgnoredFile(path);
+    plugin.lastSyncPathDeleted.add(path);
+    try {
+      await plugin.app.fileManager.trashFile(file);
+      plugin.fileHashManager.removeFileHash(path);
+      plugin.lastSyncMtime.delete(path);
+      clearConflictState(plugin, path, { keepBackup: true });
+      return { path, ok: true };
+    } finally {
+      window.setTimeout(() => {
+        plugin.removeIgnoredFile(path);
+        plugin.lastSyncPathDeleted.delete(path);
+      }, 500);
+    }
+  });
+  return result ?? { path, ok: false, reason: "error" };
+}
+
 async function resolveNote(plugin: FastSync, path: string, mode: ConflictResolveMode, meta: NonNullable<Awaited<ReturnType<typeof readUnifiedConflictMeta>>>): Promise<ConflictResolveResult> {
+  if (mode === "remote" && meta.reason === CONFLICT_REASON_SERVER_MISSING) {
+    return acceptMissingNote(plugin, path, meta.localHashAtDetection || "");
+  }
   const { localBackupPath } = conflictBackupPaths(plugin, path);
   const adapter = plugin.app.vault.adapter;
   const file = plugin.app.vault.getFileByPath(normalizePath(path));

@@ -30,7 +30,9 @@ function load(relPath, extra = {}) {
         hashContent: (x) => `p:${x}`, hashContentAsync: async () => "local-hash",
         hashFileAsync: async () => "file-hash",
       };
+      if (id === "./remote_path_guard") return { blockAliasedRemoteMutation: () => false };
       if (id.includes("conflict_store")) return {
+        CONFLICT_REASON_SERVER_MISSING: "server_missing",
         CONFLICT_KIND_NOTE: "note", CONFLICT_KIND_SETTING: "setting", CONFLICT_KIND_FOLDER: "folder",
         readUnifiedConflictMeta: async () => ctx.meta,
         clearConflictState: (...args) => ctx.calls.push(["clearConflictState", args[1]]),

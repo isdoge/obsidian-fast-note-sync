@@ -687,6 +687,7 @@ export default {
   "ui.conflict.reason_local_deleted": "로컬에서 삭제됨, 원격에서 수정됨",
   "ui.conflict.reason_no_baseline": "공통 기준선 없음",
   "ui.conflict.reason_baseline_unverified": "기준선을 검증할 수 없음",
+  "ui.conflict.accept_missing_note": "서버에 맞춰 로컬 노트를 백업한 후 삭제",
   "ui.conflict.reason_server_missing": "서버에 없음",
   "ui.conflict.reason_revision_changed": "서버 리비전이 변경됨",
   "ui.conflict.reason_unknown": "알 수 없는 이유",

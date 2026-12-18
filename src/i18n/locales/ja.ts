@@ -687,6 +687,7 @@ export default {
   "ui.conflict.reason_local_deleted": "ローカルで削除、リモートで変更",
   "ui.conflict.reason_no_baseline": "共通ベースラインなし",
   "ui.conflict.reason_baseline_unverified": "ベースラインを検証できません",
+  "ui.conflict.accept_missing_note": "サーバーに合わせてローカルノートをバックアップして削除",
   "ui.conflict.reason_server_missing": "サーバーに存在しません",
   "ui.conflict.reason_revision_changed": "サーバーのリビジョンが変更されました",
   "ui.conflict.reason_unknown": "不明な理由",

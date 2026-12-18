@@ -687,6 +687,7 @@ export default {
   "ui.conflict.reason_local_deleted": "本機已刪除，遠端有修改",
   "ui.conflict.reason_no_baseline": "缺少共同基線",
   "ui.conflict.reason_baseline_unverified": "基線無法核驗",
+  "ui.conflict.accept_missing_note": "以伺服器為準，備份並移除本機筆記",
   "ui.conflict.reason_server_missing": "伺服器缺少該項目",
   "ui.conflict.reason_revision_changed": "伺服器版本已變更",
   "ui.conflict.reason_unknown": "未知原因",

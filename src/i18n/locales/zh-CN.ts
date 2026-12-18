@@ -686,6 +686,7 @@ export default {
   "ui.conflict.reason_local_deleted": "本地已删除，远端有修改",
   "ui.conflict.reason_no_baseline": "缺少共同基线",
   "ui.conflict.reason_baseline_unverified": "基线无法核验",
+  "ui.conflict.accept_missing_note": "以服务端为准，备份并移除本地笔记",
   "ui.conflict.reason_server_missing": "服务端缺少该条目",
   "ui.conflict.reason_revision_changed": "服务端版本已变化",
   "ui.conflict.reason_unknown": "未知原因",
