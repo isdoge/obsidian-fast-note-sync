@@ -4,7 +4,7 @@ import { $ } from "../i18n/lang";
 import { hashContent, hashContentAsync } from "../lib/utils/helpers";
 import { removeConflictBackups } from "../lib/sync/operator_note";
 import { configModify } from "../lib/sync/operator_config";
-import { readonlyResolutionBlocked } from "../lib/sync/conflict_resolve";
+import { acceptMissingNote, readonlyResolutionBlocked } from "../lib/sync/conflict_resolve";
 
 /**
  * ConflictResolveModal provides a 3-column diff view for manual note conflict resolution.
@@ -34,6 +34,7 @@ export class ConflictResolveModal extends Modal {
   private targetPath: string;
   private serverRevision: string;
   private serverDeleted: boolean;
+  private missingNoteHash?: string;
 
   private editorEl: HTMLTextAreaElement;
   private editorContainerEl: HTMLElement;
@@ -50,7 +51,7 @@ export class ConflictResolveModal extends Modal {
     baseContent: string,
     serverHash: string,
     baseMissing: boolean = false,
-    options: { kind?: string; path?: string; serverRevision?: string; serverDeleted?: boolean } = {}
+    options: { kind?: string; path?: string; serverRevision?: string; serverDeleted?: boolean; missingNoteHash?: string } = {}
   ) {
     super(app);
     this.plugin = plugin;
@@ -64,6 +65,7 @@ export class ConflictResolveModal extends Modal {
     this.targetPath = options.path || file.path;
     this.serverRevision = options.serverRevision || "";
     this.serverDeleted = options.serverDeleted === true;
+    this.missingNoteHash = options.missingNoteHash;
   }
 
   /**
@@ -98,6 +100,31 @@ export class ConflictResolveModal extends Modal {
     }
   }
 
+  // 远端没有正文，二次确认只影响本地，绝不走合并上传。
+  private async confirmMissingNote(expectedHash: string) {
+    const { ConfirmModal } = await import("./confirm-modal");
+    const apply = async () => {
+      if (this.resolved) return;
+      this.resolved = true;
+      try {
+        const result = await acceptMissingNote(this.plugin, this.targetPath, expectedHash);
+        if (result.ok) {
+          this.close();
+          return;
+        }
+        new Notice(result.reason === "new_edit"
+          ? $("ui.conflict.batch_skipped_new_edit", { count: "1", paths: this.targetPath })
+          : $("ui.conflict.action_failed"));
+      } catch {
+        new Notice($("ui.conflict.action_failed"));
+      } finally {
+        this.resolved = false;
+      }
+    };
+    new ConfirmModal(this.app, $("ui.conflict.reason_server_missing"), this.targetPath,
+      () => { void apply(); }, $("ui.conflict.accept_missing_note")).open();
+  }
+
   onOpen() {
     ConflictResolveModal.activePaths.add(this.file.path);
     this.containerEl.addClass("note-history-modal");
@@ -118,11 +145,11 @@ export class ConflictResolveModal extends Modal {
     // Without an ancestor the diff-vs-base wording is misleading: empty text is not a real base
     container.createDiv({
       cls: this.baseMissing ? "conflict-resolve-desc conflict-resolve-desc-base-missing" : "conflict-resolve-desc",
-      text: this.baseMissing
+      text: this.missingNoteHash !== undefined ? $("ui.conflict.reason_server_missing") : this.baseMissing
         ? ($("ui.conflict.modal_desc_no_base") || "本地笔记与远端同名笔记内容不同，但两端没有可用的共同基线（可能是首次接入或本地同步状态丢失）。两侧内容均未被改动，请在最右侧编辑最终内容后提交；差异仅作对照，不代表本地或远端是对方的修改。")
         : ($("ui.conflict.modal_desc") || "本地版本和远端版本为只读对照，请在最右侧的「冲突解决版本」中编辑出最终内容，然后点击下方「解决冲突」进行保存和提交。")
     });
-    if (this.baseMissing) {
+    if (this.baseMissing && this.missingNoteHash === undefined) {
       container.createDiv({
         cls: "conflict-resolve-base-missing-badge",
         text: $("ui.conflict.base_missing_badge") || "缺少共同基线 · 两侧均保留",
@@ -152,8 +179,12 @@ export class ConflictResolveModal extends Modal {
       diffWrap,
       ($("ui.conflict.server_title") || "远端版本"),
       remoteDiffLines,
-      ($("ui.conflict.use_remote") || "使用远端->"),
+      this.missingNoteHash !== undefined ? $("ui.conflict.accept_missing_note") : ($("ui.conflict.use_remote") || "使用远端->"),
       () => {
+        if (this.missingNoteHash !== undefined) {
+          void this.confirmMissingNote(this.missingNoteHash);
+          return;
+        }
         if (this.editorEl) {
           this.editorEl.value = this.serverContent;
           this.editorEl.dispatchEvent(new Event("input"));
@@ -387,6 +418,7 @@ export class ConflictResolveModal extends Modal {
       cls: "mod-cta"
     });
     resolveBtn.onClickEvent(async () => {
+      if (this.resolved) return;
       // 只读模式下冲突处置会上传/改远端：整体拒绝，先于任何本地覆盖（含配置写回与备份清理）
       // In read-only mode conflict resolution would upload / change the remote: reject it before
       // any local overwrite (including the config write-back and backup cleanup)
@@ -455,6 +487,7 @@ export class ConflictResolveModal extends Modal {
         this.close();
       } catch (err) {
         console.error("Failed to resolve conflict:", err);
+        this.resolved = false;
         loaderSpan.remove();
         resolveBtn.disabled = false;
         cancelBtn.disabled = false;

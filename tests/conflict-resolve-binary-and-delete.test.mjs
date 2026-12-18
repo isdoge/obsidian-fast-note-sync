@@ -135,6 +135,7 @@ const resolve = loadModule("src/lib/sync/conflict_resolve.ts", (id) => {
   if (id === "obsidian") return { normalizePath: (p) => p, TFile, TFolder };
   if (id === "../utils/helpers") return helpers;
   if (id === "./conflict_store") return store;
+  if (id === "./remote_path_guard") return { blockAliasedRemoteMutation: (p) => p.alias === true };
   if (id === "./operator_note") return noteStub;
   if (id === "./operator_file") return fileStub;
   if (id === "./operator_folder") return folderStub;
@@ -163,6 +164,7 @@ function makePlugin(overrides = {}) {
     isSyncBaselineModeEnabled: () => true,
     retryQueue: { canSend: (action, data) => { canSend.push([action, data]); return false; } },
     lastSyncPathDeleted: new Set(),
+    isIgnoredFile: () => false,
     addIgnoredFile: noop,
     removeIgnoredFile: noop,
     app: {
@@ -170,6 +172,7 @@ function makePlugin(overrides = {}) {
         getFileByPath: (p) => files.get(p) ?? null,
         getAbstractFileByPath: (p) => files.get(p) ?? folders.get(p) ?? null,
         read: async (f) => f.__content ?? "",
+        getConfig: (key) => key === "trashOption" ? "local" : undefined,
         create: async (path, data) => { created.push([path, data]); files.set(path, Object.assign(new TFile(path), { __content: data })); },
         modify: async (f, data) => { f.__content = data; },
         createFolder: async (path) => { folders.set(path, new TFolder(path)); },
@@ -418,6 +421,46 @@ const storeMeta = (p, path, meta) => {
   assert.equal(p.syncState.pendingConfigPushPageIndex.size, 0);
   assert.ok(p.__clearedUploads.includes("notes/x.md"), "the attachment upload tracking and its ack timer are cleared");
   assert.ok(released.includes("notes/x.md"), "the concurrency slot is released");
+}
+
+
+// 旧版为 server_missing 留下的零字节 .remote 不能覆盖笔记或上传到服务器。
+for (const scenario of ["legacy", "new", "edited", "no-hash", "backup-failed", "recreated", "no-file", "alias", "upload", "delete", "prior-backup", "system", "none", "unknown"]) {
+  const p = makePlugin();
+  const path = "notes/old.md";
+  const { remoteBackupPath, localBackupPath } = makeBackupPaths(p, path);
+  await p.app.vault.create(path, "original");
+  await store.storeSyncConflict(p, {
+    kind: "note", path, reason: "server_missing", baseMissing: true, serverContent: "",
+    serverDeleted: false, serverRevision: "", serverHash: "",
+  });
+  const meta = JSON.parse(p.meta.get(path));
+  assert.equal(meta.hasServerContent, false);
+  assert.equal(p.files.has(remoteBackupPath), false);
+  if (scenario === "legacy") {
+    await p.app.vault.adapter.write(remoteBackupPath, "");
+    storeMeta(p, path, { ...meta, hasServerContent: true });
+  }
+  if (scenario === "edited") p.files.get(path).__content = "edited";
+  if (scenario === "no-hash") storeMeta(p, path, { ...meta, localHashAtDetection: undefined });
+  if (scenario === "backup-failed") p.app.vault.adapter.write = async () => { throw new Error("disk full"); };
+  if (scenario === "recreated") storeMeta(p, path, { ...meta, serverRevision: "rev-2" });
+  if (scenario === "no-file") p.files.delete(path);
+  if (scenario === "alias") p.alias = true;
+  if (scenario === "system" || scenario === "none") p.app.vault.getConfig = () => scenario;
+  if (scenario === "unknown") delete p.app.vault.getConfig;
+  if (scenario === "upload") p.pendingNoteModifies.set(path, "h:original");
+  if (scenario === "delete") p.pendingNoteDeleteAcks.add(path);
+  if (scenario === "prior-backup") await p.app.vault.adapter.write(localBackupPath, "previous");
+  const result = await resolve.resolveConflictEntry(p, path, "remote");
+  const success = scenario === "legacy" || scenario === "new" || scenario === "system";
+  assert.equal(result.ok, success, scenario);
+  assert.deepEqual(p.trashed, success ? [path] : [], scenario);
+  assert.equal(p.syncState.conflictedPaths.has(path), !success);
+  if (success) assert.equal(await p.app.vault.adapter.read(localBackupPath), "original");
+  if (scenario === "prior-backup") assert.equal(await p.app.vault.adapter.read(localBackupPath), "previous");
+  if (scenario !== "no-file") assert.equal(p.files.get(path).__content, scenario === "edited" ? "edited" : "original");
+  assert.deepEqual([...p.sent, ...p.deletes, ...p.modifies], []);
 }
 
 console.log("PASS: empty remote bodies, binary settings, confirmed-baseline deletes, folder routing and 530 freezing");

@@ -1107,7 +1107,8 @@ export class MenuManager {
       // A missing .remote for an un-inlined (530) body does not mean the remote is empty: fetch the
       // single note and verify it against the detection-time serverHash. Refuse to open the editor
       // when it is unavailable so an empty remote pane is never mistaken for empty remote content.
-      if (unified?.hasServerContent === false && !unified.serverDeleted) {
+      const missingNote = conflictKind === "note" && unified?.reason === "server_missing";
+      if (!missingNote && unified?.hasServerContent === false && !unified.serverDeleted) {
         const remoteBody = typeof conflictResolveMod.loadRemoteNoteBody === "function"
           ? await conflictResolveMod.loadRemoteNoteBody(this.plugin, normalizedPath, unified)
           : null;
@@ -1146,7 +1147,8 @@ export class MenuManager {
       serverHash = unified?.serverHash || serverHash;
       if (baseMissing && meta?.remoteHash && !serverHash) serverHash = meta.remoteHash;
       const { ConflictResolveModal } = await import("../../views/conflict-resolve-modal");
-      new ConflictResolveModal(this.plugin.app, this.plugin, file, localContent, serverContent, baseContent, serverHash, baseMissing, {
+      new ConflictResolveModal(this.plugin.app, this.plugin, file, localContent, missingNote ? "" : serverContent, baseContent, serverHash, baseMissing, {
+        ...(missingNote ? { missingNoteHash: unified.localHashAtDetection || "" } : {}),
         kind: conflictKind,
         path: normalizedPath,
         serverRevision: unified?.serverRevision,
