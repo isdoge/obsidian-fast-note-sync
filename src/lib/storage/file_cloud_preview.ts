@@ -54,7 +54,7 @@ interface PDFDocumentProxy {
 }
 
 export class FileCloudPreview {
-  public static IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp", ".wximage"];
+  public static IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp", ".wximage", ".avif", ".heic", ".heif"];
   public static VIDEO_EXTS = [".mp4", ".webm", ".ogg", ".mov", ".avi"];
   public static AUDIO_EXTS = [".mp3", ".wav", ".ogg", ".m4a", ".flac"];
   public static PDF_EXTS = [".pdf"];
@@ -84,9 +84,9 @@ export class FileCloudPreview {
    * 注册 Markdown 后处理器 (阅读模式)
    */
   private registerMarkdownPostProcessor() {
-    if (!this.plugin.settings.cloudPreviewEnabled) return;
     this.plugin.registerMarkdownPostProcessor(
       async (element: HTMLElement, context: MarkdownPostProcessorContext) => {
+        if (!this.plugin.settings.cloudPreviewEnabled) return;
         const embeds = element.querySelectorAll(".internal-embed");
         for (const embed of Array.from(embeds)) {
           await this.processEmbed(embed as HTMLElement, context);
@@ -100,7 +100,6 @@ export class FileCloudPreview {
    * 注册 Live Preview 处理器 (编辑模式)
    */
   private registerLivePreviewProcessor() {
-    if (!this.plugin.settings.cloudPreviewEnabled) return;
     const handleUpdate = (view: EditorView) => this.handleLivePreviewUpdate(view);
     this.plugin.registerEditorExtension([
       ViewPlugin.fromClass(class {
@@ -237,6 +236,8 @@ export class FileCloudPreview {
 
   private createImagePreview(cloudUrl: string, filePath: string): HTMLElement {
     const img = createEl("img");
+    // 当前设备无法解码时，仍保留打开原附件的入口。
+    img.onerror = () => img.replaceWith(this.createGenericPreview(filePath, cloudUrl));
     img.src = cloudUrl;
     img.alt = filePath;
     return img;

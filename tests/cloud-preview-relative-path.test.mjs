@@ -7,7 +7,8 @@ const code = ts.transpileModule(fs.readFileSync('src/lib/storage/file_cloud_prev
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
 }).outputText;
 vm.runInNewContext(code, { module, exports: module.exports, console, URLSearchParams,
-  require: id => id.includes('helpers') ? { hashContent: p => `hash:${p}` }
+  createEl: () => ({}),
+  require: id => id === '@codemirror/view' ? { ViewPlugin: { fromClass: cls => cls } } : id.includes('helpers') ? { hashContent: p => `hash:${p}` }
     : id.includes('types') ? { CLIENT_TYPE: 'test' } : {} });
 const preview = Object.create(module.exports.FileCloudPreview.prototype);
 const settings = { cloudPreviewEnabled: true, api: 'https://example.invalid', apiToken: 'test', vault: 'test', cloudPreviewTypeRestricted: true };
@@ -35,3 +36,28 @@ for (const dynamic of [false, true]) {
   }
 }
 console.log(`Cloud preview relative links: ${cases} path and hash cases passed`);
+
+// 启动时云预览关闭，设置页开启后不重启即可处理新打开的笔记。
+let reader, editor, scans = 0;
+const liveSettings = { cloudPreviewEnabled: false };
+const hot = new module.exports.FileCloudPreview({
+  settings: liveSettings,
+  registerMarkdownPostProcessor: fn => { reader = fn; },
+  registerEditorExtension: ([extension]) => { editor = extension; },
+});
+assert.equal(typeof editor, 'function');
+const element = { querySelectorAll: () => { scans++; return []; } };
+await reader(element, {});
+assert.equal(scans, 0);
+liveSettings.cloudPreviewEnabled = true;
+await reader(element, {});
+assert.equal(scans, 1);
+liveSettings.cloudPreviewEnabled = false;
+await reader(element, {});
+assert.equal(scans, 1);
+let fallback;
+hot.createGenericPreview = (path, url) => ({ path, url });
+const image = hot.createImagePreview('https://example.invalid/photo', 'photo.heic');
+image.replaceWith = el => { fallback = el; };
+image.onerror();
+assert.deepEqual(fallback, { path: 'photo.heic', url: 'https://example.invalid/photo' });
