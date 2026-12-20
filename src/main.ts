@@ -14,6 +14,7 @@ import { RecycleBinModal } from "./views/recycle-bin-modal";
 import { FileCloudPreview } from "./lib/storage/file_cloud_preview";
 import { FileHashManager } from "./lib/storage/file_hash_manager";
 import { CloudAttachmentEviction } from "./lib/storage/cloud_attachment_eviction";
+import { AttachmentReleaseManager } from "./lib/storage/attachment_release_manager";
 import { DebugLogManager } from "./lib/utils/debug_log_manager";
 import { setDiagnosticRedactionContext } from "./lib/utils/redact_log";
 import { initSyncDiagnostics, recordStartupState, flushSyncDiagnostics, copySyncDiagnostics } from "./lib/utils/sync_diagnostics";
@@ -75,6 +76,7 @@ export default class FastSync extends Plugin {
   fileCloudPreview: FileCloudPreview              // 云端文件预览管理器
   folderSnapshotManager: FolderSnapshotManager    // 文件夹快照管理器
   cloudAttachmentEviction: CloudAttachmentEviction // 设备本地云附件驱逐日志 / Device-local eviction journal
+  attachmentReleaseManager: AttachmentReleaseManager // 附件释放任务（插件级唯一，设备本地持久化）/ Attachment release task (one per plugin, device-local)
   statusBarManager: StatusBarManager              // 状态栏管理器
   idleSyncScheduler: IdleAutoSyncScheduler        // 空闲连接定时兜底同步 / Idle-connection fallback sync
   tokenCapabilities: TokenCapabilitiesManager     // 当前令牌实际权限缓存 / Current token capabilities cache
@@ -500,6 +502,13 @@ export default class FastSync extends Plugin {
 
     await this.loadSettings()
 
+    // 附件释放任务：读取设备本地保存的进度（运行中/停止中一律恢复为暂停）。
+    // 只读 localStorage，不依赖 vault 文件扫描，可在布局就绪前完成。
+    // Attachment release task: restore the device-local progress (running/stopping -> paused).
+    // Reads localStorage only, so it is ready before layout-ready.
+    this.attachmentReleaseManager = new AttachmentReleaseManager(this)
+    this.attachmentReleaseManager.initialize()
+
     // 诊断日志脱敏上下文：每次脱敏时现取，用户中途改设置也能按新值遮住。
     // 库路径桌面端从 adapter 取；移动端没有 getBasePath，留空跳过。
     // Diagnostic-log redaction context, read on every redaction so mid-session setting
@@ -839,6 +848,9 @@ export default class FastSync extends Plugin {
     this.retryQueue?.stop()
     cancelSync(this)
     abortAllFileOperations()
+    // 同步触发停止并中止当前核对；每文件进度在执行中已同步保存，不依赖异步等待。
+    // Stop the release task synchronously; per-file progress was already saved synchronously.
+    this.attachmentReleaseManager?.unload()
     this.localStorageManager?.stopWatch()
     this.shareIndicatorManager?.unload()
     this.menuManager?.unload()

@@ -126,12 +126,18 @@ function trashOptionAvailable(vault: Vault): boolean {
   return option === "local" || option === "system";
 }
 
-/** 运行前置条件：云预览开启、非只读、同步空闲、无待处理工作、插件未卸载、日志可用 */
-function canRun(plugin: FastSync): boolean {
+/** 运行前置条件：云预览开启、非只读、同步空闲、无待处理工作、插件未卸载、日志可用
+ *  供 prepareAttachmentRelease 与 AttachmentReleaseManager 共用。
+ *  Runtime preconditions shared by prepareAttachmentRelease and AttachmentReleaseManager. */
+export function canRunAttachmentRelease(plugin: FastSync): boolean {
   const settings = plugin.settings;
   if (!settings.cloudPreviewEnabled || settings.readonlySyncEnabled) return false;
   if (plugin.isSyncing || plugin.hasPendingSyncWork() || isPluginUnloading) return false;
   if (!plugin.cloudAttachmentEviction?.isUsable) return false;
+  // 启动早期哈希表尚未就绪：没有可信基线就不能核对，更不能凭空恢复 moving 项目。
+  // Early startup: without a loaded hash table there is no trusted baseline to verify against.
+  const hashes = plugin.fileHashManager;
+  if (hashes && typeof hashes.isReady === "function" && !hashes.isReady()) return false;
   return true;
 }
 
@@ -162,7 +168,7 @@ export function prepareAttachmentRelease(plugin: FastSync) {
   ): Promise<AttachmentReleaseResult> {
     const result: AttachmentReleaseResult = { processed: 0, released: 0, bytes: 0, stopped: false, skipped: 0 };
     const report = () => onProgress({ processed: result.processed, released: result.released, bytes: result.bytes, skipped: result.skipped });
-    const active = () => !signal.aborted && canRun(plugin)
+    const active = () => !signal.aborted && canRunAttachmentRelease(plugin)
       && eviction === plugin.cloudAttachmentEviction && eviction.currentScope() === scope;
     if (!active()) {
       result.stopped = true;
@@ -207,7 +213,7 @@ export function prepareAttachmentRelease(plugin: FastSync) {
  * 远端记录必须与本地完全一致：路径、大小、mtime（服务端历史数据可能是秒级，比较前归一化）、
  * 内容哈希，且不在回收站。
  */
-function remoteMatchesLocal(info: FileInfoResponse | null, file: TFile, contentHash: string | null): boolean {
+export function remoteMatchesLocal(info: FileInfoResponse | null, file: TFile, contentHash: string | null): boolean {
   if (!info || info.isRecycle) return false;
   if (typeof info.contentHash !== "string" || !contentHash) return false;
   return info.path === file.path

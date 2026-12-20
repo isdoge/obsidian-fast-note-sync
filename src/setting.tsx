@@ -2027,7 +2027,9 @@ export class SettingTab extends PluginSettingTab {
       new Setting(set)
         .setName($("setting.cloud.release_local"))
         .setDesc($("setting.cloud.release_local_desc"))
-        .addButton((btn) => btn.setButtonText($("setting.cloud.release_scan")).onClick(() => new CloudReleaseModal(this.app, this.plugin).open()))
+        .addButton((btn) => btn
+          .setButtonText(this.plugin.attachmentReleaseManager?.hasResumableTask() ? $("setting.cloud.release_view_progress") : $("setting.cloud.release_scan"))
+          .onClick(() => new CloudReleaseModal(this.app, this.plugin).open()))
     }
   }
 
