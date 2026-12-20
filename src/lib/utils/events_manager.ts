@@ -217,7 +217,16 @@ export class EventManager {
     this.retryTimers.add(timer)
   }
 
+  // 重新创建或移回同名附件后，后续真实用户删除不再属于上一次本地清理。
+  private forgetReappearedAttachment(file: TAbstractFile) {
+    if (!(file instanceof TFile) || file.path.endsWith(".md")) return
+    const journal = this.plugin.cloudAttachmentEviction
+    if (!journal?.isEvicted(file.path) || this.plugin.app.vault.getFileByPath(file.path) !== file) return
+    void journal.forget([file.path]).catch(error => dump("Failed to clear attachment eviction", error))
+  }
+
   private watchCreate = (file: TAbstractFile) => {
+    this.forgetReappearedAttachment(file)
     // Only a locally observed create cancels a tombstone. Remote landing is protected by
     // ignoredFiles while its async create/modify event is being delivered.
     if (this.plugin.retryQueue && !this.plugin.isIgnoredFile(file.path)) {
@@ -301,6 +310,7 @@ export class EventManager {
   }
 
   private watchDelete = (file: TAbstractFile, ctx?: unknown) => {
+    if (file instanceof TFile && !file.path.endsWith(".md") && this.plugin.cloudAttachmentEviction?.isEvicted(file.path)) return
     if (this.plugin.retryQueue) {
       const kind = file instanceof TFolder ? "folder" : file.path.endsWith(".md") ? "note" : "file"
       this.plugin.retryQueue.observe(kind, "delete", file.path)
@@ -327,6 +337,7 @@ export class EventManager {
   }
 
   private watchRename = (file: TAbstractFile, oldFile: string, ctx?: unknown) => {
+    this.forgetReappearedAttachment(file)
     if (this.plugin.retryQueue) {
       this.clearTimer(oldFile)
       const kind = file instanceof TFolder ? "folder" : file.path.endsWith(".md") ? "note" : "file"

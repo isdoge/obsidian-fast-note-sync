@@ -724,6 +724,19 @@ export function normalizeServerTimestamp(ts: number | undefined): number | undef
 }
 
 /**
+ * 对完整字节计算 SHA-256 十六进制摘要。
+ * 用于「删除本地副本」前核对本地与远端字节完全一致；不能使用带采样的滚动哈希
+ * （hashArrayBuffer 对大文件只取首/中/尾采样，不足以证明内容相同）。
+ *
+ * Hex SHA-256 of a whole buffer. Used to prove the remote copy equals the local bytes before the
+ * local copy is removed; the sampled rolling hash (hashArrayBuffer) is insufficient for that.
+ */
+export const sha256Hex = async function (buffer: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
  * 延迟执行 (让出主线程)
  */
 export const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms))

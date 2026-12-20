@@ -133,6 +133,8 @@ export class RetryQueue {
         const p = this.plugin;
         if (this.stopped || !p.settings.syncEnabled || p.settings.readonlySyncEnabled || p.settings.manualSyncEnabled) return;
         if (!this.validPath(path) || (operation === "rename" && !this.validPath(oldPath))) return;
+        // 系统回收站可能在临时忽略标记解除后才回送删除事件。
+        if (objectType === "file" && operation === "delete" && p.cloudAttachmentEviction?.isEvicted(path)) return;
         // Remote rename handlers protect both paths, including delete/create echoes of target replacement.
         if (p.isIgnoredFile(path) || (oldPath && p.isIgnoredFile(oldPath))
             || p.lastSyncPathDeleted.has(path) || (oldPath && p.lastSyncPathDeleted.has(oldPath))
@@ -292,6 +294,7 @@ export class RetryQueue {
     }
 
     private async safe(e: RetryQueueEntry): Promise<boolean> {
+        if (e.objectType === "file" && e.operation === "delete" && this.plugin.cloudAttachmentEviction?.isEvicted(e.path)) return false;
         if (!await this.localValid(e)) return false;
         if (this.excluded(e.objectType, e.path) || (e.oldPath && this.excluded(e.objectType, e.oldPath))) return false;
         if (e.objectType === "folder") return this.liveFolders.has(e.id);
@@ -323,6 +326,7 @@ export class RetryQueue {
         const targetStat = e.attempts > 0 ? this.activeTargetStat : target && "stat" in target ? JSON.stringify(target.stat) : "";
         return () => this.active === e && this.entries.includes(e) && generation === this.generation
             && this.getScope() === this.scope && this.connected() && this.enabled()
+            && !(e.objectType === "file" && e.operation === "delete" && this.plugin.cloudAttachmentEviction?.isEvicted(e.path))
             && (e.operation === "delete" ? !vault.getAbstractFileByPath(e.path)
                 : vault.getAbstractFileByPath(e.path) === target && !!target
                     && (!("stat" in target) || JSON.stringify(target.stat) === targetStat)

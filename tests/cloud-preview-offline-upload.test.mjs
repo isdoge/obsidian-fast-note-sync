@@ -16,7 +16,9 @@ class TFile { constructor(p, mtime, size = 3) { this.path = p; this.extension = 
 const noop = () => undefined;
 const server = new Map(); // path -> response json, or an Error
 const localHash = new Map();
-const vaultDeleted = [];
+const trashed = [];   // paths moved to the recycle bin via fileManager.trashFile
+const vaultDeleted = []; // paths removed through vault.delete / vaultDelete — must stay empty
+const vaultState = { trashOption: "local" }; // recycle-bin setting; "none" disables the bin
 const helpers = new Proxy({
   isPathExcluded: () => false,
   isLargeBinarySyncRisk: () => false,
@@ -26,6 +28,8 @@ const helpers = new Proxy({
   normalizeServerTimestamp: ts => ts === undefined ? undefined : (ts > 0 && ts < 100_000_000_000 ? ts * 1000 : ts),
   addRandomParam: url => url,
   sleep: async () => undefined,
+  // Deliberately not a real deletion: the cleanup must go through fileManager.trashFile, and a
+  // regression to vaultDelete is recorded so the assertions at the end of this file fail.
   vaultDelete: async (_vault, f) => { vaultDeleted.push(f.path); },
 }, { get: (target, name) => target[name] ?? noop });
 function load(rel, modules = {}) {
@@ -73,12 +77,22 @@ const notFound = { code: 0, status: false, message: "Failed", details: "record n
 function fixture(files, baselines = {}) {
   const sent = [];
   const cache = new Map(), base = new Map(Object.entries(baselines));
+  const gone = new Set(); // paths moved to the recycle bin by fileManager.trashFile
   const plugin = {
     settings: { syncEnabled: true, readonlySyncEnabled: false, vault: "v", api: "http://server", networkLibrary: "requestUrl",
       cloudPreviewEnabled: true, cloudPreviewTypeRestricted: true, cloudPreviewAutoDeleteLocal: false },
     runApi: "http://server", manifest: { version: "0" }, getClientName: () => "test",
-    app: { vault: { getFiles: () => files, getFileByPath: p => files.find(f => f.path === p) ?? null, getName: () => "v",
-      readBinary: async () => new Uint8Array([1, 2, 3]).buffer }, loadLocalStorage: noop, saveLocalStorage: noop },
+    app: {
+      vault: { getFiles: () => files.filter(f => !gone.has(f.path)), getFileByPath: p => files.find(f => f.path === p && !gone.has(p)) ?? null, getName: () => "v",
+        readBinary: async () => new Uint8Array([1, 2, 3]).buffer,
+        // Recycle-bin setting read before the local copy is removed; "none" means permanent delete
+        getConfig: key => key === "trashOption" ? vaultState.trashOption : undefined,
+        // vault.delete is a permanent delete and must never be reached by "delete after upload"
+        delete: async (f) => { vaultDeleted.push(f.path); gone.add(f.path); },
+        loadLocalStorage: noop, saveLocalStorage: noop },
+      // Moves the file to the recycle bin; the fixture marks it gone, which the post-move check relies on
+      fileManager: { trashFile: async (f) => { trashed.push(f.path); gone.add(f.path); } },
+    },
     lockManager: { withLock: async (_, fn) => fn() },
     websocket: { isOpen: true, SendMessage: async (action, data) => sent.push([action, data.path]),
       SendBinary: async (_frame, _prefix, before, after) => { if (before()) return "cancelled"; after(); return "sent"; } },
@@ -95,10 +109,10 @@ function fixture(files, baselines = {}) {
     syncState: { activeSyncContext: null, pendingFilePushPageIndex: new Map() },
     isIgnoredFile: () => false, addIgnoredFile: noop, removeIgnoredFile: noop,
     // Delete-after-upload now journals the eviction before touching the local file
-    cloudAttachmentEviction: { record: async () => {}, remove: async () => {} },
+    cloudAttachmentEviction: { currentScope: () => 'test', record: async () => {}, remove: async () => {} },
     fileSyncTasks: { failed: 0 }, totalChunksToUpload: 0, uploadedChunksCount: 0, recordSyncCompleted: noop,
   };
-  return { plugin, sent };
+  return { plugin, sent, gone };
 }
 const flush = async () => { for (let i = 0; i < 50; i++) await new Promise(r => setImmediate(r)); };
 
@@ -130,9 +144,10 @@ const flush = async () => { for (let i = 0; i < 50; i++) await new Promise(r => 
 }
 
 // 2. Upload: the baseline is recorded on the ack, not when the upload starts; "delete after upload"
-// needs the server to hold this content, a record with the same size and mtime is not enough
+// needs the server to hold this content, a record with the same size and mtime is not enough.
+// The local copy is only ever moved to the recycle bin (fileManager.trashFile), never permanently deleted.
 for (const [serverHash, deleted] of [["other-content", []], ["new", ["shot.png"]]]) {
-  vaultDeleted.length = 0;
+  trashed.length = 0; vaultDeleted.length = 0; vaultState.trashOption = "local";
   const file = new TFile("shot.png", 2e12);
   localHash.set("shot.png", "new");
   server.set("shot.png", found("shot.png", 2e12, serverHash));
@@ -140,12 +155,57 @@ for (const [serverHash, deleted] of [["other-content", []], ["new", ["shot.png"]
   f.plugin.settings.cloudPreviewAutoDeleteLocal = true;
   await ops.receiveFileUpload({ path: "shot.png", pathHash: "p:shot.png", sessionId: "s".repeat(36), chunkSize: 1024 }, f.plugin);
   await flush();
-  assert.deepEqual(vaultDeleted, deleted, `server content ${serverHash}: local copy ${deleted.length ? "removed" : "kept"}`);
-  if (!deleted.length) {
+  assert.deepEqual(trashed, deleted, `server content ${serverHash}: local copy ${deleted.length ? "moved to the recycle bin" : "kept"}`);
+  assert.deepEqual(vaultDeleted, [], `server content ${serverHash}: vault.delete / vaultDelete is never called`);
+  if (deleted.length) {
+    assert.equal(f.plugin.fileHashManager.getPathHash("shot.png"), null, "the baseline is cleared with the local copy");
+    assert.equal(f.gone.has("shot.png"), true, "the file is gone from its original path after trashFile");
+  } else {
     assert.equal(f.plugin.fileHashManager.getPathHash("shot.png"), null, "no baseline before the server acknowledged the upload");
     ops.receiveFileUploadAck({ path: "shot.png", pathHash: "p:shot.png" }, f.plugin);
     assert.equal(f.plugin.fileHashManager.getPathHash("shot.png"), "new", "the ack records the baseline");
   }
   ops.clearUploadQueue();
 }
-console.log("PASS: cloud preview uploads offline attachment changes after reconnect; baseline and local delete wait for the server");
+
+// 3. Recycle bin disabled ("none"): "delete after upload" would be a permanent delete, so the local
+// copy — including the newly supported AVIF / HEIC / HEIF types — is kept even though the server holds it
+for (const name of ["photo.heic", "photo.avif", "photo.heif", "photo.jpg"]) {
+  for (const trashOption of ["none", ""]) {
+    trashed.length = 0; vaultDeleted.length = 0; vaultState.trashOption = trashOption;
+    const file = new TFile(name, 2e12);
+    localHash.set(name, "new");
+    server.set(name, found(name, 2e12, "new"));
+    const f = fixture([file]);
+    f.plugin.settings.cloudPreviewAutoDeleteLocal = true;
+    await ops.receiveFileUpload({ path: name, pathHash: `p:${name}`, sessionId: "s".repeat(36), chunkSize: 1024 }, f.plugin);
+    await flush();
+    assert.deepEqual(trashed, [], `${name} with trashOption=${JSON.stringify(trashOption)}: nothing is moved with the bin disabled`);
+    assert.deepEqual(vaultDeleted, [], `${name} with trashOption=${JSON.stringify(trashOption)}: never permanently deleted`);
+    assert.equal(f.gone.has(name), false, `${name} with trashOption=${JSON.stringify(trashOption)}: the local copy is kept`);
+    assert.equal(f.plugin.fileHashManager.getPathHash(name), null, `${name}: no baseline before the ack`);
+    ops.receiveFileUploadAck({ path: name, pathHash: `p:${name}` }, f.plugin);
+    assert.equal(f.plugin.fileHashManager.getPathHash(name), "new", `${name}: the ack still records the baseline`);
+    ops.clearUploadQueue();
+  }
+}
+
+// 4. Both recoverable bin settings move the file; the newly supported HEIC type behaves like the rest
+for (const trashOption of ["local", "system"]) {
+  for (const name of ["photo.heic", "photo.png"]) {
+    trashed.length = 0; vaultDeleted.length = 0; vaultState.trashOption = trashOption;
+    const file = new TFile(name, 2e12);
+    localHash.set(name, "new");
+    server.set(name, found(name, 2e12, "new"));
+    const f = fixture([file]);
+    f.plugin.settings.cloudPreviewAutoDeleteLocal = true;
+    await ops.receiveFileUpload({ path: name, pathHash: `p:${name}`, sessionId: "s".repeat(36), chunkSize: 1024 }, f.plugin);
+    await flush();
+    assert.deepEqual(trashed, [name], `${name} with trashOption=${trashOption}: moved to the recycle bin`);
+    assert.deepEqual(vaultDeleted, [], `${name} with trashOption=${trashOption}: never permanently deleted`);
+    assert.equal(f.gone.has(name), true, `${name} with trashOption=${trashOption}: gone from its original path`);
+    ops.clearUploadQueue();
+  }
+}
+assert.deepEqual(vaultDeleted, [], "no test path ever removed a local copy through vault.delete / vaultDelete");
+console.log("PASS: cloud preview uploads offline attachment changes after reconnect; baseline and local delete wait for the server; local delete only moves to the recycle bin");

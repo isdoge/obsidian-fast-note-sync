@@ -130,6 +130,39 @@ function ack(p, action, path, context) {
   p.websocket.handleStructuredMessage(action, { code: 200, vault: 'v', context, data: { path, lastTime: 9999 } });
 }
 const diskPath = '.obsidian/plugins/fast-note-sync/retryQueue.json';
+// 临时忽略状态已经解除，回收站的迟到删除也不能入队、重放或直接发送。
+{
+  const p = fixture(); await p.retryQueue.initialize();
+  const path = 'released.avif', item = new TFile(path);
+  const evicted = new Set([path]);
+  p.cloudAttachmentEviction = { isEvicted: key => evicted.has(key), forget: async paths => paths.forEach(key => evicted.delete(key)) };
+  p.baseline.set(path, 'h'); p.remote.set(path, { path, contentHash: 'h' });
+  p.events.watchDelete(item);
+  p.retryQueue.observe('file', 'delete', path);
+  assert.equal(p.retryQueue.entries.length, 0);
+  await auth(p);
+  await fileOps.fileDelete(item, p, true);
+  await fileOps.fileDeleteByPath(path, p);
+  assert.equal(p.sent.length, 0);
+  p.settings.manualSyncEnabled = true;
+  p.local.set(path, item); p.events.watchCreate(item); await settle();
+  assert.equal(evicted.has(path), false);
+  p.settings.manualSyncEnabled = false;
+  p.local.delete(path); p.events.watchDelete(item); await settle();
+  assert.equal(p.sent[0]?.action, 'FileDelete', '恢复后再次手动删除应照常同步');
+  p.retryQueue.stop();
+}
+{
+  const p = fixture(); await p.retryQueue.initialize();
+  p.baseline.set('x.png', 'h'); p.remote.set('x.png', { path: 'x.png', contentHash: 'h' });
+  p.retryQueue.observe('file', 'delete', 'x.png');
+  assert.equal(p.retryQueue.entries.length, 1);
+  p.cloudAttachmentEviction = { isEvicted: path => path === 'x.png' };
+  await auth(p);
+  assert.equal(p.sent.length, 0);
+  assert.equal(p.retryQueue.entries.length, 0);
+  p.retryQueue.stop();
+}
 // Real events -> real operators -> manager -> ACK dispatch; all three object types.
 for (const kind of ['note', 'file', 'folder']) for (const operation of ['delete', 'rename']) {
   const disk = new Map(), p = fixture(disk); await p.retryQueue.initialize();

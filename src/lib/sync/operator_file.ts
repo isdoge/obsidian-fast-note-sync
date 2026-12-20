@@ -1,9 +1,9 @@
 import { blockAliasedRemoteMutation } from "./remote_path_guard";
 import { firstKeepWithoutBaseline } from "./remote_delete_guard";
-import { TFile, TAbstractFile, normalizePath, Platform } from "obsidian";
+import { TFile, TAbstractFile, normalizePath, Platform, type Vault } from "obsidian";
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, vaultDelete, normalizeServerTimestamp } from "../utils/helpers";
+import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, normalizeServerTimestamp, sha256Hex } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { advanceLiveSyncTime } from "./sync_state";
@@ -574,7 +574,7 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
 
 
   // --- 新增：删除拦截 ---
-  if (plugin.lastSyncPathDeleted.has(file.path)) {
+  if (plugin.lastSyncPathDeleted.has(file.path) || plugin.cloudAttachmentEviction?.isEvicted(file.path)) {
     dump(`File delete intercepted: ${file.path}`)
     return
   }
@@ -585,6 +585,7 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
   }
 
   await plugin.lockManager.withLock(file.path, async () => {
+    if (plugin.cloudAttachmentEviction?.isEvicted(file.path)) return
     // 如果该文件正在上传或在队列中，则标记为取消，且不再发送服务端删除消息
     if (activeUploadsMap.has(file.path)) {
       cancelActiveUpload(file.path, plugin)
@@ -634,9 +635,10 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
   if (filePath.endsWith(".md")) return
   if (isPathExcluded(filePath, plugin)) return
 
-  if (plugin.lastSyncPathDeleted.has(filePath)) return
+  if (plugin.lastSyncPathDeleted.has(filePath) || plugin.cloudAttachmentEviction?.isEvicted(filePath)) return
 
   await plugin.lockManager.withLock(filePath, async () => {
+    if (plugin.cloudAttachmentEviction?.isEvicted(filePath)) return
     if (retryGuard && !retryGuard()) return
     // 如果该文件正在上传或在队列中，则标记为取消，且不再发送服务端删除消息
     // If the file is being uploaded or in the queue, cancel and skip server delete
@@ -784,10 +786,21 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
 /** 删除本地副本前完整校验的最大附件大小（含中间字节）/ Largest attachment fully verified before local deletion */
 const MAX_VERIFIABLE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
-/** 全量 SHA-256（不能使用带采样的滚动哈希）/ Full SHA-256 (the sampled rolling hash is insufficient) */
-async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", buffer);
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+/** 全量 SHA-256 已抽到 utils/helpers 共享导出，附件本地释放模块（attachment_release）复用同一实现 */
+export { sha256Hex };
+
+/**
+ * 回收站设置可用时才允许移入回收站；「不使用回收站」时任何删除都是永久删除，必须跳过。
+ * 与手动释放（attachment_release）和冲突解决使用同一判定，保证两条路径契约一致。
+ *
+ * Only a recoverable trash setting allows the move; with trash disabled any delete is permanent,
+ * so the file is skipped. Same predicate as the manual release and conflict resolution paths.
+ */
+function trashOptionAvailable(vault: Vault): boolean {
+  // Vault 未公开 getConfig，与 conflict_resolve / attachment_release 一样按可选方法读取
+  // Vault does not declare getConfig publicly; read it as an optional method like the other paths
+  const option = (vault as Vault & { getConfig?: (key: string) => unknown }).getConfig?.("trashOption");
+  return option === "local" || option === "system";
 }
 
 /**
@@ -795,6 +808,8 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
  * 1. path / size / mtime / contentHash 仍与刚上传的内容一致；
  * 2. 大小已知且在 20MB 内，读回远端原始字节并用 SHA-256 核对与本地刚读取的字节完全一致；
  * 3. 先把驱逐记录持久化到设备本地日志，再移入回收站；移动失败回滚记录。
+ * 仅在回收站设置为 local / system 时才执行；「不使用回收站」意味着永久删除，一律跳过，
+ * 与手动释放（attachment_release）保持同一契约。
  * 任何一步不满足都保留本地文件；没有驱逐日志时不清理（无法保证扫描不误报删除）。
  *
  * Safe cleanup for "cloud preview — delete local after upload":
@@ -803,21 +818,26 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
  *    local bytes read moments ago;
  * 3. the device-local eviction record is persisted before the file is moved to the bin, and
  *    rolled back if the move fails.
+ * The file is only ever moved to the recycle bin, and only while the vault trash option is
+ * "local" or "system"; with the bin disabled every delete is permanent, so nothing is removed —
+ * the same contract as the manual release (attachment_release).
  * Any failed step keeps the local file; without the journal nothing is deleted, because the
  * offline scan could not tell this cleanup apart from a user deletion.
  */
 export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: TFile, contentHash: string): Promise<boolean> {
   if (!plugin.settings.cloudPreviewEnabled || !plugin.settings.cloudPreviewAutoDeleteLocal) return false;
-  const ext = file.path.substring(file.path.lastIndexOf(".")).toLowerCase();
+  const { path } = file;
+  const ext = path.substring(path.lastIndexOf(".")).toLowerCase();
+  const scope = plugin.cloudAttachmentEviction?.currentScope();
   if (plugin.settings.cloudPreviewTypeRestricted && !FileCloudPreview.isRestrictedType(ext)) return false;
 
   await sleep(2000);
-  if (isPluginUnloading) return false;
+  if (isPluginUnloading || file.path !== path || !trashOptionAvailable(plugin.app.vault)) return false;
 
   try {
     const apiService = new HttpApiService(plugin);
     const serverInfo = await apiService.getFileInfo(file.path);
-    if (!serverInfo) return false;
+    if (!serverInfo || serverInfo.isRecycle || file.path !== path) return false;
 
     // 核对 path、size、mtime 是否一致；还要求服务端内容哈希就是本次上传的内容，
     // 大小和时间相同的旧记录不能当作"已收到"（haierkeys/fast-note-sync-service#512）；
@@ -876,29 +896,63 @@ export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: 
       return false;
     }
 
-    dump(`Cloud Preview: Auto delete verified file: ${file.path}`);
-    plugin.addIgnoredFile(file.path);
+    // 哈希计算期间可能经过较长时间：写日志前再核对一次文件身份/原路径/mtime/大小、设置与卸载状态，
+    // 任何一项变化都取消清理，避免删掉已被用户改动或替换的文件
+    // Hashing may have taken a while: re-check identity / path / mtime / size, settings and the
+    // unload flag right before journaling, so an edited or replaced file is never removed
+    const stillCurrent = () => !isPluginUnloading
+      && plugin.settings.cloudPreviewEnabled && plugin.settings.cloudPreviewAutoDeleteLocal
+      && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType(ext))
+      && file.path === path && trashOptionAvailable(plugin.app.vault)
+      && eviction === plugin.cloudAttachmentEviction && eviction.currentScope() === scope
+      && !plugin.isIgnoredFile(path)
+      && plugin.app.vault.getFileByPath(file.path) === file
+      && file.stat.size === size && file.stat.mtime === mtime;
+    if (!stillCurrent()) {
+      dump(`Cloud Preview: Auto delete skip, file or settings changed during verification for ${file.path}`);
+      return false;
+    }
+
+    dump(`Cloud Preview: Auto delete verified file: ${path}`);
     let recorded = false;
+    let moved = false;
+    let ignored = false;
     try {
       // 先记账再清理：崩溃/重扫时扫描不会把这次设备本地清理当作离线删除
       // Journal first, then clean up: a crash/rescan cannot mistake this for an offline delete
-      await eviction.record({ path: file.path, sha256: localSha256, size, evictedAt: Date.now() });
+      await eviction.record({ path, sha256: localSha256, size, evictedAt: Date.now() });
       recorded = true;
-      await vaultDelete(plugin.app.vault, file);
-      plugin.fileHashManager.removeFileHash(file.path);
+      if (!stillCurrent()) return false;
+      // 只屏蔽这次移入回收站产生的事件；无论移动成败都释放 ignored 状态
+      // Suppress only the events of this move; the ignored state is released either way
+      plugin.addIgnoredFile(path);
+      ignored = true;
+      await plugin.app.fileManager.trashFile(file);
+      // 复查：文件必须已不在原路径。仍在原位说明没有真正移入回收站，按失败处理保留保护日志的回滚
+      // Post-move check: the file must be gone from its original path; if it is still there the
+      // move did not take effect, so treat it as a failure and roll the record back
+      if (plugin.app.vault.getFileByPath(path) === file) {
+        dumpError(`Cloud Preview: Auto delete failed, file still present after trashFile for ${path}`);
+        return false;
+      }
+      moved = true;
+      plugin.fileHashManager.removeFileHash(path);
+      plugin.lastSyncMtime.delete(path);
       return true;
     } finally {
-      // 移动失败（本地文件仍在）或后续步骤失败：撤销驱逐记录，避免它继续屏蔽真实的用户删除
+      if (ignored) plugin.removeIgnoredFile(path);
+      // 移动失败（本地文件仍在）或后续步骤失败：撤销驱逐记录，避免它继续屏蔽真实的用户删除。
+      // 移动已生效时即使后续步骤失败也保留记录，否则扫描会把这次清理当成用户删除。
       // Move failed (local file still exists) or a later step failed: roll the record back so it
-      // cannot keep suppressing a genuine user deletion
-      if (recorded && plugin.app.vault.getFileByPath(file.path)) {
+      // cannot keep suppressing a genuine user deletion. Once the move took effect the record
+      // stays even if a later step fails, or the scan would report this cleanup as a deletion.
+      if (recorded && !moved && eviction.currentScope() === scope && plugin.app.vault.getFileByPath(path)) {
         try {
-          await eviction.remove(file.path);
+          await eviction.remove(path);
         } catch (error) {
-          dumpError(`Cloud Preview: failed to roll back eviction record for ${file.path}`, error);
+          dumpError(`Cloud Preview: failed to roll back eviction record for ${path}`, error);
         }
       }
-      plugin.removeIgnoredFile(file.path);
     }
   } catch (error) {
     dump(`Cloud Preview: Auto delete failed to fetch info for ${file.path}`, error);

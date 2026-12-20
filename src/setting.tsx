@@ -12,6 +12,7 @@ import { PathSuggestOptions } from "./views/path-suggest";
 import { DebugLogModal } from "./views/debug-log-modal";
 import { ConfirmModal } from "./views/confirm-modal";
 import { ShareManageModal } from "./views/share-manage-modal";
+import { CloudReleaseModal } from "./views/cloud-release-modal";
 import { AppWithInternal } from "./lib/utils/types";
 import { RuleEditor } from "./views/rule-editor";
 import { $ } from "./i18n/lang";
@@ -2022,6 +2023,11 @@ export class SettingTab extends PluginSettingTab {
         }),
       )
       this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.cloud.dynamic_attachment_desc"))
+
+      new Setting(set)
+        .setName($("setting.cloud.release_local"))
+        .setDesc($("setting.cloud.release_local_desc"))
+        .addButton((btn) => btn.setButtonText($("setting.cloud.release_scan")).onClick(() => new CloudReleaseModal(this.app, this.plugin).open()))
     }
   }
 
