@@ -129,6 +129,11 @@ export class CloudAttachmentEviction {
         return this.entries.has(this.key(this.scope(), path));
     }
 
+    /** 只读查询当前作用域内的驱逐记录，不触发写操作 / Read-only lookup in the current scope */
+    public get(path: string): CloudAttachmentEvictionRecord | null {
+        return this.entries.get(this.key(this.scope(), path)) ?? null;
+    }
+
     /** 记录一条驱逐；必须先于回收站移动完成落盘 / Persist before moving the file to the bin */
     public async record(input: CloudAttachmentEvictionInput): Promise<void> {
         await this.initialize();
