@@ -3,7 +3,7 @@ import { firstKeepWithoutBaseline } from "./remote_delete_guard";
 import { TFile, TAbstractFile, normalizePath, Platform, type Vault } from "obsidian";
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, normalizeServerTimestamp, sha256Hex } from "../utils/helpers";
+import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithSizeAsync, normalizeServerTimestamp, sha256Hex } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { advanceLiveSyncTime } from "./sync_state";
@@ -487,17 +487,39 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       const baseHash = plugin.fileHashManager.getPathHash(file.path)
       const lastSyncMtime = plugin.lastSyncMtime.get(file.path)
 
-      // --- 优化：先尝试从缓存获取有效哈希 ---
-      let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
-
-      if (contentHash !== null) {
+      // --- 优化：非实时事件可先尝试从缓存获取有效哈希；实时 modify 事件直接重算，避免同大小/同粒度 mtime 覆写被缓存吞掉 ---
+      let contentHash: string | null = eventEnter
+        ? null
+        : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+      let effectiveSize = file.stat.size;
+      if (contentHash === null) {
+        if (typeof hashFileWithSizeAsync === "function") {
+          const hashed = await hashFileWithSizeAsync(plugin.app, file.path);
+          contentHash = hashed.hash;
+          if (effectiveSize === 0 && hashed.size > 0) {
+            effectiveSize = hashed.size;
+          }
+        } else {
+          contentHash = await hashFileAsync(plugin.app, file.path);
+        }
+        logMemorySnapshot(`after modify hash ${file.path}`)
+      } else {
+        if (effectiveSize === 0) {
+          const cachedEntry = plugin.fileHashManager.getValidHashEntry?.(file.path, file.stat.mtime, file.stat.size);
+          if (cachedEntry && cachedEntry.size > 0) {
+            effectiveSize = cachedEntry.size;
+          }
+        }
         if (!forceCheck && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
           dump(`File modify intercepted (cache match): ${file.path}`)
           return
         }
-      } else {
-        contentHash = await hashFileAsync(plugin.app, file.path);
-        logMemorySnapshot(`after modify hash ${file.path}`)
+      }
+
+      if (effectiveSize !== file.stat.size && isLargeBinarySyncRisk(effectiveSize, plugin)) {
+        dump(`Skip file modify for large attachment after actual size check (${describeBinarySyncLimit(plugin)} limit): ${file.path}`, effectiveSize)
+        notifyLargeFileSkipped(plugin, file.path, effectiveSize, `Fast Note Sync skipped large file: ${file.path}`)
+        return
       }
 
       // 内容与上次同步一致、只有 mtime 变了（如打开 canvas 时 Obsidian 原样写回）：没有可上传的改动。
@@ -517,7 +539,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         contentHash: contentHash,
         mtime: file.stat.mtime,
         ctime: getSafeCtime(file.stat),
-        size: file.stat.size,
+        size: effectiveSize,
         ...buildBaselineFields(plugin, "file", file.path, contentHash),
         ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
         ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),

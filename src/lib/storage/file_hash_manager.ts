@@ -1,4 +1,4 @@
-import { hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, hashFileAsync, debounce, LocalStateFileMirror, computeMirrorDigest } from "../utils/helpers";
+import { hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, hashFileAsync, hashFileWithSizeAsync, isAndroidApp, debounce, LocalStateFileMirror, computeMirrorDigest } from "../utils/helpers";
 import { $ } from "../../i18n/lang";
 import type FastSync from "../../main";
 import { BaselineDeleteRecord, computeRemoteScope, parseScopedState, serializeScopedState, ScopedBaselineState } from "./baseline_scope";
@@ -287,6 +287,7 @@ export class FileHashManager {
         await scheduleHashTask(async () => {
           try {
             let contentHash: string;
+            let effectiveSize = file.stat.size;
 
             // 根据文件类型选择不同的哈希计算方式
             if (file.extension === "md") {
@@ -295,14 +296,22 @@ export class FileHashManager {
               contentHash = await hashContentAsync(content);
               content = null; // 显式释放引用 (Explicitly release reference)
             } else {
-              contentHash = await hashFileAsync(this.plugin.app, file.path);
+              if (typeof hashFileWithSizeAsync === "function") {
+                const hashed = await hashFileWithSizeAsync(this.plugin.app, file.path);
+                contentHash = hashed.hash;
+                if (hashed.size > 0 || effectiveSize === 0) {
+                  effectiveSize = hashed.size;
+                }
+              } else {
+                contentHash = await hashFileAsync(this.plugin.app, file.path);
+              }
               logMemorySnapshot(`after hash ${file.path}`);
             }
 
             this.hashMap.set(file.path, {
               hash: contentHash,
               mtime: file.stat.mtime,
-              size: file.stat.size
+              size: effectiveSize
             });
           } catch (error) {
             // 单个文件哈希计算失败不应中断整个构建过程
@@ -344,15 +353,27 @@ export class FileHashManager {
   }
 
   /**
+   * 获取有效的哈希缓存条目
+   * 如果缓存存在且 mtime/size 匹配，则返回缓存条目；
+   * 仅在 Android 平台兼容部分文件系统对非空文件误报 stat.size=0 的情况（桌面/iOS 不兜底，避免掩盖同毫秒清空文件）
+   */
+  getValidHashEntry(path: string, mtime: number, size: number, allowAndroidZeroSizeFallback?: boolean): HashCache | null {
+    const cache = this.hashMap.get(path);
+    if (!cache || cache.mtime !== mtime) return null;
+    if (cache.size === size) return cache;
+    const androidZeroFallback = allowAndroidZeroSizeFallback ?? (typeof isAndroidApp === "function" && isAndroidApp());
+    if (androidZeroFallback && size === 0 && cache.size > 0) {
+      return cache;
+    }
+    return null;
+  }
+
+  /**
    * 获取有效的哈希值
    * 如果缓存存在且 mtime/size 匹配，则返回缓存的哈希，否则返回 null
    */
   getValidHash(path: string, mtime: number, size: number): string | null {
-    const cache = this.hashMap.get(path);
-    if (cache && cache.mtime === mtime && cache.size === size) {
-      return cache.hash;
-    }
-    return null;
+    return this.getValidHashEntry(path, mtime, size)?.hash ?? null;
   }
 
   /**

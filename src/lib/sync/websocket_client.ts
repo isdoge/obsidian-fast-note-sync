@@ -6,6 +6,8 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 
 // WebSocket 连接常量
 const RECONNECT_BASE_DELAY = 1000; // 重连基础延迟 (毫秒)
+const CONNECT_TIMEOUT_MS = 6000; // WebSocket 握手超时 (毫秒)，避免弱网/认证页卡死在 CONNECTING
+const BUFFER_DRAIN_STALL_TIMEOUT_MS = 30000; // 发送缓冲区无进展超时 (毫秒)
 const NON_RECONNECT_REASONS = new Set([
   "AuthorizationFaild",
   "ClientClose",
@@ -44,6 +46,8 @@ export interface WebSocketClientOptions {
 
   serializeMessage?: (action: string, payload: unknown) => Uint8Array;
   deserializeMessage?: (data: Uint8Array) => { action: string; [key: string]: unknown } | null;
+  connectTimeoutMs?: number;
+  bufferDrainStallTimeoutMs?: number;
 }
 
 export class WebSocketClient {
@@ -62,6 +66,10 @@ export class WebSocketClient {
   public count = 0;
   private registerPromise: Promise<void> | null = null;
   public isRegister = true;
+  private connectTimeoutTimer: number | null = null;
+  private connectTimeoutMs: number;
+  private bufferDrainStallTimeoutMs: number;
+  private lastActivityAt = 0;
   
   private statusListeners: Set<(status: boolean) => void> = new Set();
   private activityListeners: Set<() => void> = new Set();
@@ -70,6 +78,8 @@ export class WebSocketClient {
   constructor(plugin: AppStoragePlugin, options: WebSocketClientOptions) {
     this.plugin = plugin;
     this.options = options;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    this.bufferDrainStallTimeoutMs = options.bufferDrainStallTimeoutMs ?? BUFFER_DRAIN_STALL_TIMEOUT_MS;
 
     const storageKey = getWsCountStorageKey(this.plugin);
     let storedCount = this.plugin.app.loadLocalStorage(storageKey) as string | null;
@@ -130,6 +140,7 @@ export class WebSocketClient {
   }
 
   public notifyActivity() {
+    this.lastActivityAt = Date.now();
     this.activityListeners.forEach(fn => fn());
     this.options.onActivity?.();
   }
@@ -177,27 +188,51 @@ export class WebSocketClient {
 
     const wsUrl = this.options.getWsUrl(this.count);
     if (isWsUrl(wsUrl)) {
-      this.ws = new WebSocket(wsUrl);
-      this.ws.binaryType = "arraybuffer";
+      const ws = new WebSocket(wsUrl);
+      this.ws = ws;
+      ws.binaryType = "arraybuffer";
       this.count++;
       this.plugin.app.saveLocalStorage(getWsCountStorageKey(this.plugin), this.count.toString());
 
-      this.ws.onerror = (error: Event) => {
+      this.clearConnectTimeout();
+      if (this.connectTimeoutMs > 0) {
+        this.connectTimeoutTimer = window.setTimeout(() => {
+          this.connectTimeoutTimer = null;
+          if (this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+          dump("WebSocket connect handshake timeout:", {
+            timeoutMs: this.connectTimeoutMs,
+            url: wsUrl,
+          });
+          this.cleanupWebSocket(ws);
+          this.ws = null as unknown as WebSocket;
+          this.isOpen = false;
+          this.isAuth = false;
+          this.useProtobuf = false;
+          this.notifyStatusChange(false);
+          if (this.isRegister) {
+            this.checkReconnect();
+          }
+        }, this.connectTimeoutMs);
+      }
+
+      ws.onerror = (error: Event) => {
         dump("WebSocket error:", {
           timestamp: safeMoment().format("YYYY-MM-DD HH:mm:ss.SSS"),
           url: wsUrl,
-          readyState: this.ws.readyState,
+          readyState: ws.readyState,
           error: error
         });
         this.notifyStatusChange(false);
       };
 
-      this.ws.onopen = (e: Event): void => {
+      ws.onopen = (e: Event): void => {
+        this.clearConnectTimeout();
         this.timeConnect = 0;
         this.hasNotifiedReconnectFailure = false;
         this.isAuth = false;
         this.useProtobuf = false;
         this.isOpen = true;
+        this.lastActivityAt = Date.now();
         dump("Service connected", {
           timestamp: safeMoment().format("YYYY-MM-DD HH:mm:ss.SSS"),
           url: wsUrl
@@ -205,7 +240,8 @@ export class WebSocketClient {
         this.options.onOpen?.(this);
       };
 
-      this.ws.onclose = (e: CloseEvent) => {
+      ws.onclose = (e: CloseEvent) => {
+        this.clearConnectTimeout();
         this.isAuth = false;
         this.useProtobuf = false;
         this.isOpen = false;
@@ -232,7 +268,8 @@ export class WebSocketClient {
         dump("Service close");
       };
 
-      this.ws.onmessage = (event: MessageEvent) => {
+      ws.onmessage = (event: MessageEvent) => {
+        this.lastActivityAt = Date.now();
         if (event.data instanceof ArrayBuffer || event.data instanceof Blob) {
           void (async () => {
             let buf: ArrayBuffer;
@@ -298,7 +335,15 @@ export class WebSocketClient {
     }
   }
 
+  private clearConnectTimeout() {
+    if (this.connectTimeoutTimer !== null) {
+      window.clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+  }
+
   private cleanupWebSocket(ws: WebSocket) {
+    this.clearConnectTimeout();
     if (!ws) return;
 
     ws.onopen = null;
@@ -316,6 +361,7 @@ export class WebSocketClient {
   }
 
   public unRegister(setUnregistered = false) {
+    this.clearConnectTimeout();
     window.clearTimeout(this.checkReConnectTimeout);
     this.timeConnect = 0;
     this.hasNotifiedReconnectFailure = false;
@@ -368,15 +414,81 @@ export class WebSocketClient {
     void this.register();
   }
 
-  private async waitForBufferDrain(maxBufferSize = 5 * 1024 * 1024): Promise<void> {
+  public forceReconnect(reason = "force"): void {
+    dump(`Forcing WebSocket reconnect (${reason})`);
+    if (this.ws || this.isOpen || this.isAuth || this.registerPromise) {
+      this.unRegister(false);
+    }
+    this.triggerReconnect();
+  }
+
+  public reconnectIfStale(staleMs = 45000, reason = "stale"): boolean {
+    if (!this.isRegister) {
+      return false;
+    }
+    if (!this.isConnected()) {
+      if (this.ws || this.registerPromise) {
+        this.forceReconnect(reason);
+      } else {
+        this.triggerReconnect();
+      }
+      return true;
+    }
+    if (this.lastActivityAt > 0 && Date.now() - this.lastActivityAt >= staleMs) {
+      this.forceReconnect(reason);
+      return true;
+    }
+    return false;
+  }
+
+  private forceCloseStalledSocket(ws: WebSocket, reason: string): void {
+    if (this.ws !== ws) return;
+    dumpError(`WebSocket buffer drain stalled, force-closing socket (${reason})`, {
+      bufferedAmount: ws.bufferedAmount,
+      readyState: ws.readyState,
+    });
+    this.cleanupWebSocket(ws);
+    this.ws = null as unknown as WebSocket;
+    this.isAuth = false;
+    this.useProtobuf = false;
+    this.isOpen = false;
+    this.notifyStatusChange(false);
+    this.options.onClose?.(this, 1006, reason);
+    if (this.isRegister) {
+      this.checkReconnect();
+    }
+  }
+
+  private async waitForBufferDrain(
+    maxBufferSize = 5 * 1024 * 1024,
+    stallTimeoutMs = this.bufferDrainStallTimeoutMs
+  ): Promise<boolean> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return;
+      return false;
     }
 
     const socket = this.ws;
+    let lastBuffered = socket.bufferedAmount;
+    let lastProgressAt = Date.now();
     while (this.ws === socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount > maxBufferSize) {
-      await new Promise(resolve => window.setTimeout(resolve, 50));
+      const currentBuffered = socket.bufferedAmount;
+      if (currentBuffered < lastBuffered) {
+        lastBuffered = currentBuffered;
+        lastProgressAt = Date.now();
+      } else {
+        if (currentBuffered > lastBuffered) {
+          lastBuffered = currentBuffered;
+        }
+        if (stallTimeoutMs > 0 && Date.now() - lastProgressAt >= stallTimeoutMs) {
+          this.forceCloseStalledSocket(socket, "BufferDrainStall");
+          return false;
+        }
+      }
+      const remaining = stallTimeoutMs > 0 ? stallTimeoutMs - (Date.now() - lastProgressAt) : 50;
+      const waitMs = Math.max(1, Math.min(50, remaining));
+      await new Promise(resolve => window.setTimeout(resolve, waitMs));
     }
+    return this.ws === socket && socket.readyState === WebSocket.OPEN;
   }
 
   public async SendMessage(action: string, data: unknown, before?: () => boolean, after?: () => void, finalCheck?: () => Promise<boolean>) {
@@ -387,7 +499,8 @@ export class WebSocketClient {
     const key = (data as { path?: string })?.path;
     const finishSending = key ? this.plugin.concurrencyLimiter?.protectSending(key) : undefined;
     try {
-      await this.waitForBufferDrain();
+      const drained = await this.waitForBufferDrain();
+      if (!drained) return false;
       if (before && before()) return true;
       if (finalCheck && !await finalCheck()) return true;
       if (before && before()) return true;
@@ -466,7 +579,10 @@ export class WebSocketClient {
       return 'cancelled';
     }
 
-    await this.waitForBufferDrain();
+    const drained = await this.waitForBufferDrain();
+    if (!drained) {
+      return 'closed';
+    }
 
     // 等待缓冲区排空期间连接可能已断开，发送前再次确认，避免对已关闭的 socket 调用 send()
     // Connection may have dropped while waiting for the buffer to drain; re-check before sending

@@ -224,6 +224,58 @@ export class ConflictResolveModal extends Modal {
     // 默认激活右侧编辑列，用户可直接开始编辑
     setActiveTab(2);
 
+    // 差异块定位与上下跳转：打开弹窗后自动滚动到第一个差异行，长笔记无需手工翻找
+    // Diff hunk navigation: auto-scroll to the first diff line on open and allow prev/next jumps
+    const diffHunks = collectDiffHunkAnchors(localDiffLines, remoteDiffLines);
+    if (diffHunks.length > 0) {
+      let currentHunkIdx = 0;
+      const navBar = container.createDiv({ cls: "conflict-diff-nav" });
+      container.insertBefore(navBar, tabBar);
+
+      const prevBtn = navBar.createEl("button", {
+        text: $("ui.conflict.prev_diff") || "上一处差异",
+        cls: "conflict-diff-nav-btn",
+      });
+      const counterEl = navBar.createSpan({ cls: "conflict-diff-nav-counter" });
+      const nextBtn = navBar.createEl("button", {
+        text: $("ui.conflict.next_diff") || "下一处差异",
+        cls: "conflict-diff-nav-btn",
+      });
+
+      const scrollColumnToLine = (scrollEl: HTMLDivElement, lineIndex: number) => {
+        if (lineIndex < 0 || lineIndex >= scrollEl.children.length) return;
+        const child = scrollEl.children[lineIndex] as HTMLElement;
+        if (!child) return;
+        scrollEl.scrollTop = Math.max(0, child.offsetTop - 48);
+      };
+
+      const jumpToHunk = (idx: number) => {
+        if (diffHunks.length === 0) return;
+        currentHunkIdx = ((idx % diffHunks.length) + diffHunks.length) % diffHunks.length;
+        const anchor = diffHunks[currentHunkIdx];
+        counterEl.setText($("ui.conflict.diff_position", {
+          current: String(currentHunkIdx + 1),
+          total: String(diffHunks.length),
+        }) || `${currentHunkIdx + 1} / ${diffHunks.length}`);
+
+        activeSource = null;
+        if (anchor.localIndex >= 0) scrollColumnToLine(localScrollEl, anchor.localIndex);
+        if (anchor.remoteIndex >= 0) scrollColumnToLine(remoteScrollEl, anchor.remoteIndex);
+        if (anchor.editorLineNumber !== undefined && anchor.editorLineNumber >= 1) {
+          const editorChild = lineNumbers.children[anchor.editorLineNumber - 1] as HTMLElement | undefined;
+          if (editorChild) {
+            textarea.scrollTop = Math.max(0, editorChild.offsetTop - 48);
+            lineNumbers.scrollTop = textarea.scrollTop;
+          }
+        }
+      };
+
+      prevBtn.onClickEvent(() => jumpToHunk(currentHunkIdx - 1));
+      nextBtn.onClickEvent(() => jumpToHunk(currentHunkIdx + 1));
+
+      window.requestAnimationFrame(() => jumpToHunk(0));
+    }
+
     const scrollContainers = [localScrollEl, remoteScrollEl, textarea];
     let activeSource: HTMLElement | null = null;
 
@@ -745,6 +797,87 @@ export class ConflictResolveModal extends Modal {
     ConflictResolveModal.activePaths.delete(this.file.path);
     this.contentEl.empty();
   }
+}
+
+export interface DiffHunkAnchor {
+  localIndex: number;
+  remoteIndex: number;
+  editorLineNumber?: number;
+}
+
+/**
+ * 收集左右差异栏中每段连续变更（hunk）的起始位置，用于打开时自动定位首个差异及上下跳转。
+ * Collect start anchors of contiguous diff hunks across local/remote columns for auto-jump and prev/next navigation.
+ */
+export function collectDiffHunkAnchors(
+  localDiffLines: DiffLine[],
+  remoteDiffLines: DiffLine[]
+): DiffHunkAnchor[] {
+  const anchors: DiffHunkAnchor[] = [];
+  const seenRemote = new Set<number>();
+
+  let inLocalHunk = false;
+  for (let i = 0; i < localDiffLines.length; i++) {
+    const line = localDiffLines[i];
+    if (line.type !== "normal") {
+      if (!inLocalHunk) {
+        inLocalHunk = true;
+        let remoteIdx = -1;
+        if (line.baseLineNumber !== undefined) {
+          remoteIdx = remoteDiffLines.findIndex(r => r.baseLineNumber === line.baseLineNumber);
+        }
+        if (remoteIdx === -1 && i < remoteDiffLines.length) {
+          remoteIdx = i;
+        }
+        if (remoteIdx >= 0) seenRemote.add(remoteIdx);
+        anchors.push({
+          localIndex: i,
+          remoteIndex: remoteIdx,
+          editorLineNumber: line.lineNumber,
+        });
+      }
+    } else {
+      inLocalHunk = false;
+    }
+  }
+
+  let inRemoteHunk = false;
+  for (let j = 0; j < remoteDiffLines.length; j++) {
+    const line = remoteDiffLines[j];
+    if (line.type !== "normal") {
+      if (!inRemoteHunk) {
+        inRemoteHunk = true;
+        if (seenRemote.has(j)) continue;
+        let localIdx = -1;
+        if (line.baseLineNumber !== undefined) {
+          localIdx = localDiffLines.findIndex(l => l.baseLineNumber === line.baseLineNumber);
+        }
+        if (localIdx === -1 && j < localDiffLines.length) {
+          localIdx = j;
+        }
+        const localMatch = localIdx >= 0 ? localDiffLines[localIdx] : undefined;
+        const overlapsExisting = anchors.some(a =>
+          (localIdx >= 0 && Math.abs(a.localIndex - localIdx) <= 1) ||
+          (a.remoteIndex >= 0 && Math.abs(a.remoteIndex - j) <= 1)
+        );
+        if (!overlapsExisting) {
+          anchors.push({
+            localIndex: localIdx,
+            remoteIndex: j,
+            editorLineNumber: localMatch?.lineNumber ?? line.lineNumber,
+          });
+        }
+      }
+    } else {
+      inRemoteHunk = false;
+    }
+  }
+
+  return anchors.sort((a, b) => {
+    const ka = a.localIndex >= 0 ? a.localIndex : a.remoteIndex;
+    const kb = b.localIndex >= 0 ? b.localIndex : b.remoteIndex;
+    return ka - kb;
+  });
 }
 
 /**

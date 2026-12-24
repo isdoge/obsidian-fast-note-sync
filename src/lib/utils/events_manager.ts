@@ -21,6 +21,12 @@ export class EventManager {
   private deferredRenameModifies: Set<string> = new Set()
   private blurTimer: number | null = null
   private resumeTimer: number | null = null
+  // 休眠/唤醒时钟跳变检测：系统合盖/后台挂起恢复后，半开 TCP 连接常需等待心跳超时才会断开；
+  // 15s 轮询发现墙钟跳变超过 30s 时主动检测并重连过期连接
+  // Sleep/wake clock-jump detector: after OS sleep/suspend, half-open TCP sockets wait for heartbeat
+  // timeout; a 15s interval detecting a >30s wall-clock jump proactively reconnects stale sockets
+  private wakeCheckTimer: number | null = null
+  private lastWakeTickAt = 0
   // 注册/认证/抢锁重试定时器，stop()（含插件卸载）时统一清理
   // Registration / auth / lock retry timers; all cleared by stop() (including plugin unload)
   private retryTimers: Set<number> = new Set()
@@ -73,6 +79,7 @@ export class EventManager {
     window.addEventListener("visibilitychange", this.onVisibilityChange)
     window.addEventListener("online", this.onOnline)
     window.addEventListener("offline", this.onOffline)
+    this.startWakeCheck()
 
     // 注册插件卸载时的清理逻辑
     this.plugin.register(() => {
@@ -108,6 +115,27 @@ export class EventManager {
       window.clearTimeout(this.resumeTimer)
       this.resumeTimer = null
     }
+    if (this.wakeCheckTimer) {
+      window.clearInterval(this.wakeCheckTimer)
+      this.wakeCheckTimer = null
+    }
+  }
+
+  private startWakeCheck() {
+    if (this.wakeCheckTimer) {
+      window.clearInterval(this.wakeCheckTimer)
+    }
+    this.lastWakeTickAt = Date.now()
+    this.wakeCheckTimer = window.setInterval(() => {
+      const now = Date.now()
+      const elapsed = now - this.lastWakeTickAt
+      this.lastWakeTickAt = now
+      // 15s 定时器实际间隔超过 30s，说明系统经历过休眠或进程挂起
+      if (elapsed > 30000) {
+        dump(`EventManager: clock jump detected (${elapsed}ms), checking websocket staleness`)
+        this.plugin.websocket?.reconnectIfStale?.(15000, "wake")
+      }
+    }, 15000)
   }
 
   /**

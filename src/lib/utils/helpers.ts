@@ -579,21 +579,44 @@ async function readRange(app: App, path: string, offset: number, length: number)
   }
 }
 
-/**
- * 直接通过文件路径计算哈希 (优化：大文件仅读取头/中/尾，避免 OOM)
- * Calculate hash directly from file path (Optimization: read only head/tail for large files to avoid OOM)
- */
-export const hashFileAsync = async function (app: App, path: string): Promise<string> {
-  const stat = await app.vault.adapter.stat(path)
-  if (!stat) return "0"
+export const isAndroidApp = function (): boolean {
+  return Boolean((Platform as { isAndroidApp?: boolean } | undefined)?.isAndroidApp)
+}
 
-  const size = stat.size
+/**
+ * 直接通过文件路径计算哈希并返回实际字节大小 (优化：大文件仅读取头/中/尾，避免 OOM；
+ * 兼容部分 Android 设备 stat.size 误报为 0 的情况，按实际读取字节数参与采样与返回)
+ * Calculate hash and effective byte length from file path (head/mid/tail sampling for large files;
+ * handles Android devices that falsely report stat.size=0 by using actual read byte length).
+ */
+export const hashFileWithSizeAsync = async function (app: App, path: string): Promise<{ hash: string; size: number }> {
+  const stat = await app.vault.adapter.stat(path)
+  if (!stat) return { hash: "0", size: 0 }
+
+  let size = stat.size
   let view: Uint8Array
 
   if (size <= FILE_HASH_THRESHOLD) {
     // 小文件直接读取 (Read small files directly)
     const buffer = await app.vault.adapter.readBinary(path)
-    view = new Uint8Array(buffer)
+    const fullView = new Uint8Array(buffer)
+    // 部分 Android 文件系统对非空文件误报 stat.size=0；按实际字节数修正，超阈值时仍按头/中/尾三段采样对齐服务端
+    if (size === 0 && fullView.byteLength > 0) {
+      size = fullView.byteLength
+    }
+    if (size > FILE_HASH_THRESHOLD) {
+      const midOffset = computeMidSliceStart(size)
+      view = new Uint8Array(FILE_HASH_SLICE_SIZE * 3)
+      const headLen = Math.min(size, FILE_HASH_SLICE_SIZE)
+      const tailLen = Math.min(size, FILE_HASH_SLICE_SIZE)
+      const tailStart = Math.max(0, size - tailLen)
+      const midLen = Math.min(FILE_HASH_SLICE_SIZE, size - midOffset)
+      view.set(fullView.subarray(0, headLen), 0)
+      view.set(fullView.subarray(midOffset, midOffset + midLen), FILE_HASH_SLICE_SIZE)
+      view.set(fullView.subarray(tailStart, size), FILE_HASH_SLICE_SIZE * 2)
+    } else {
+      view = fullView
+    }
   } else {
     // 大文件优化：优先使用 fetch + Range 仅读取前 5MB、中间 5MB 和后 5MB (Large file optimization: try fetch head/middle/tail 5MB)
     const midOffset = computeMidSliceStart(size)
@@ -632,6 +655,15 @@ export const hashFileAsync = async function (app: App, path: string): Promise<st
 
   const hash = await computeRollingHash(view)
   dump(`[HashFile] [Calc] path=${path} size=${formatFileSize(size)} hash=${hash}`)
+  return { hash, size }
+}
+
+/**
+ * 直接通过文件路径计算哈希 (优化：大文件仅读取头/中/尾，避免 OOM)
+ * Calculate hash directly from file path (Optimization: read only head/tail for large files to avoid OOM)
+ */
+export const hashFileAsync = async function (app: App, path: string): Promise<string> {
+  const { hash } = await hashFileWithSizeAsync(app, path)
   return hash
 }
 

@@ -5,9 +5,28 @@ import * as React from "react";
 const safeMoment = moment as unknown as (inp?: unknown) => { format(format: string): string };
 
 import { SyncLogManager, SyncLog } from "../lib/sync/sync_log_manager";
+import { retrySingleFile } from "../lib/sync/operator";
+import { ConfirmModal } from "./confirm-modal";
 import { MenuItemWithInternal } from "../lib/utils/types";
 import { $ } from "../i18n/lang";
 import FastSync from "../main";
+
+export type LogBehaviorFilter = "all" | "upload" | "download" | "delete" | "rename" | "conflict";
+
+export function classifyLogBehavior(log: Pick<SyncLog, "action" | "type">): Exclude<LogBehaviorFilter, "all"> | "other" {
+    const action = (log.action || "").toLowerCase();
+    if (action.includes("conflict")) return "conflict";
+    if (action.includes("delete")) return "delete";
+    if (action.includes("rename")) return "rename";
+    if (action.includes("download") || log.type === "receive") return "download";
+    if (action.includes("upload") || action.includes("modify") || action.includes("create") || log.type === "send") return "upload";
+    return "other";
+}
+
+export function isAbnormalLog(log: Pick<SyncLog, "status" | "category">): boolean {
+    if (log.category === "summary") return log.status !== "success";
+    return log.status !== "success";
+}
 
 
 export const SYNC_LOG_VIEW_TYPE = "fns-sync-log-view";
@@ -339,6 +358,7 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
 
     // 筛选与分页状态
     const [categoryFilter, setCategoryFilter] = React.useState<string>('all');
+    const [behaviorFilter, setBehaviorFilter] = React.useState<LogBehaviorFilter>('all');
     const [typeFilter, setTypeFilter] = React.useState<string>('all');
     // "仅看失败"：懒初始化时消费一次 SyncLogManager 上挂起的标记（状态栏点红点跳转时设置）
     // "Failed only": lazily consume the pending flag set on SyncLogManager once (set when jumping
@@ -346,9 +366,51 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
     const [onlyFailed, setOnlyFailed] = React.useState<boolean>(
         () => SyncLogManager.getInstance().consumePendingOnlyFailedFilter()
     );
+    const [onlyAbnormal, setOnlyAbnormal] = React.useState<boolean>(false);
+    const [retryingPaths, setRetryingPaths] = React.useState<Record<string, boolean>>({});
     const [showMobileFilters, setShowMobileFilters] = React.useState<boolean>(false);
     const [currentPage, setCurrentPage] = React.useState<number>(1);
     const pageSize = 20;
+
+    const handleRetrySingleFile = React.useCallback(async (log: SyncLog) => {
+        const targetPath = log.path;
+        if (!targetPath) return;
+        setRetryingPaths(prev => ({ ...prev, [targetPath]: true }));
+        try {
+            await retrySingleFile(plugin, targetPath, log.category);
+        } finally {
+            setRetryingPaths(prev => {
+                if (!prev[targetPath]) return prev;
+                const next = { ...prev };
+                delete next[targetPath];
+                return next;
+            });
+        }
+    }, [plugin]);
+
+    const toggleOnlyFailed = React.useCallback(() => {
+        setOnlyFailed(prev => {
+            const next = !prev;
+            if (next) setOnlyAbnormal(false);
+            return next;
+        });
+    }, []);
+
+    const toggleOnlyAbnormal = React.useCallback(() => {
+        setOnlyAbnormal(prev => {
+            const next = !prev;
+            if (next) setOnlyFailed(false);
+            return next;
+        });
+    }, []);
+
+    const resetAllFilters = React.useCallback(() => {
+        setCategoryFilter('all');
+        setBehaviorFilter('all');
+        setTypeFilter('all');
+        setOnlyFailed(false);
+        setOnlyAbnormal(false);
+    }, []);
 
     React.useEffect(() => {
         if (onlyFailed) {
@@ -359,7 +421,10 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
     React.useEffect(() => {
         // 已挂载状态下，状态栏点击红点跳转也走此事件切到"仅看失败"
         // While already mounted, clicking the status bar red dot also switches via this event
-        const handler = () => setOnlyFailed(true);
+        const handler = () => {
+            setOnlyAbnormal(false);
+            setOnlyFailed(true);
+        };
         (plugin.app.workspace as unknown as { on: (name: string, cb: () => void) => void })
             .on('fns:log-view-set-only-failed', handler);
         return () => {
@@ -432,7 +497,7 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
         if (scrollRef.current) {
             scrollRef.current.scrollTop = 0; // 切换筛选/分页时回到顶部
         }
-    }, [currentPage, categoryFilter, typeFilter, onlyFailed]);
+    }, [currentPage, categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal]);
 
     // 筛选逻辑
     const filteredLogs = React.useMemo(() => {
@@ -440,20 +505,22 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
             const matchVault = !log.vault || log.vault === plugin.settings.vault;
             if (!matchVault) return false;
 
-            // "仅看失败"独立于类别/方向筛选：只看失败项，跳过小结/扫描等非失败卡片
-            // "Failed only" is independent of category/direction filters: only failed items,
-            // skipping non-failure cards like summaries/scans
+            // "仅看失败"与"仅看非正常"互斥，独立于类别/方向筛选
             if (onlyFailed) {
                 return log.status === 'error';
             }
+            if (onlyAbnormal) {
+                return isAbnormalLog(log);
+            }
 
             if (log.category === 'summary') {
-                const showSummary = (categoryFilter === 'all' || categoryFilter === 'other') && typeFilter === 'all';
+                const showSummary = (categoryFilter === 'all' || categoryFilter === 'other') && typeFilter === 'all' && behaviorFilter === 'all';
                 if (!showSummary) return false;
             } else {
                 const matchCategory = categoryFilter === 'all' || log.category === categoryFilter;
                 const matchType = typeFilter === 'all' || log.type === typeFilter;
-                if (!matchCategory || !matchType) return false;
+                const matchBehavior = behaviorFilter === 'all' || classifyLogBehavior(log) === behaviorFilter;
+                if (!matchCategory || !matchType || !matchBehavior) return false;
             }
             return true;
         });
@@ -467,7 +534,7 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
             }
             return b.timestamp - a.timestamp;
         });
-    }, [logs, categoryFilter, typeFilter, onlyFailed, plugin.settings.vault]);
+    }, [logs, categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal, plugin.settings.vault]);
 
     // 分页逻辑
     const paginatedLogs = React.useMemo(() => {
@@ -480,11 +547,22 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
     // 当筛选条件改变时重置页码
     React.useEffect(() => {
         setCurrentPage(1);
-    }, [categoryFilter, typeFilter, onlyFailed]);
+    }, [categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal]);
 
     const clearLogs = () => {
-        void SyncLogManager.getInstance().clearLogs();
-        setCurrentPage(1);
+        if (logs.length === 0) return;
+        new ConfirmModal(
+            plugin.app,
+            $("ui.log.clear_confirm_title"),
+            $("ui.log.clear_confirm_desc"),
+            () => {
+                void SyncLogManager.getInstance().clearLogs();
+                setCurrentPage(1);
+            },
+            $("ui.log.clear"),
+            $("ui.button.cancel"),
+            true
+        ).open();
     };
 
     const categories = [
@@ -496,11 +574,22 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
         { id: 'other', label: $("ui.log.category_other") },
     ];
 
+    const behaviors: Array<{ id: LogBehaviorFilter; label: string }> = [
+        { id: 'all', label: $("ui.log.filter_all") },
+        { id: 'upload', label: $("ui.log.behavior_upload") },
+        { id: 'download', label: $("ui.log.behavior_download") },
+        { id: 'delete', label: $("ui.log.behavior_delete") },
+        { id: 'rename', label: $("ui.log.behavior_rename") },
+        { id: 'conflict', label: $("ui.log.behavior_conflict") },
+    ];
+
     const types = [
         { id: 'all', label: $("ui.log.filter_all") },
         { id: 'send', label: $("ui.log.type_send") },
         { id: 'receive', label: $("ui.log.type_receive") },
     ];
+
+    const hasActiveFilter = categoryFilter !== 'all' || behaviorFilter !== 'all' || typeFilter !== 'all' || onlyFailed || onlyAbnormal;
 
     const showFilterMenu = (e: React.MouseEvent) => {
         if (Platform.isMobile) {
@@ -552,25 +641,44 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
             });
         });
 
-        // "仅看失败"独立开关
-        // "Failed only" standalone toggle
+        // 行为筛选子菜单
+        menu.addItem((item: MenuItem) => {
+            const internalItem = item as MenuItemWithInternal;
+            internalItem.setTitle($("ui.log.filter_behavior"))
+                .setIcon("activity")
+                .setSection("behavior");
+
+            const subMenu = internalItem.setSubmenu();
+            behaviors.forEach(b => {
+                subMenu.addItem((subItem: MenuItem) => {
+                    subItem.setTitle(b.label)
+                        .setChecked(behaviorFilter === b.id)
+                        .onClick(() => setBehaviorFilter(b.id));
+                });
+            });
+        });
+
+        // "仅看失败"与"仅看非正常"独立开关（互斥）
+        // "Failed only" and "Abnormal only" standalone mutually-exclusive toggles
         menu.addSeparator();
         menu.addItem((item: MenuItem) => {
             item.setTitle($("ui.log.filter_only_failed"))
                 .setIcon("octagon-alert")
                 .setChecked(onlyFailed)
-                .onClick(() => setOnlyFailed(prev => !prev));
+                .onClick(toggleOnlyFailed);
+        });
+        menu.addItem((item: MenuItem) => {
+            item.setTitle($("ui.log.filter_only_abnormal"))
+                .setIcon("alert-triangle")
+                .setChecked(onlyAbnormal)
+                .onClick(toggleOnlyAbnormal);
         });
 
         menu.addSeparator();
         menu.addItem((item: MenuItem) => {
             item.setTitle($("ui.button.reset"))
                 .setIcon("rotate-ccw")
-                .onClick(() => {
-                    setCategoryFilter('all');
-                    setTypeFilter('all');
-                    setOnlyFailed(false);
-                });
+                .onClick(resetAllFilters);
         });
 
         (menu as unknown as { showAtMouseEvent(e: MouseEvent): void }).showAtMouseEvent(e.nativeEvent);
@@ -607,7 +715,7 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                     </button>
                     <button
                         onClick={showFilterMenu}
-                        className={`fns-sync-log-clear-btn clickable-icon ${(showMobileFilters || onlyFailed) ? 'is-active' : ''}`}
+                        className={`fns-sync-log-clear-btn clickable-icon ${(showMobileFilters || hasActiveFilter) ? 'is-active' : ''}`}
                         title={$("ui.log.filter")}
                     >
                         <ObsidianIcon icon="filter" />
@@ -656,23 +764,39 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                         </div>
                     </div>
                     <div className="filter-group">
+                        <div className="filter-label">{$("ui.log.filter_behavior")}</div>
+                        <div className="filter-chips">
+                            {behaviors.map(b => (
+                                <div
+                                    key={b.id}
+                                    className={`filter-chip ${behaviorFilter === b.id ? 'is-active' : ''}`}
+                                    onClick={() => setBehaviorFilter(b.id)}
+                                >
+                                    {b.label}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                    <div className="filter-group">
                         <div className="filter-chips">
                             <div
                                 className={`filter-chip ${onlyFailed ? 'is-active' : ''}`}
-                                onClick={() => setOnlyFailed(prev => !prev)}
+                                onClick={toggleOnlyFailed}
                             >
                                 {$("ui.log.filter_only_failed")}
+                            </div>
+                            <div
+                                className={`filter-chip ${onlyAbnormal ? 'is-active' : ''}`}
+                                onClick={toggleOnlyAbnormal}
+                            >
+                                {$("ui.log.filter_only_abnormal")}
                             </div>
                         </div>
                     </div>
                     <div className="filter-footer">
                         <button
                             className="filter-reset-btn"
-                            onClick={() => {
-                                setCategoryFilter('all');
-                                setTypeFilter('all');
-                                setOnlyFailed(false);
-                            }}
+                            onClick={resetAllFilters}
                         >
                             {$("ui.button.reset")}
                         </button>
@@ -781,6 +905,20 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                         {$(`ui.log.type_${log.type}`)}
                                     </span>
                                     <div className="fns-sync-log-header-right">
+                                        {log.status === 'error' && log.path && ['note', 'attachment', 'config'].includes(log.category) && (
+                                            <button
+                                                type="button"
+                                                className="fns-sync-log-retry-btn"
+                                                disabled={Boolean(retryingPaths[log.path])}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    void handleRetrySingleFile(log);
+                                                }}
+                                                title={$("ui.log.retry_single")}
+                                            >
+                                                {retryingPaths[log.path] ? $("ui.log.retrying") : $("ui.log.retry_single")}
+                                            </button>
+                                        )}
                                         {log.progress !== undefined && (log.status === 'pending' || (log.status === 'success' && log.progress === 100)) && (
                                             <span className="fns-sync-log-progress-percentage">{log.progress}%</span>
                                         )}

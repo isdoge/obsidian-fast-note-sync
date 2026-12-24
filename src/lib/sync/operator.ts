@@ -1,9 +1,9 @@
 import { TFolder, TFile, normalizePath } from "obsidian";
 
-import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, sweepStalledDownloadSessions, invalidateFileDownloads, isAttachmentUploadActive } from "./operator_file";
-import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, getPluginDir } from "../utils/helpers";
-import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configAllPaths, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
-import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, conflictBackupPaths, probeEmptyNoteInsteadOfUpload } from "./operator_note";
+import { fileModify, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, sweepStalledDownloadSessions, invalidateFileDownloads, isAttachmentUploadActive } from "./operator_file";
+import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, getPluginDir } from "../utils/helpers";
+import { configModify, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configAllPaths, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
+import { noteModify, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, conflictBackupPaths, probeEmptyNoteInsteadOfUpload } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 // 诊断通道：测试会以最小 stub 注入本模块，调用处统一用可选调用，缺失时静默跳过
 // Diagnostics channel: tests inject minimal stubs, so calls are optional and silently skipped when absent
@@ -106,6 +106,88 @@ export const rebuildAllHashes = async (plugin: FastSync) => {
 export const clearAllHashes = async (plugin: FastSync) => {
   plugin.fileHashManager.clearAll();
   plugin.configHashManager.clearAll();
+};
+
+/**
+ * 从同步日志对单个失败文件发起手动重试（只读/同步中/存在未解决冲突时安全拦截）
+ * Retry a single failed file from the sync log view with readonly/syncing/conflict guards.
+ */
+export const retrySingleFile = async (
+  plugin: FastSync,
+  rawPath: string,
+  category?: string
+): Promise<boolean> => {
+  const normalizedPath = normalizePath(rawPath);
+  if (!normalizedPath) return false;
+
+  const connected = plugin.websocket?.isConnected
+    ? plugin.websocket.isAuth && plugin.websocket.isConnected()
+    : false;
+  if (!connected) {
+    plugin.websocket?.triggerReconnect?.();
+    showSyncNotice($("ui.log.retry_reconnecting"));
+    return false;
+  }
+  if (plugin.isSyncing) {
+    showSyncNotice($("ui.log.retry_syncing"));
+    return false;
+  }
+  if (plugin.settings.readonlySyncEnabled) {
+    showSyncNotice($("ui.log.retry_readonly"));
+    return false;
+  }
+  if (plugin.syncState?.conflictedPaths?.has(normalizedPath)) {
+    showSyncNotice($("ui.log.retry_conflict"));
+    return false;
+  }
+
+  const isConfig = category === "config" || isPathInConfigSyncDirs(normalizedPath, plugin);
+  const isNote = !isConfig && (category === "note" || normalizedPath.toLowerCase().endsWith(".md"));
+
+  try {
+    if (isConfig) {
+      if (!plugin.settings.configSyncEnabled) {
+        showSyncNotice($("ui.log.retry_config_disabled"));
+        return false;
+      }
+      const isVirtual = plugin.localStorageManager?.isVirtualPath?.(normalizedPath) ?? false;
+      if (isVirtual) {
+        const key = plugin.localStorageManager.pathToKey(normalizedPath);
+        const value = key ? plugin.localStorageManager.getItemValue(key) : null;
+        if (value === null) {
+          showSyncNotice($("ui.log.file_not_found"));
+          return false;
+        }
+        await configModify(normalizedPath, plugin, false, value, true);
+        showSyncNotice($("ui.log.retry_triggered"));
+        return true;
+      }
+      if (!(await plugin.app.vault.adapter.exists(normalizedPath))) {
+        showSyncNotice($("ui.log.file_not_found"));
+        return false;
+      }
+      await configModify(normalizedPath, plugin, false, undefined, true);
+      showSyncNotice($("ui.log.retry_triggered"));
+      return true;
+    }
+
+    const file = plugin.app.vault.getAbstractFileByPath(normalizedPath);
+    if (!(file instanceof TFile)) {
+      showSyncNotice($("ui.log.file_not_found"));
+      return false;
+    }
+    if (isNote) {
+      await noteModify(file, plugin, false);
+    } else {
+      await fileModify(file, plugin, false, true);
+    }
+    showSyncNotice($("ui.log.retry_triggered"));
+    return true;
+  } catch (err) {
+    dumpError(`retrySingleFile failed: ${normalizedPath}`, err);
+    showSyncNotice($("ui.log.retry_failed"));
+    return false;
+  }
 };
 
 type ScannedHashMap = Map<string, { hash: string; mtime: number; size: number }>;

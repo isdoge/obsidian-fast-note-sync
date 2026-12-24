@@ -371,6 +371,17 @@ export class WebSocketManager {
   public triggerReconnect() {
     this.client.triggerReconnect();
   }
+  public forceReconnect(reason = "force") {
+    this.client.forceReconnect(reason);
+    this.cleanupDisconnectedSync();
+  }
+  public reconnectIfStale(staleMs = 45000, reason = "stale"): boolean {
+    const reconnected = this.client.reconnectIfStale(staleMs, reason);
+    if (reconnected) {
+      this.cleanupDisconnectedSync();
+    }
+    return reconnected;
+  }
   public SendMessage(action: WSAction.WSSendAction, data: unknown, before?: () => boolean, after?: () => void, context?: string) {
     const queue = this.plugin.retryQueue;
     const guard = queue?.sendGuard(action, data as { path?: string; oldPath?: string });
