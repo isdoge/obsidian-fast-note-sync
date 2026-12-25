@@ -1623,6 +1623,9 @@
   border-radius: 4px;
   cursor: pointer;
 }
+.fns-sync-log-container .fns-sync-log-item .fns-sync-log-item-header .fns-sync-log-header-right .fns-integrity-alert-btn {
+  color: var(--text-warning);
+}
 .fns-sync-log-container .fns-sync-log-item .fns-sync-log-item-header .fns-sync-log-header-right .fns-sync-log-status-tag {
   font-size: 12px;
   font-weight: bold;
@@ -5505,4 +5508,117 @@ body .suggestion-container {
 
 .is-mobile .fns-blog-source-dir-hint {
   justify-content: flex-start;
+}
+
+.fns-fix-rename-modal .fns-fix-rename-path {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+}
+.fns-fix-rename-modal .fns-fix-rename-path-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+.fns-fix-rename-modal .fns-fix-rename-path-value {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+  word-break: break-all;
+}
+.fns-fix-rename-modal .fns-fix-rename-notice {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary-alt);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+.fns-fix-rename-modal .fns-fix-rename-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.fns-fix-rename-modal .fns-fix-rename-input {
+  width: 100%;
+}
+.fns-fix-rename-modal .fns-fix-rename-error {
+  min-height: 18px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-error);
+  margin-bottom: 12px;
+}
+.fns-fix-rename-modal .fns-fix-rename-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.fns-integrity-modal .fns-integrity-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  margin-bottom: 12px;
+}
+.fns-integrity-modal .fns-integrity-status.is-risk {
+  border: 1px solid var(--text-warning);
+}
+.fns-integrity-modal .fns-integrity-status-title {
+  font-weight: 600;
+}
+.fns-integrity-modal .fns-integrity-status-sub {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.fns-integrity-modal .fns-integrity-advice {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  margin-bottom: 12px;
+}
+.fns-integrity-modal .fns-integrity-advice ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+.fns-integrity-modal .fns-integrity-section-title {
+  font-weight: 600;
+  font-size: var(--font-ui-small);
+  margin-bottom: 6px;
+}
+.fns-integrity-modal .fns-integrity-events {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  margin-bottom: 14px;
+}
+.fns-integrity-modal .fns-integrity-event {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+}
+.fns-integrity-modal .fns-integrity-event-title {
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+}
+.fns-integrity-modal .fns-integrity-event-meta {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-top: 2px;
+  word-break: break-all;
+}
+.fns-integrity-modal .fns-integrity-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }

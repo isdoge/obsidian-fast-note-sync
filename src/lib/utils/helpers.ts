@@ -583,6 +583,44 @@ export const isAndroidApp = function (): boolean {
   return Boolean((Platform as { isAndroidApp?: boolean } | undefined)?.isAndroidApp)
 }
 
+export const PORTABLE_INVALID_FILENAME_CHARS = '<>:"/\\|?*'
+
+export const findPortableInvalidFileNameChars = function (name: string): string[] {
+  const found: string[] = []
+  const seen = new Set<string>()
+  for (const ch of name) {
+    if (PORTABLE_INVALID_FILENAME_CHARS.includes(ch) || ch.charCodeAt(0) < 32) {
+      const label = ch.charCodeAt(0) < 32 ? `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}` : ch
+      if (!seen.has(label)) {
+        seen.add(label)
+        found.push(label)
+      }
+    }
+  }
+  return found
+}
+
+export const sanitizePortableFileName = function (name: string): string {
+  let out = ""
+  for (const ch of name) {
+    if (PORTABLE_INVALID_FILENAME_CHARS.includes(ch) || ch.charCodeAt(0) < 32) continue
+    out += ch
+  }
+  return out.replace(/[. ]+$/g, "").trim()
+}
+
+export const getPathBaseName = function (p: string): string {
+  const normalized = p.replace(/\\/g, "/").replace(/\/+$/, "")
+  const idx = normalized.lastIndexOf("/")
+  return idx === -1 ? normalized : normalized.slice(idx + 1)
+}
+
+export const getParentDirPath = function (p: string): string {
+  const normalized = p.replace(/\\/g, "/").replace(/\/+$/, "")
+  const idx = normalized.lastIndexOf("/")
+  return idx === -1 ? "" : normalized.slice(0, idx)
+}
+
 /**
  * 直接通过文件路径计算哈希并返回实际字节大小 (优化：大文件仅读取头/中/尾，避免 OOM；
  * 兼容部分 Android 设备 stat.size 误报为 0 的情况，按实际读取字节数参与采样与返回)

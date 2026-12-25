@@ -13,9 +13,10 @@ import { ConfirmModal } from "../confirm-modal";
 interface HistoryViewProps {
     plugin: FastSync;
     filePath: string;
+    mode?: "note" | "setting";
 }
 
-export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) => {
+export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, mode = "note" }) => {
     const [historyList, setHistoryList] = React.useState<NoteHistoryItem[]>([]);
     const [selectedHistory, setSelectedHistory] = React.useState<NoteHistoryDetailData | null>(null);
     const [loading, setLoading] = React.useState(true);
@@ -38,7 +39,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
         try {
             setLoading(true);
             setError(null);
-            const data = await service.getNoteHistoryList(filePath, targetPage, pageSize);
+            const data = mode === "setting"
+                ? await service.getSettingHistoryList(filePath, targetPage, pageSize)
+                : await service.getNoteHistoryList(filePath, targetPage, pageSize);
             setHistoryList(data?.list || []);
             setTotalRows(data?.totalRows || 0);
             setPage(targetPage);
@@ -55,7 +58,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
 
     const handleView = async (id: number) => {
         try {
-            const detail = await service.getNoteHistoryDetail(id);
+            const detail = mode === "setting"
+                ? await service.getSettingHistoryDetail(id)
+                : await service.getNoteHistoryDetail(id);
             setSelectedHistory(detail);
         } catch (e) {
             dumpError(e);
@@ -67,7 +72,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
             void (async () => {
                 try {
                     setLoading(true);
-                    const success = await service.restoreNoteVersion(id);
+                    const success = mode === "setting"
+                        ? await service.restoreSettingVersion(id)
+                        : await service.restoreNoteVersion(id);
                     if (success) {
                         showSyncNotice($("ui.history.restore_success"));
                         void loadHistory(page);

@@ -6,7 +6,11 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 
 import { SyncLogManager, SyncLog } from "../lib/sync/sync_log_manager";
 import { retrySingleFile } from "../lib/sync/operator";
+import { findPortableInvalidFileNameChars, getPathBaseName } from "../lib/utils/helpers";
 import { ConfirmModal } from "./confirm-modal";
+import { FixRenameModal } from "./fix-rename-modal";
+import { IntegrityRiskModal } from "./integrity-risk-modal";
+import { SettingHistoryModal } from "./note-history/history-modal";
 import { MenuItemWithInternal } from "../lib/utils/types";
 import { $ } from "../i18n/lang";
 import FastSync from "../main";
@@ -355,6 +359,22 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
         plugin.versionManager.hasNewVersion()
     );
     const [showUpgradeBadge, setShowUpgradeBadge] = React.useState<boolean>(plugin.settings.showUpgradeBadge);
+    const [integrityRisk, setIntegrityRisk] = React.useState<boolean>(
+        () => plugin.healthManager?.getSnapshot().state === "risk"
+    );
+
+    React.useEffect(() => {
+        const refreshIntegrity = () => {
+            setIntegrityRisk(plugin.healthManager?.getSnapshot().state === "risk");
+        };
+        refreshIntegrity();
+        (plugin.app.workspace as unknown as { on: (name: string, cb: () => void) => void })
+            .on('fns:health-change', refreshIntegrity);
+        return () => {
+            (plugin.app.workspace as unknown as { off: (name: string, cb: () => void) => void })
+                .off('fns:health-change', refreshIntegrity);
+        };
+    }, [plugin]);
 
     // 筛选与分页状态
     const [categoryFilter, setCategoryFilter] = React.useState<string>('all');
@@ -703,6 +723,15 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                     </div>
                 </div>
                 <div className="fns-sync-log-header-actions" style={{ display: 'flex', gap: '2px' }}>
+                    {integrityRisk && (
+                        <button
+                            onClick={() => new IntegrityRiskModal(plugin.app, plugin).open()}
+                            className="fns-sync-log-clear-btn clickable-icon fns-integrity-alert-btn"
+                            title={$("ui.integrity.status_risk")}
+                        >
+                            <ObsidianIcon icon="shield-alert" />
+                        </button>
+                    )}
                     <button
                         onClick={() => {
                         (plugin.app as unknown as { setting: { open: () => void, openTabById: (id: string) => void } }).setting.open();
@@ -905,6 +934,34 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                         {$(`ui.log.type_${log.type}`)}
                                     </span>
                                     <div className="fns-sync-log-header-right">
+                                        {log.path && (log.category === 'note' || log.category === 'attachment') && findPortableInvalidFileNameChars(getPathBaseName(log.path)).length > 0 && (
+                                            <button
+                                                type="button"
+                                                className="fns-sync-log-retry-btn"
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    if (!log.path) return;
+                                                    new FixRenameModal(plugin, log.path, log.category as "note" | "attachment", "fix").open();
+                                                }}
+                                                title={$("ui.log.fix_rename_btn")}
+                                            >
+                                                {$("ui.log.fix_rename_btn")}
+                                            </button>
+                                        )}
+                                        {log.path && log.category === 'config' && !isDeleteType && (
+                                            <button
+                                                type="button"
+                                                className="fns-sync-log-retry-btn"
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    if (!log.path) return;
+                                                    new SettingHistoryModal(plugin.app, plugin, log.path).open();
+                                                }}
+                                                title={$("ui.history.setting_title")}
+                                            >
+                                                {$("ui.history.title")}
+                                            </button>
+                                        )}
                                         {log.status === 'error' && log.path && ['note', 'attachment', 'config'].includes(log.category) && (
                                             <button
                                                 type="button"

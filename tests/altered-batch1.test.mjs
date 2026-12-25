@@ -244,7 +244,11 @@ function loadTsModule(relPath, requireStub, extraGlobals = {}) {
     if (id === "react") return {};
     if (id === "../lib/sync/sync_log_manager") return { SyncLogManager: {} };
     if (id === "../lib/sync/operator") return { retrySingleFile: async () => false };
+    if (id === "../lib/utils/helpers") return { findPortableInvalidFileNameChars: () => [], getPathBaseName: (p) => p };
     if (id === "./confirm-modal") return { ConfirmModal: class {} };
+    if (id === "./fix-rename-modal") return { FixRenameModal: class {} };
+    if (id === "./integrity-risk-modal") return { IntegrityRiskModal: class {} };
+    if (id === "./note-history/history-modal") return { SettingHistoryModal: class {} };
     if (id === "../lib/utils/types") return {};
     if (id === "../../i18n/lang" || id === "../i18n/lang") return { $: (k) => k };
     throw new Error(`Unexpected require in sync-log-view: ${id}`);

@@ -37,6 +37,7 @@ export class ConfigManager {
   }
 
   public async reloadCustomDirs() {
+    this.plugin.smartSync?.invalidateConfigIndex()
     await this.watchCustomDirs()
     await this.initializeFileStates()
   }
@@ -143,6 +144,7 @@ export class ConfigManager {
 
     // 检查路径是否属于配置同步范畴
     if (!isPathInConfigSyncDirs(path, this.plugin) || configIsPathExcluded(path, this.plugin)) return
+    this.plugin.smartSync?.markConfigDirty(path)
 
     // 相对目录
     const relativePath = path

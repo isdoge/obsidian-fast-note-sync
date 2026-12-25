@@ -458,6 +458,7 @@ export class WebSocketManager {
         return;
       } else {
         this.client.isAuth = true;
+        void this.plugin.healthManager?.refreshIfStale();
         const paths = (data.data?.["paths"] as string[]) || [];
         this.plugin.shareIndicatorManager?.updateSharedPaths(paths);
         if (data.data) {

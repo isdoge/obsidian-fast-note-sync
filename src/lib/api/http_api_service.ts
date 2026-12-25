@@ -555,6 +555,152 @@ export class HttpApiService {
     }
 
     /**
+     * 获取配置历史列表
+     */
+    async getSettingHistoryList(path: string, page = 1, pageSize = 20): Promise<{ list: NoteHistoryItem[], totalRows: number }> {
+        const params = new URLSearchParams({
+            vault: this.plugin.settings.vault,
+            path: path,
+            pathHash: hashContent(path),
+            page: page.toString(),
+            pageSize: pageSize.toString()
+        });
+        const endpoint = `/api/setting/histories?${params.toString()}`;
+        try {
+            const { status, json } = await this.request(endpoint, { method: "GET" });
+            if (status !== 200) {
+                throw new Error(`HTTP ${status}: Failed to fetch setting history list`);
+            }
+            const res = json as ApiResponse<{ list: NoteHistoryItem[], pager?: { totalRows: number } }>;
+            if (!this.isSuccess(res)) {
+                throw new Error(res?.message || "Failed to fetch setting history list");
+            }
+            return {
+                list: res.data?.list || [],
+                totalRows: res.data?.pager?.totalRows || 0
+            };
+        } catch (e) {
+            if (e instanceof Error && e.message.includes('fetch')) {
+                throw new Error($("ui.status.no_connection"));
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * 获取配置历史详情
+     */
+    async getSettingHistoryDetail(id: number): Promise<NoteHistoryDetail> {
+        const endpoint = `/api/setting/history?id=${id}`;
+        const { status, json } = await this.request(endpoint, { method: "GET" });
+        if (status !== 200 || !this.isSuccess(json)) {
+            const res = json as ApiResponse<unknown>;
+            const msg = res?.message || "Failed to fetch setting history detail";
+            showSyncNotice(msg);
+            throw new Error(msg);
+        }
+        const res = json as ApiResponse<NoteHistoryDetail>;
+        return res.data;
+    }
+
+    /**
+     * 恢复配置到指定的历史版本
+     */
+    async restoreSettingVersion(historyId: number): Promise<boolean> {
+        const endpoint = `/api/setting/history/restore`;
+        try {
+            const { status, json } = await this.request(endpoint, {
+                method: "PUT",
+                body: JSON.stringify({
+                    historyId,
+                    vault: this.plugin.settings.vault
+                })
+            });
+            if (status !== 200 || !this.isSuccess(json)) {
+                const res = json as ApiResponse<unknown>;
+                const msg = res?.message || "Failed to restore setting version";
+                showSyncNotice(msg);
+                return false;
+            }
+            return true;
+        } catch (e) {
+            dumpError("restoreSettingVersion error:", e);
+            showSyncNotice($("ui.notice.restore_version_failed"));
+            return false;
+        }
+    }
+
+    /**
+     * 获取服务端健康与完整性状态（/api/health，无需令牌；旧服务端无 integrity 字段返回 null）
+     */
+    async getServerHealth(): Promise<{
+        status?: string;
+        version?: string;
+        uptime?: number;
+        database?: string;
+        integrity?: {
+            status?: string;
+            available?: boolean;
+            runningSince?: string;
+            lastCleanShutdownAt?: string;
+            events?: unknown[];
+        };
+    } | null> {
+        try {
+            const { status, json } = await this.request("/api/health", { method: "GET" });
+            if (status !== 200 || !json || typeof json !== "object") {
+                return null;
+            }
+            const res = json as ApiResponse<{
+                status?: string;
+                version?: string;
+                uptime?: number;
+                database?: string;
+                integrity?: {
+                    status?: string;
+                    available?: boolean;
+                    runningSince?: string;
+                    lastCleanShutdownAt?: string;
+                    events?: unknown[];
+                };
+            }>;
+            if (res.data && typeof res.data === "object") {
+                return res.data;
+            }
+            return null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * 远端重命名（仅远端存在而本地无法落地时的非法文件名修正）
+     * 返回 null 表示成功，否则返回错误文案。
+     */
+    async renameRemote(category: "note" | "attachment", oldPath: string, newPath: string): Promise<string | null> {
+        const endpoint = category === "note" ? "/api/note/rename" : "/api/file/rename";
+        try {
+            const { status, json } = await this.request(endpoint, {
+                method: "POST",
+                body: JSON.stringify({
+                    vault: this.plugin.settings.vault,
+                    oldPath,
+                    oldPathHash: hashContent(oldPath),
+                    path: newPath,
+                    pathHash: hashContent(newPath),
+                })
+            });
+            if (status !== 200 || !this.isSuccess(json)) {
+                const res = json as ApiResponse<unknown>;
+                return res?.message || `HTTP ${status}`;
+            }
+            return null;
+        } catch (e) {
+            return e instanceof Error ? e.message : String(e);
+        }
+    }
+
+    /**
      * 获取服务端文件信息
      * 用于在删除本地文件前核对状态
      */

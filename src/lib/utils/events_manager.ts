@@ -72,6 +72,9 @@ export class EventManager {
     // --- Workspace Events ---
     this.plugin.registerEvent(app.workspace.on("file-menu", this.watchFileMenu))
     this.plugin.registerEvent(app.workspace.on("editor-menu", this.watchEditorMenu))
+    this.plugin.registerEvent(app.workspace.on("editor-change", () => {
+      this.plugin.smartSync?.markUserEditing()
+    }))
 
     // --- Window Events ---
     window.addEventListener("focus", this.onWindowFocus)

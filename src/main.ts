@@ -39,6 +39,9 @@ import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager } from "./lib/ui/status_bar_manager";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
 import { TokenCapabilitiesManager } from "./lib/api/token_capabilities_manager";
+import { HealthManager } from "./lib/sync/health_manager";
+import { SmartSyncScheduler } from "./lib/sync/smart_sync";
+import { IntegrityRiskModal } from "./views/integrity-risk-modal";
 import { toggleSyncMode, syncModeNoticeKey, effectiveIdleSyncMinutes, type SyncModeKind } from "./lib/sync/sync_mode_control";
 
 
@@ -80,6 +83,8 @@ export default class FastSync extends Plugin {
   statusBarManager: StatusBarManager              // 状态栏管理器
   idleSyncScheduler: IdleAutoSyncScheduler        // 空闲连接定时兜底同步 / Idle-connection fallback sync
   tokenCapabilities: TokenCapabilitiesManager     // 当前令牌实际权限缓存 / Current token capabilities cache
+  healthManager: HealthManager                    // 服务端完整性风险状态管理 / Server integrity health manager
+  smartSync: SmartSyncScheduler                   // 启动静默、打字让步与配置增量索引调度器 / SmartSync scheduler
   readonly progressTracker = new SyncProgressTracker() // 进度追踪器
   private menuManagerInitialized = false          // 防止 onLayoutReady 重复初始化 / Guard against duplicate onLayoutReady init
 
@@ -498,6 +503,8 @@ export default class FastSync extends Plugin {
     this.localStorageManager = new LocalStorageManager(this)
     this.api = new HttpApiService(this)
     this.tokenCapabilities = new TokenCapabilitiesManager(this)
+    this.healthManager = new HealthManager(this)
+    this.smartSync = new SmartSyncScheduler(this)
     this.websocket = new WebSocketManager(this)
 
     await this.loadSettings()
@@ -538,7 +545,7 @@ export default class FastSync extends Plugin {
       // 手动同步模式下返回 0，等于关闭定时兜底触发 / Manual mode yields 0, disabling the timer
       getIntervalMinutes: () => effectiveIdleSyncMinutes(this.settings, this.settings.autoIdleSyncIntervalMinutes ?? DEFAULT_IDLE_SYNC_INTERVAL_MINUTES),
       isConnected: () => !!this.websocket?.isConnected?.() && !!this.websocket?.isAuth,
-      isBusy: () => this.hasPendingSyncWork(),
+      isBusy: () => this.hasPendingSyncWork() || Boolean(this.smartSync?.isInStartupQuiet?.()) || Boolean(this.smartSync?.isUserEditing?.()),
       isVisible: () => typeof activeDocument === "undefined" || activeDocument.visibilityState === "visible",
       // 轻量增量 + 静默：从本机游标继续，不弹开始/完成提示
       // Lightweight incremental + silent: resume from the local cursor and show no notices
@@ -667,6 +674,14 @@ export default class FastSync extends Plugin {
         name: $("ui.log.debug_title"),
         callback: () => {
           new DebugLogModal(this.app).open();
+        },
+      });
+
+      this.addCommand({
+        id: "check-server-integrity",
+        name: $("ui.integrity.modal_title"),
+        callback: () => {
+          new IntegrityRiskModal(this.app, this).open();
         },
       });
 
@@ -854,6 +869,7 @@ export default class FastSync extends Plugin {
     this.localStorageManager?.stopWatch()
     this.shareIndicatorManager?.unload()
     this.menuManager?.unload()
+    this.healthManager?.dispose()
     // 清理配置重载模块级计时器，避免插件卸载后仍触发回调
     cleanupConfigReloadTimer()
     // 卸载前强制落盘防抖累积的哈希/快照与同步状态镜像写入，避免丢失

@@ -88,6 +88,7 @@ export const startupFullSync = async (plugin: FastSync) => {
 
 export const resetSettingSyncTime = async (plugin: FastSync, silent = false) => {
   plugin.localStorageManager.clearSyncTime();
+  plugin.smartSync?.invalidateConfigIndex();
   // 重置同步状态后旧的冲突记录不再有意义：连内存集合与 conflict-notes 元数据一起清掉，
   // 否则清完状态文件后角标仍会挂着几千条读不到原因的记录。
   // Old conflict records are meaningless after a reset: clear the in-memory set and the
@@ -106,6 +107,7 @@ export const rebuildAllHashes = async (plugin: FastSync) => {
 export const clearAllHashes = async (plugin: FastSync) => {
   plugin.fileHashManager.clearAll();
   plugin.configHashManager.clearAll();
+  plugin.smartSync?.invalidateConfigIndex();
 };
 
 /**
@@ -1182,6 +1184,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       for (const file of list) {
         if (++processedCount % 20 === 0) {
           await yieldToMain();
+          await plugin.smartSync?.yieldIfTyping?.(() => plugin.syncState.activeSyncContext !== context);
           if (isPluginUnloading) {
             plugin.syncState.activeSyncContext = null;
             return;
@@ -1577,7 +1580,19 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     }
 
     const configDirs = [plugin.app.vault.configDir, ...getConfigSyncCustomDirs(plugin)]
-    const configPaths = plugin.settings.configSyncEnabled && shouldSyncConfigs ? await configAllPaths(configDirs, plugin) : [];
+    const usedFastConfigIndex = Boolean(
+      plugin.settings.configSyncEnabled
+      && shouldSyncConfigs
+      && plugin.smartSync?.canUseIncrementalConfigIndex?.(isLoadLastTime, untrustedScanState)
+    );
+    const configPaths = plugin.settings.configSyncEnabled && shouldSyncConfigs
+      ? (usedFastConfigIndex
+        ? (plugin.smartSync?.getIncrementalConfigCandidates?.() ?? [])
+        : await configAllPaths(configDirs, plugin))
+      : [];
+    if (usedFastConfigIndex) {
+      dump(`[SmartSync] Fast config incremental scan: checking ${configPaths.length} candidate path(s)`);
+    }
 
     let configCount = 0;
     const totalConfigs = configPaths.length;
@@ -1588,6 +1603,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     for (const path of configPaths) {
       if (++configCount % 20 === 0) { // 已将 50 优化为 20
         await sleep(0);
+        await plugin.smartSync?.yieldIfTyping?.(() => plugin.syncState.activeSyncContext !== context);
         if (isPluginUnloading) {
           plugin.syncState.activeSyncContext = null; // 插件卸载中，清空上下文 / Plugin unloading, reset the context
           return;
@@ -1674,12 +1690,13 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       for (const sc of storageConfigs) {
         configs.push(sc);
       }
+      plugin.smartSync?.markConfigScanCompleted?.(usedFastConfigIndex, configPaths);
     }
 
     // 检测被删除的配置文件 (对比哈希表和本地配置)
-    // 外来同步状态同样不下发推断删除（见 untrustedScanState 注释）
-    // Foreign sync state also skips scan-inferred config deletes (see untrustedScanState)
-    if (plugin.settings.configSyncEnabled && shouldSyncConfigs && plugin.settings.offlineDeleteSyncEnabled && !untrustedScanState) {
+    // 外来同步状态或 SmartSync 局部快车道扫描均不下发推断删除（局部候选集绝不推断删除）
+    // Foreign sync state or SmartSync partial config scan never infers deletes
+    if (!usedFastConfigIndex && plugin.settings.configSyncEnabled && shouldSyncConfigs && plugin.settings.offlineDeleteSyncEnabled && !untrustedScanState) {
       if (plugin.configHashManager && plugin.configHashManager.isReady()) {
         const trackedConfigPaths = plugin.configHashManager.getAllPaths();
         const localConfigPathsSet = new Set(configPaths);
@@ -1702,7 +1719,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           }
         }
       }
-    } else if (plugin.settings.configSyncEnabled && shouldSyncConfigs && isLoadLastTime) {
+    } else if (!usedFastConfigIndex && plugin.settings.configSyncEnabled && shouldSyncConfigs && isLoadLastTime) {
       // 增量同步且未开启离线删除同步：检测缺失的配置文件
       if (plugin.configHashManager && plugin.configHashManager.isReady()) {
         const trackedConfigPaths = plugin.configHashManager.getAllPaths();

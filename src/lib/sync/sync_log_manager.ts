@@ -309,6 +309,21 @@ export class SyncLogManager {
         return value;
     }
 
+    public replaceLogPath(oldPath: string, newPath: string): boolean {
+        if (!oldPath || !newPath || oldPath === newPath) return false;
+        let changed = false;
+        for (const [id, log] of this.logs.entries()) {
+            if (log.path === oldPath) {
+                this.logs.set(id, { ...log, path: newPath });
+                changed = true;
+            }
+        }
+        if (changed) {
+            this.notify();
+        }
+        return changed;
+    }
+
     public addLog(type: LogType, action: string, message?: string, status: LogStatus = 'success', path?: string, vault?: string, opts?: { skipPersist?: boolean }) {
         this.addOrUpdateLog({
             id: Math.random().toString(36).substring(2, 11),
