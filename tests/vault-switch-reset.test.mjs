@@ -53,6 +53,9 @@ function makePlugin() {
     pendingFileRenames: new Set(["img.png"]),
   };
   const syncState = {
+    configSyncedThisConnection: true,
+    configSyncParticipatedThisRound: true,
+    deferredConfigModifies: new Set(["c.json"]),
     conflictedPaths: new Set(["a.md"]),
     newConflictedPathsThisRound: new Set(["a.md"]),
     newUnalignedPathsThisRound: new Set(["b.md"]),
@@ -132,7 +135,11 @@ function makePlugin() {
     assert.equal(set.size, 0, `${name} is emptied`);
   }
   for (const [name, value] of Object.entries(syncState)) {
-    assert.equal(value.size, 0, `syncState.${name} is emptied`);
+    if (name === "configSyncedThisConnection" || name === "configSyncParticipatedThisRound") {
+      assert.equal(value, false, `syncState.${name} is reset`);
+    } else {
+      assert.equal(value.size, 0, `syncState.${name} is emptied`);
+    }
   }
 
   // 顺序：先清哈希/快照，再清同步时间（clearSyncTime 会落盘 syncState 镜像），最后重连

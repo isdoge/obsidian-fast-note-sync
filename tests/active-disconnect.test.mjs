@@ -10,7 +10,8 @@ function load(file, extra = {}) {
   }).outputText, { module, exports: module.exports, console,
     window: { setTimeout: () => 1, clearTimeout: noop, clearInterval: noop },
     require: id => extra[id] ?? (id.includes('helpers') ? { dump: noop }
-      : id.includes('sync_log_manager') ? { SyncLogManager: { getInstance: () => ({ addLog: noop }) } } : {}) });
+      : id.includes('sync_log_manager') ? { SyncLogManager: { getInstance: () => ({ addLog: noop }) } }
+      : id.includes('i18n/lang') ? { $: key => key } : {}) });
   return module.exports;
 }
 const { SyncState } = load('src/lib/sync/sync_state.ts');
@@ -26,6 +27,7 @@ const { WebSocketManager } = load('src/lib/sync/websocket_manager.ts', {
   } },
   './operator': { settleSyncTimes, settleAllBatchSendSessionsOnClose: () => cleanup.push('batch') },
   './operator_note': { clearEmptyNoteProbes: () => cleanup.push('probes'), releaseEmptyNoteProbe: () => undefined },
+  './operator_config': { clearNeedUploadProbes: () => cleanup.push('config-probes') },
   './operator_file': { invalidateFileDownloads: p => { p.fileDownloadSessions.clear(); cleanup.push('downloads'); },
     clearUploadQueue: () => cleanup.push('uploads') },
 });
@@ -39,7 +41,8 @@ function fixture() {
   const p = { syncState, isSyncing: true, isSyncRequesting: true,
     fileDownloadSessions: new Map([['s', {}]]),
     pendingNoteModifies: new Map([['local.md', 'unsent-hash']]),
-    progressTracker: { isTypeFullyDone: () => false },
+    progressTracker: { isTypeFullyDone: () => false, finish: status => cleanup.push(['progress', status]) },
+    updateStatusBar: text => cleanup.push(['status', text]),
     localStorageManager: { getMetadata: k => meta.get(k), setMetadata: (k,v) => meta.set(k,v) },
     concurrencyLimiter: { clear: () => cleanup.push('slots') },
     noteSyncTasks: {}, fileSyncTasks: {}, folderSyncTasks: {}, configSyncTasks: {},
@@ -62,6 +65,7 @@ for (const mode of ['active', 'passive']) {
   assert.equal(p.syncState.hasSyncedThisConnection, false);
   assert.equal(p.pendingNoteModifies.get('local.md'), 'unsent-hash', 'disconnect preserves local edits unlike cancel');
   for (const item of ['downloads','uploads','slots','batch','probes']) assert.ok(cleanup.includes(item));
+  assert.ok(cleanup.some(item => Array.isArray(item) && item[0] === 'progress' && item[1] === 'failed'));
   assert.equal(m.register(), 'reconnected');
 }
-console.log('PASS: active and passive disconnects share round retirement, cursor rollback and resource cleanup');
+process.stdout.write('PASS: active and passive disconnects share round retirement, cursor rollback and resource cleanup\n');

@@ -1720,6 +1720,7 @@ export const proto = $root.proto = (() => {
              * @property {number|null} [pipelineWindowUp] CheckVersionInfo pipelineWindowUp
              * @property {number|null} [pipelineWindowDown] CheckVersionInfo pipelineWindowDown
              * @property {number|null} [syncBaselineVersion] CheckVersionInfo syncBaselineVersion
+             * @property {boolean|null} [syncRoundReport] CheckVersionInfo syncRoundReport
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -1898,6 +1899,14 @@ export const proto = $root.proto = (() => {
             CheckVersionInfo.prototype.syncBaselineVersion = 0;
 
             /**
+             * CheckVersionInfo syncRoundReport.
+             * @member {boolean} syncRoundReport
+             * @memberof proto.v1.CheckVersionInfo
+             * @instance
+             */
+            CheckVersionInfo.prototype.syncRoundReport = false;
+
+            /**
              * Creates a new CheckVersionInfo instance using the specified properties.
              * @function create
              * @memberof proto.v1.CheckVersionInfo
@@ -1967,6 +1976,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 17, wireType 0 =*/136).int32(message.pipelineWindowDown);
                 if (message.syncBaselineVersion != null && $Object.hasOwnProperty.call(message, "syncBaselineVersion") && message.syncBaselineVersion !== 0)
                     writer.uint32(/* id 18, wireType 0 =*/144).uint32(message.syncBaselineVersion);
+                if (message.syncRoundReport != null && $Object.hasOwnProperty.call(message, "syncRoundReport") && message.syncRoundReport !== false)
+                    writer.uint32(/* id 19, wireType 0 =*/152).bool(message.syncRoundReport);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -2174,6 +2185,15 @@ export const proto = $root.proto = (() => {
                                 delete message.syncBaselineVersion;
                             continue;
                         }
+                    case 19: {
+                            if (wireType !== 0)
+                                break;
+                            if (value = reader.bool())
+                                message.syncRoundReport = value;
+                            else
+                                delete message.syncRoundReport;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -2283,6 +2303,9 @@ export const proto = $root.proto = (() => {
                 if (message.syncBaselineVersion != null && $Object.hasOwnProperty.call(message, "syncBaselineVersion"))
                     if (!$util.isInteger(message.syncBaselineVersion))
                         return "syncBaselineVersion: integer expected";
+                if (message.syncRoundReport != null && $Object.hasOwnProperty.call(message, "syncRoundReport"))
+                    if (typeof message.syncRoundReport !== "boolean")
+                        return "syncRoundReport: boolean expected";
                 return null;
             };
 
@@ -2372,6 +2395,9 @@ export const proto = $root.proto = (() => {
                 if (object.syncBaselineVersion != null)
                     if ($Number(object.syncBaselineVersion) !== 0)
                         message.syncBaselineVersion = object.syncBaselineVersion >>> 0;
+                if (object.syncRoundReport != null)
+                    if (object.syncRoundReport)
+                        message.syncRoundReport = $Boolean(object.syncRoundReport);
                 return message;
             };
 
@@ -2413,6 +2439,7 @@ export const proto = $root.proto = (() => {
                     object.pipelineWindowUp = 0;
                     object.pipelineWindowDown = 0;
                     object.syncBaselineVersion = 0;
+                    object.syncRoundReport = false;
                 }
                 if (message.githubAvailable != null && $Object.hasOwnProperty.call(message, "githubAvailable"))
                     object.githubAvailable = message.githubAvailable;
@@ -2456,6 +2483,8 @@ export const proto = $root.proto = (() => {
                     object.pipelineWindowDown = message.pipelineWindowDown;
                 if (message.syncBaselineVersion != null && $Object.hasOwnProperty.call(message, "syncBaselineVersion"))
                     object.syncBaselineVersion = message.syncBaselineVersion;
+                if (message.syncRoundReport != null && $Object.hasOwnProperty.call(message, "syncRoundReport"))
+                    object.syncRoundReport = message.syncRoundReport;
                 return object;
             };
 

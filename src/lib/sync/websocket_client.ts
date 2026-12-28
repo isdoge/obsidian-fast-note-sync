@@ -17,6 +17,11 @@ const NON_RECONNECT_REASONS = new Set([
 ]);
 
 export interface AppStoragePlugin {
+  mirrorSession?: unknown;
+  /** 连接目标分叉阻断：为 true 时一切实际连接建立（含自动重连）都被拦截 / Divergence block gates every real connect */
+  connectionTargetBlocked?: boolean;
+  /** 进入阻断时递增的纪元：探测在途时跨过一次阻断（哪怕之后已确认新目标），旧探测结果也作废 / Bumped on entering a block so a probe that crossed a block is voided even if a new target was confirmed since */
+  connectionTargetEpoch?: number;
   app: {
     vault: {
       getName: () => string;
@@ -65,6 +70,12 @@ export class WebSocketClient {
   private hasNotifiedReconnectFailure = false;
   public count = 0;
   private registerPromise: Promise<void> | null = null;
+  /** 当前在途尝试发起时的目标纪元：同纪元结果共享，跨纪元作废后等待者才重查。 */
+  private registerAttemptEpoch: number | null = null;
+  /** 当前在途尝试发起时的注销代数：代数变化说明等待期间发生过强制注销，结果必须作废。 */
+  private registerAttemptUnregisterGeneration: number | null = null;
+  /** 注销代数：每次强制注销（unRegister(true)）递增，等在途尝试的调用者据此察觉自己入队后的注销。 */
+  private unregisterGeneration = 0;
   public isRegister = true;
   private connectTimeoutTimer: number | null = null;
   private connectTimeoutMs: number;
@@ -149,22 +160,89 @@ export class WebSocketClient {
     return this.isOpen;
   }
 
+  /**
+   * 用户是否主动禁用同步。只有菜单「禁用同步」置位（在调用处显式赋值）；阻断、设置变更等
+   * 保护性断开不得冒充用户意图。菜单「启用同步」在调用 register() 前清除。
+   * Whether the user actively disabled sync. Only the menu disable sets it (explicitly, at its
+   * call site); blocks and setting changes must not masquerade as user intent. The menu enable
+   * clears it before register().
+   */
+  public userDisabledSync = false;
+
   public async register() {
-    if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
-      dump("WebSocket already connecting or open, skipping register");
+    if (this.userDisabledSync) return;
+    // 统一拦截：无论上游是 reloadServices、菜单「启用同步」、events 的 triggerReconnect、
+    // 断线自动重连（checkReconnect → register），分叉阻断期一律不得建立实际连接。
+    // Unified gate: reloadServices, menu "enable sync", events triggerReconnect, and auto-reconnect
+    // all funnel through register(); a divergence block must stop every one of them.
+    // 在途单飞：并发调用共享同一次握手。等待者醒来后先重查全部入口条件（阻断 / 镜像 / 连接状态 /
+    // 等待期间注销），绝不无条件再发起——那会让 N 个等待者做 N 次重叠握手、互相覆盖 registerPromise。
+    // 发起时记录目标纪元：同一纪元内的尝试无论成功还是失败，结果由所有等待者共享（一次探测、
+    // 至多一条 socket）；同域失败后的重试归 checkReconnect 的退避调度，等待者不得串行重发。
+    // 只有尝试跨纪元作废（探测未返回时进入阻断又快速确认新目标）时，等待者才回到入口重查，
+    // 由第一个醒来的成为新发起者，其余继续挂到新的单飞 promise 上——恢复也只握手一次。
+    // 注销用代数识别：入队时 isRegister 已是 false 的等待者，等待期间再被 unRegister(true) 布尔值
+    // 不变、无法察觉；unRegister 一律递增 unregisterGeneration，醒来比对代数即可作废挂起的意图。
+    // Single flight: concurrent callers share one handshake. A waiter re-runs every entry check
+    // (block / mirror / socket state / unregister-during-wait) after waking, never unconditionally
+    // starts a fresh attempt. Each attempt records the target epoch it was started for: within the
+    // same epoch ALL waiters share the outcome — success or failure — so there is exactly one probe
+    // and at most one socket; a same-epoch failure is retried only by checkReconnect's backoff, never
+    // serially by waiters. Only when the attempt was voided across an epoch (block raised while the
+    // probe was pending, then quickly confirmed) does a waiter loop back and possibly become the new
+    // owner — recovery is still a single handshake. Unregistration is tracked by generation: a
+    // waiter that queued with isRegister already false cannot notice a later unRegister(true) via
+    // the boolean, so unRegister bumps unregisterGeneration and waiters compare generations.
+    const genAtQueue = this.unregisterGeneration;
+    for (;;) {
+      if (this.plugin.connectionTargetBlocked) {
+        dump("register blocked: connection target diverged, awaiting explicit user confirmation");
+        return;
+      }
+      if (this.plugin.mirrorSession) return;
+      if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
+        dump("WebSocket already connecting or open, skipping register");
+        return;
+      }
+      if (this.unregisterGeneration !== genAtQueue) {
+        dump("register aborted: unregistered while awaiting in-flight attempt");
+        return;
+      }
+      const inFlight = this.registerPromise;
+      if (inFlight) {
+        const inFlightEpoch = this.registerAttemptEpoch ?? (this.plugin.connectionTargetEpoch ?? 0);
+        const inFlightGen = this.registerAttemptUnregisterGeneration ?? genAtQueue;
+        await inFlight;
+        // 同纪元、同注销代数且未被注销：该尝试的结果（成/败/作废）即本次调用的结果，直接共享返回。
+        // 任一变化（跨 epoch、等待期间再次强制注销）都说明旧结果作废，回到入口重查，不共享。
+        // Same epoch AND same unregister generation and not unregistered since: share the attempt's
+        // outcome. Any change (crossed an epoch, or force-unregistered while waiting) voids it: loop
+        // back to re-check entry conditions instead of sharing a stale outcome.
+        if (this.unregisterGeneration === genAtQueue
+          && this.registerAttemptEpoch === inFlightEpoch
+          && this.registerAttemptUnregisterGeneration === inFlightGen
+          && (this.plugin.connectionTargetEpoch ?? 0) === inFlightEpoch) {
+          return;
+        }
+        continue;
+      }
+      // 自己发起：await 一次即返回，失败后的重试归 checkReconnect 的退避调度。
+      // Own attempt: await once and return; retries belong to checkReconnect's backoff.
+      const mine = this._doRegister().finally(() => {
+        // 只摘掉在途指针：attempt 标记保留为该次尝试的结果凭据，醒来等待者据此共享成/败/作废，
+        // 不再串行重发探测；跨 epoch 或等待期间注销由共享条件的 epoch/代数比较识别。
+        // Detach only the in-flight pointer: the attempt markers stay as the outcome receipt so
+        // waking waiters share success/failure/void instead of re-probing serially. Cross-epoch
+        // voids and unregister-during-wait are caught by the epoch/generation comparison instead.
+        if (this.registerPromise === mine) {
+          this.registerPromise = null;
+        }
+      });
+      this.registerAttemptEpoch = this.plugin.connectionTargetEpoch ?? 0;
+      this.registerAttemptUnregisterGeneration = this.unregisterGeneration;
+      this.registerPromise = mine;
+      await mine;
       return;
-    }
-
-    if (this.registerPromise) {
-      await this.registerPromise;
-      return;
-    }
-
-    this.registerPromise = this._doRegister();
-    try {
-      await this.registerPromise;
-    } finally {
-      this.registerPromise = null;
     }
   }
 
@@ -176,7 +254,20 @@ export class WebSocketClient {
     this.isRegister = true;
 
     if (this.options.preConnectProbe) {
+      // 探测前记下纪元：探测在途时若进入阻断（哪怕之后用户已确认新目标、blocked 回到 false），
+      // 旧探测的健康结论也属于旧目标，不得据此建连
+      const epoch = this.plugin.connectionTargetEpoch ?? 0;
       const isHealthy = await this.options.preConnectProbe();
+      // 探测期间可能发生连接目标分叉阻断（外部设置变更路径）：作废本次尝试，不得按未确认目标建连
+      // The block may have been raised while the probe was pending (external settings change):
+      // void this attempt rather than connect to an unconfirmed target
+      if (this.plugin.connectionTargetBlocked || (this.plugin.connectionTargetEpoch ?? 0) !== epoch
+        || this.plugin.mirrorSession || !this.isRegister) {
+        if (this.plugin.connectionTargetBlocked || (this.plugin.connectionTargetEpoch ?? 0) !== epoch) {
+          dump("register voided: connection target diverged during pre-connect probe");
+        }
+        return;
+      }
       if (!isHealthy) {
         dump("Health check failed before ws connect, scheduling reconnect...");
         this.isOpen = false;
@@ -190,6 +281,8 @@ export class WebSocketClient {
     if (isWsUrl(wsUrl)) {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
+      // 本条 socket 对应的目标纪元：握手在途时若跨过阻断，迟到的 onopen 按旧目标作废
+      const wsEpoch = this.plugin.connectionTargetEpoch ?? 0;
       ws.binaryType = "arraybuffer";
       this.count++;
       this.plugin.app.saveLocalStorage(getWsCountStorageKey(this.plugin), this.count.toString());
@@ -227,6 +320,22 @@ export class WebSocketClient {
 
       ws.onopen = (e: Event): void => {
         this.clearConnectTimeout();
+        // 握手完成前若已进入连接目标分叉阻断（或握手期间跨过了一次阻断、此后已确认新目标）：
+        // 这条连接按旧目标建立，不得启动（不触发 onOpen 的鉴权帧与启动回调），直接作废。
+        // enforceConnectionTargetBlock 的清理可能早于握手完成而错过它。
+        // If the divergence block was raised before the handshake finished (or the handshake crossed
+        // a block and a new target was confirmed since), this socket was opened against the old
+        // target: never start it (no auth frame / onOpen) and void it here, since
+        // enforceConnectionTargetBlock may have run before the handshake completed.
+        if (this.plugin.connectionTargetBlocked || (this.plugin.connectionTargetEpoch ?? 0) !== wsEpoch) {
+          dump("WebSocket opened while connection target is blocked; discarding socket without starting it");
+          this.cleanupWebSocket(ws);
+          if (this.ws === ws) this.ws = null as unknown as WebSocket;
+          this.isOpen = false;
+          this.isAuth = false;
+          this.useProtobuf = false;
+          return;
+        }
         this.timeConnect = 0;
         this.hasNotifiedReconnectFailure = false;
         this.isAuth = false;
@@ -360,6 +469,11 @@ export class WebSocketClient {
     }
   }
 
+  /** 注销代数只读视图：供 main.ts 给异步探测回调绑定「等待期间是否被注销」。 */
+  public get unregisterGenerationValue(): number {
+    return this.unregisterGeneration;
+  }
+
   public unRegister(setUnregistered = false) {
     this.clearConnectTimeout();
     window.clearTimeout(this.checkReConnectTimeout);
@@ -370,6 +484,16 @@ export class WebSocketClient {
     this.useProtobuf = false;
     if (setUnregistered) {
       this.isRegister = false;
+      // 强制注销递增代数：等在途尝试的调用者据此察觉注销，哪怕它入队时 isRegister 本就是 false
+      // （布尔值无法表达「期间又被注销了一次」）。userDisabledSync 不在此置位：阻断、
+      // 设置变更等保护性断开同样走 unRegister(true)，只有菜单「禁用同步」才是用户意图，
+      // 由菜单在调用处显式记录；菜单启用时清除。
+      // A forced unregister bumps the generation: waiters notice it even when isRegister was
+      // already false at queue time (the boolean cannot express "unregistered once more while
+      // waiting"). userDisabledSync is NOT set here: blocks and setting changes use the same
+      // forced unregister as protective disconnects. Only the menu's disable action records the
+      // user's intent (at its call site); the menu enable action clears it.
+      this.unregisterGeneration++;
     }
 
     if (this.ws) {
@@ -383,6 +507,9 @@ export class WebSocketClient {
 
   public checkReconnect() {
     window.clearTimeout(this.checkReConnectTimeout);
+    // 分叉阻断期不再调度自动重连（避免空转退避，且与 register 入口的拦截形成双保险）
+    // Do not schedule auto-reconnect while blocked; pairs with the register() gate as defense in depth
+    if (this.plugin.connectionTargetBlocked) return;
     // 不再设硬上限：超过原上限（15 次）后仍持续重试，退避延迟封顶 30 分钟；
     // 首次达到原上限时提示用户一次，之后静默在后台继续重试
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
@@ -407,6 +534,7 @@ export class WebSocketClient {
   }
 
   public triggerReconnect() {
+    if (this.userDisabledSync || this.plugin.connectionTargetBlocked) return;
     dump("Triggering manual reconnect due to network change");
     this.timeConnect = 0;
     this.hasNotifiedReconnectFailure = false;
@@ -491,9 +619,9 @@ export class WebSocketClient {
     return this.ws === socket && socket.readyState === WebSocket.OPEN;
   }
 
-  public async SendMessage(action: string, data: unknown, before?: () => boolean, after?: () => void, finalCheck?: () => Promise<boolean>) {
+  public async SendMessage(action: string, data: unknown, before?: () => boolean, after?: () => void, finalCheck?: () => Promise<boolean>): Promise<boolean> {
     if (before && before()) {
-      return true; // Cancelled
+      return false; // Cancelled
     }
 
     const key = (data as { path?: string })?.path;
@@ -501,10 +629,10 @@ export class WebSocketClient {
     try {
       const drained = await this.waitForBufferDrain();
       if (!drained) return false;
-      if (before && before()) return true;
-      if (finalCheck && !await finalCheck()) return true;
-      if (before && before()) return true;
-      this.Send(action, data, () => {
+      if (before && before()) return false;
+      if (finalCheck && !await finalCheck()) return false;
+      if (before && before()) return false;
+      return this.Send(action, data, () => {
         after?.();
         this.notifyActivity();
       });
@@ -513,18 +641,22 @@ export class WebSocketClient {
     }
   }
 
-  public Send(action: string, data: unknown, after?: () => void) {
+  public Send(action: string, data: unknown, after?: () => void): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       dump(`Service not connected, message dropped (will rely on next sync cycle): ${action}`);
-      return;
+      return false;
     }
 
     // useProtobuf 是连接级状态，复位依赖 ClientInfo 往返；设置刚被关闭的窗口期内仍需
     // 直接走 JSON 文本帧，不能依赖 serializeMessage 抛异常后的兜底（会产生误导性错误日志）。
+    // 窗口下载协议消息固定走裸 JSON 帧，不参与 Protobuf 序列化。
     // useProtobuf is per-connection and resets via the ClientInfo round-trip; while the setting
     // was just disabled, send JSON text frames directly instead of relying on a thrown
     // serializeMessage falling back (which logs a misleading error).
-    if (this.useProtobuf && this.options.serializeMessage && this.plugin.settings?.protobufEnabled !== false) {
+    // Window download protocol messages always go as raw JSON frames, never protobuf.
+    let protoPayload: Uint8Array | null = null;
+    if (this.useProtobuf && this.options.serializeMessage && this.plugin.settings?.protobufEnabled !== false &&
+      action !== "SyncWatch" && action !== "SyncChunk") {
       try {
         let payloadObj: unknown = data;
         if (typeof data === "string") {
@@ -539,23 +671,56 @@ export class WebSocketClient {
         const bytesWithPrefix = new Uint8Array(prefixBytes.length + bytes.length);
         bytesWithPrefix.set(prefixBytes);
         bytesWithPrefix.set(bytes, prefixBytes.length);
-        this.ws.send(bytesWithPrefix);
+        protoPayload = bytesWithPrefix;
       } catch (err) {
         dumpError(`Failed to serialize Protobuf message for action: ${action}`, err);
         // Fallback to text JSON
-        this.sendTextFallback(action, data);
+        protoPayload = null;
       }
-    } else {
-      this.sendTextFallback(action, data);
+    }
+
+    // ws.send() 独立于序列化 try/catch，避免发送异常时走文本降级造成重复发送。
+    // Keep ws.send() outside serializeMessage's try/catch to avoid double-sending via text fallback.
+    try {
+      if (protoPayload !== null) {
+        this.ws.send(protoPayload);
+      } else {
+        this.sendTextFallback(this.ws, action, data);
+      }
+    } catch (err) {
+      dumpError(`Failed to send WebSocket message for action: ${action}`, err);
+      return false;
     }
     after?.();
+    return true;
   }
 
-  private sendTextFallback(action: string, data: unknown) {
+  /**
+   * Send a text JSON frame regardless of the connection's Protobuf mode.
+   * Used for fixed-JSON control reports such as SyncRoundDone. Never queues or retries;
+   * returns false when the socket is unavailable or send throws.
+   * 无论连接是否启用 Protobuf 都发送文本 JSON 帧，用于 SyncRoundDone 等固定 JSON 的控制上报。
+   * 不排队、不重试；连接不可用或发送异常时返回 false。
+   */
+  public SendJsonText(action: string, data: unknown): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      dump(`Service not connected, JSON message dropped: ${action}`);
+      return false;
+    }
+    try {
+      this.sendTextFallback(this.ws, action, data);
+      return true;
+    } catch (err) {
+      dumpError(`Failed to send JSON message for action: ${action}`, err);
+      return false;
+    }
+  }
+
+  private sendTextFallback(ws: WebSocket, action: string, data: unknown) {
     if (typeof data === "string") {
-      this.ws.send(action + "|" + data);
+      ws.send(action + "|" + data);
     } else {
-      this.ws.send(action + "|" + JSON.stringify(data));
+      ws.send(action + "|" + JSON.stringify(data));
     }
   }
 

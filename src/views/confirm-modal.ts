@@ -4,6 +4,7 @@ import { $ } from "../i18n/lang";
 
 
 export class ConfirmModal extends Modal {
+    renderOptions?: (parent: HTMLElement) => void;
     private titleText: string;
     private message: string;
     private onConfirm: () => void;
@@ -13,6 +14,7 @@ export class ConfirmModal extends Modal {
     private isWarning: boolean;
     private onCancel?: () => void;
     private decided: boolean = false;
+    private cancelBtnEl: HTMLButtonElement | null = null;
 
     constructor(
         app: App,
@@ -42,6 +44,7 @@ export class ConfirmModal extends Modal {
         cls: (this.isWarning ? "fns-modal-warning-message" : "fns-modal-info-message") + " fns-modal-pre-wrap"
         });
         messageEl.setText(this.message);
+        this.renderOptions?.(contentEl);
 
         new Setting(contentEl)
             .addButton((btn) => {
@@ -58,26 +61,36 @@ export class ConfirmModal extends Modal {
                     btn.setCta();
                 }
                 btn.onClick(() => {
+                    if (this.decided) return;
                     this.decided = true;
                     this.close();
                     this.onConfirm();
                 });
             })
-            .addButton((btn) =>
+            .addButton((btn) => {
+                this.cancelBtnEl = btn.buttonEl;
                 btn.setButtonText(this.cancelLabel).onClick(() => {
+                    if (this.decided) return;
                     this.decided = true;
                     this.close();
                     this.onCancel?.();
-                })
-            );
+                });
+            });
 
-        // 绑定键盘回车键确认 / Bind Enter key to confirm
-        this.scope.register([], "Enter", (evt) => {
-            evt.preventDefault();
-            this.decided = true;
-            this.close();
-            this.onConfirm();
-        });
+        // 仅在非警告弹窗下绑定回车键确认，且当焦点在取消按钮上时不拦截
+        // Bind Enter key to confirm only for non-warning modals, and ignore when Cancel button is focused
+        if (!this.isWarning) {
+            this.scope.register([], "Enter", (evt) => {
+                if (activeDocument.activeElement === this.cancelBtnEl) {
+                    return;
+                }
+                evt.preventDefault();
+                if (this.decided) return;
+                this.decided = true;
+                this.close();
+                this.onConfirm();
+            });
+        }
     }
 
     onClose() {

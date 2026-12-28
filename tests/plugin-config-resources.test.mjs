@@ -97,7 +97,7 @@ for (const op of ['configModify', 'receiveConfigUpload']) {
     } } },
     ignoredConfigFiles: new Set(), addIgnoredConfigFile: noop, removeIgnoredConfigFile: noop,
     pendingConfigModifies: new Map(), pendingConfigDeleteAcks: new Set(), lastSyncMtime: new Map(),
-    configHashManager: { getPathHash: () => null, isReady: () => true, setFileHash: noop },
+    configHashManager: { getPathHash: () => 'h:base', getVerifiedPathHash: () => 'dictionary-hash', isReady: () => true, setFileHash: noop },
     localStorageManager: { syncPathPrefix: 'virtual/', savePending: noop },
     syncState: { pendingConfigPushPageIndex: new Map() }, configSyncTasks: { failed: 0 }, recordSyncCompleted: noop,
     concurrencyLimiter: { waitForSlot: async () => true }, websocket: { SendMessage: (_type, data) => sent.push(data) },

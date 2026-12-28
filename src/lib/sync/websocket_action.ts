@@ -30,6 +30,13 @@ export type WSSendAction = string;
  */
 export const ClientInfo: WSReceiveAction = "ClientInfo";
 
+/**
+ * SyncRoundDone server acknowledgement of the client's full-round success report.
+ * Shares the same wire action name as the client report.
+ * SyncRoundDone 服务端对客户端整轮成功上报的应答，与服务端接收动作同名。
+ */
+export const SyncRoundDone: WSReceiveAction = "SyncRoundDone";
+
 // ---------------- Folder ----------------
 /**
  * FolderSyncModify folder synchronization modification / 文件夹同步修改
@@ -275,6 +282,13 @@ export const ShareSyncRefresh: WSReceiveAction = "ShareSyncRefresh";
  * ClientReceiveInfo client info action / 客户端信息接收动作
  */
 export const ClientReceiveInfo: WSSendAction = "ClientInfo";
+
+/**
+ * SyncRoundDoneReport client full-round success report.
+ * Wire action name is SyncRoundDone; payload is JSON `{}` on a text frame.
+ * SyncRoundDoneReport 客户端整轮成功上报；线上动作名为 SyncRoundDone，文本帧载荷固定为 JSON `{}`。
+ */
+export const SyncRoundDoneReport: WSSendAction = "SyncRoundDone";
 
 /**
  * ClientReceiveAuth client authorization action / 客户端鉴权接收动作

@@ -1,8 +1,56 @@
-import { hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, hashFileAsync, hashFileWithSizeAsync, isAndroidApp, debounce, LocalStateFileMirror, computeMirrorDigest } from "../utils/helpers";
+import { hashArrayBuffer, isPathInConfigSyncDirs, MAX_IN_MEMORY_FILE_SYNC_BYTES, hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, hashFileAsync, hashFileWithSizeAsync, isAndroidApp, debounce, LocalStateFileMirror, computeMirrorDigest, getPluginDir } from "../utils/helpers";
 import { $ } from "../../i18n/lang";
 import type FastSync from "../../main";
 import { BaselineDeleteRecord, computeRemoteScope, parseScopedState, serializeScopedState, ScopedBaselineState } from "./baseline_scope";
 import { scheduleConflictRecordReset } from "../sync/conflict_reset_scheduler";
+
+/** Persisted hash partition schema version; incompatible versions are discarded. */
+const HASH_SCHEMA_VERSION = 2;
+const LOCAL_STORAGE_QUOTA_NOTICE =
+  "本地存储配额（localStorage）已满，可能导致同步索引写入失败；请清理其他插件的缓存或重建同步索引。";
+const CLOUD_PREVIEW_EXTENSIONS = new Set([
+  ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp", ".wximage", ".avif", ".heic", ".heif",
+  ".mp4", ".webm", ".ogg", ".mov", ".avi",
+  ".mp3", ".wav", ".m4a", ".flac",
+  ".pdf",
+]);
+
+interface RepairInventoryItem {
+  path: string;
+  kind?: string;
+  revision?: unknown;
+  contentHash?: unknown;
+  size?: unknown;
+  deleted?: unknown;
+}
+
+interface MirrorInventoryApi {
+  mirrorInventory?: (kind: "note" | "file", buckets?: number[]) => Promise<RepairInventoryItem[]>;
+}
+
+/**
+ * 判断错误是否为浏览器/Electron localStorage 配额耗尽错误
+ * Check whether an error thrown by localStorage is a quota exhaustion error.
+ */
+export function isQuotaExceededError(error: unknown): boolean {
+  if (typeof error === "string") {
+    return /quota/i.test(error);
+  }
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const err = error as { name?: unknown; code?: unknown; message?: unknown };
+  if (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED") {
+    return true;
+  }
+  if (err.code === 22 || err.code === 1014) {
+    return true;
+  }
+  if (typeof err.message === "string" && /quota/i.test(err.message)) {
+    return true;
+  }
+  return false;
+}
 
 
 /**
@@ -59,6 +107,7 @@ export class FileHashManager {
   private baselineStorageKey: string;
   private revisions: Map<string, string> = new Map();
   private pendingDeleteBaselines: Map<string, BaselineDeleteRecord> = new Map();
+  private readonlyMissingPaths: Set<string> = new Set();
   private baselineScope: string = "";
   // 诊断用：本次启动加载基线状态时是否发现远端目标变化（旧令牌已被丢弃）
   // Diagnostics: whether startup found a changed remote target (old tokens discarded)
@@ -74,6 +123,39 @@ export class FileHashManager {
   private syncMirror: LocalStateFileMirror;
   private syncBaselineRestoredFromPersisted: boolean = false;
   private syncDigest: string = "";
+
+  // ─── 64 桶哈希持久化与局部静默自愈（P2 6）────────────────────────────────
+  // ─── 64-bucket hash persistence and silent self-healing (P2 6) ────────────
+  private readonly schemaKey = "fns-hash-schema";
+  private readonly revisionKey = "fns-hash-revisions-v2";
+  private readonly partsKey = "fns-hash-parts-v1";
+  private readonly bucketPrefix = "fns-hash-part-v1-";
+  private migratedLegacy = false;
+  private buckets?: Set<string>[];
+  private changed = new Set<number>();
+  // 每个桶的持久化代数；与 path->revision 令牌表（this.revisions）不是一回事
+  private bucketRevisions: number[] = Array.from({ length: 64 }, () => 0);
+  private partIds = new Set<number>();
+  private bucketMirrors = new Map<number, LocalStateFileMirror>();
+  private quarantined = new Set<number>();
+  private lostMembership = new Set<number>();
+  private repairFailures = new Map<number, number>();
+  private repairPulls = new Set<string>();
+  private storageFailures = new Set<string>();
+  private pendingMirrors = new Map<number, string>();
+  private storageChecks = 0;
+  private lastStorageErrorWasQuota = false;
+  private manualRepairBypass = new Set<string>();
+  private lastRepairPaused = false;
+  private repairEpoch = 0;
+  private suppressFullPersist = false;
+  private static readonly REPAIR_CACHE_TTL_MS = 5 * 60_000;
+  private repairCache?: {
+    scope: string;
+    buckets: Set<number>;
+    at: number;
+    remote: Map<string, { contentHash?: string; size?: number; revision?: string }>;
+  };
 
   constructor(plugin: FastSync) {
     this.plugin = plugin;
@@ -104,12 +186,692 @@ export class FileHashManager {
   flush(): void {
     if (this.isDirty) {
       this.isDirty = false;
-      this.saveToStorage();
+      if (this.buckets) {
+        this.saveBuckets();
+        this.persistAuxiliaryState();
+      } else {
+        this.saveToStorage();
+      }
+    }
+    if (!this.buckets && this.hashMap.size >= 1024) {
+      this.indexBuckets();
+      this.persistInitialBuckets();
+      this.persistAuxiliaryState();
     }
     // 最后冲镜像：既包含 saveToStorage 刚安排的一份，也包含与 isDirty 无关的防抖中镜像写
+    for (const bucketMirror of this.bucketMirrors.values()) bucketMirror.flush();
     this.mirror.flush();
     this.syncMirror.flush();
     this.baselineMirror.flush();
+  }
+
+  // ─── 64 桶持久化与局部静默自愈实现 ─────────────────────────────────────────
+  // ─── 64-bucket persistence and silent self-healing implementation ───────────
+
+  clearRepairCache(): void {
+    this.repairCache = undefined;
+    this.lastRepairPaused = false;
+  }
+
+  /**
+   * 清理全部隔离/修复运行期状态（不触碰哈希表本身）
+   * Reset all quarantine/repair runtime state without touching the hash maps.
+   */
+  private resetRepairState(): void {
+    this.repairEpoch++;
+    this.removedDuringRepair.clear();
+    this.quarantined.clear();
+    this.lostMembership.clear();
+    this.repairFailures.clear();
+    this.repairPulls.clear();
+    this.manualRepairBypass.clear();
+    this.storageFailures.clear();
+    this.storageChecks = 0;
+    this.lastStorageErrorWasQuota = false;
+    this.pendingMirrors.clear();
+    this.clearRepairCache();
+  }
+
+  wasRepairPaused(): boolean {
+    return this.lastRepairPaused;
+  }
+
+  private storageResult(key: string, ok: boolean, error?: unknown): void {
+    if (ok) {
+      this.storageFailures.delete(key);
+      if (!this.storageFailures.size) {
+        this.storageChecks = 0;
+        this.lastStorageErrorWasQuota = false;
+      }
+      return;
+    }
+    this.storageFailures.add(key);
+    if (this.repairEnabled && !this.repairStopped && !this.repairing && this.repairTimer === undefined) {
+      this.repairTimer = window.setTimeout(() => this.startRepair(), this.repairDelay());
+    }
+    if (error !== undefined) {
+      this.lastStorageErrorWasQuota = isQuotaExceededError(error);
+    }
+  }
+
+  repairDelay(): number {
+    return this.storageChecks >= 3 || [...this.repairFailures.values()].some(n => n >= 3) ? 900_000 : 60_000;
+  }
+
+  repairCount(): number {
+    return this.quarantined.size + this.storageFailures.size;
+  }
+
+  awaitingRepair(path: string): boolean {
+    if (this.manualRepairBypass?.has(path)) return false;
+    return !!this.quarantined?.size && this.quarantined.has(this.bucket(path)) &&
+      (!this.syncHashMap.has(path) || !this.confirmedPaths.has(path));
+  }
+
+  /** 用户主动点击单文件重试时，放行该单个路径的隔离锁，待服务端 ACK 写回正式基准后自动收敛。 */
+  releaseRepairHold(path: string): void {
+    if (!this.manualRepairBypass) this.manualRepairBypass = new Set();
+    this.manualRepairBypass.add(path);
+    this.repairPulls?.delete(path);
+  }
+
+  recoveryPulls(): string[] {
+    return [...(this.repairPulls ?? [])].filter(path => this.requiresVerification(path));
+  }
+
+  requiresVerification(path: string): boolean {
+    if ((this.plugin as unknown as { syncState?: { direction?: string } })?.syncState?.direction === "pull") return false;
+    const smartSync = (this.plugin as unknown as { smartSync?: { interruptedPath?: (p: string) => boolean } })?.smartSync;
+    if (smartSync?.interruptedPath?.(path)) return true;
+    return this.awaitingRepair(path) || this.removedDuringRepair?.has(path);
+  }
+
+  /** FNV-1a 64 桶折叠（与参考实现一致） */
+  private bucket(path: string): number {
+    let n = 2166136261;
+    for (let i = 0; i < path.length; i++) n = Math.imul(n ^ path.charCodeAt(i), 16777619);
+    return (n ^ (n >>> 16)) & 63;
+  }
+
+  // FNV-1a over the header and the exact serialized rows (accidental damage).
+  private checksum(data: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < data.length; i++) h = Math.imul(h ^ data.charCodeAt(i), 16777619);
+    return (h >>> 0).toString(16);
+  }
+
+  private indexBuckets(): Set<string>[] {
+    const sets = Array.from({ length: 64 }, () => new Set<string>());
+    for (const map of [this.hashMap, this.syncHashMap]) {
+      for (const path of map.keys()) sets[this.bucket(path)].add(path);
+    }
+    this.buckets = sets;
+    return sets;
+  }
+
+  private touch(path: string): void {
+    if (!this.buckets) return;
+    const buckets = this.buckets;
+    const id = this.bucket(path);
+    if (this.hashMap.has(path) || this.syncHashMap.has(path)) buckets[id].add(path);
+    else buckets[id].delete(path);
+    this.reserve(id);
+  }
+
+  private bucketMirror(id: number): LocalStateFileMirror {
+    let mirror = this.bucketMirrors.get(id);
+    if (!mirror) {
+      mirror = new LocalStateFileMirror(this.plugin, `hash-part-${id}.json`);
+      this.bucketMirrors.set(id, mirror);
+    }
+    return mirror;
+  }
+
+  /** 合法但内容为空的分桶载荷，用于清空后覆盖旧的镜像分片。 */
+  private emptyBucketData(id: number): string {
+    const payload = `${id}:1:0:[]`;
+    return "v2:" + this.checksum(payload) + ":" + payload;
+  }
+
+  private reserve(id: number): void {
+    if (this.pendingMirrors.delete(id)) this.changed.delete(id);
+    if (this.changed.has(id)) return;
+    this.changed.add(id);
+    // -1 means the revision index itself was unreadable. Do not turn
+    // unrelated buckets back into trusted legacy data on the first repair.
+    this.bucketRevisions[id] = this.bucketRevisions[id] < 0 ? Date.now() : this.bucketRevisions[id] + 1;
+    try {
+      this.plugin.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.bucketRevisions));
+      this.storageResult("revision", true);
+    } catch (error) {
+      dump("Cannot mark pending hash partition", error);
+      this.storageResult("revision", false, error);
+    }
+  }
+
+  /**
+   * Clear a quarantine once every known path in the bucket has a confirmed sync base.
+   * 当分片内所有已知路径都有可信同步基准后，清除残留隔离标记。
+   */
+  private resolveQuarantine(id: number): boolean {
+    if (!this.quarantined?.has(id) || this.lostMembership?.has(id) || !this.buckets) return false;
+    const paths = this.buckets[id];
+    if (!paths) return false;
+    for (const path of paths) {
+      if (!this.syncHashMap.has(path) || !this.confirmedPaths.has(path)) return false;
+    }
+    this.quarantined.delete(id);
+    this.changed.add(id);
+    return true;
+  }
+
+  private persistAuxiliaryState(): void {
+    this.saveBaselineState();
+    try {
+      this.plugin.app.saveLocalStorage(this.confirmedStorageKey, JSON.stringify(Array.from(this.confirmedPaths)));
+    } catch (error) {
+      dump("FileHashManager: failed to save confirmed baseline provenance", error);
+    }
+    try {
+      this.syncDigest = computeMirrorDigest(JSON.stringify(Object.fromEntries(this.syncHashMap)));
+    } catch (error) {
+      dump("FileHashManager: failed to update sync baseline digest", error);
+    }
+  }
+
+  private persistInitialBuckets(): void {
+    if (!this.buckets) return;
+    for (let id = 0; id < 64; id++) {
+      if (this.buckets[id].size > 0 && !this.changed.has(id)) this.reserve(id);
+    }
+    this.saveBuckets();
+  }
+
+  private isCloudPreviewOnly(path: string): boolean {
+    const s = this.plugin.settings as unknown as { cloudPreviewEnabled?: boolean; cloudPreviewTypeRestricted?: boolean };
+    if (!s.cloudPreviewEnabled || /\.md$/i.test(path)) return false;
+    if (!s.cloudPreviewTypeRestricted) return true;
+    const dot = path.lastIndexOf(".");
+    if (dot <= path.lastIndexOf("/")) return false;
+    return CLOUD_PREVIEW_EXTENSIONS.has(path.slice(dot).toLowerCase());
+  }
+
+  private pluginDir(): string {
+    try {
+      if (typeof getPluginDir === "function") {
+        const dir = getPluginDir(this.plugin);
+        if (dir) return dir;
+      }
+    } catch {
+      // fall through to manifest/configDir fallback for minimal test doubles
+    }
+    const configDir = String((this.plugin.app as unknown as { vault?: { configDir?: string } })?.vault?.configDir ?? "").replace(/\\/g, "/");
+    const id = (this.plugin as unknown as { manifest?: { id?: string } })?.manifest?.id ?? "fast-note-sync";
+    return `${configDir}/plugins/${id}`;
+  }
+
+  private ensureSchemaVersion(): boolean {
+    try {
+      const saved: unknown = this.plugin.app.loadLocalStorage(this.schemaKey);
+      if (saved == null) {
+        this.plugin.app.saveLocalStorage(this.schemaKey, String(HASH_SCHEMA_VERSION));
+        return true;
+      }
+      return Number(saved) === HASH_SCHEMA_VERSION;
+    } catch {
+      return false;
+    }
+  }
+
+  private discardIncompatibleState(): void {
+    this.hashMap.clear();
+    this.syncHashMap.clear();
+    this.confirmedPaths.clear();
+    this.revisions.clear();
+    this.pendingDeleteBaselines.clear();
+    this.partIds.clear();
+    this.buckets = undefined;
+    this.changed.clear();
+    this.bucketRevisions.fill(0);
+    this.bucketMirrors.clear();
+    this.resetRepairState();
+    this.baselineScope = computeRemoteScope(this.plugin.settings);
+    const adapter = (this.plugin.app as unknown as { vault?: { adapter?: { remove?: (p: string) => unknown } } })?.vault?.adapter;
+    const dir = this.pluginDir();
+    if (adapter && typeof adapter.remove === "function") {
+      for (let i = 0; i < 64; i++) {
+        try {
+          const res = adapter.remove(`${dir}/hash-part-${i}.json`);
+          if (res && typeof (res as Promise<unknown>).catch === "function") (res as Promise<unknown>).catch(() => undefined);
+        } catch {
+          // best-effort cleanup of old-schema mirrors
+        }
+      }
+    }
+    const emptyBaseline = serializeScopedState({ scope: this.baselineScope, revisions: {}, pendingDeletes: {} });
+    try {
+      for (let i = 0; i < 64; i++) this.plugin.app.saveLocalStorage(this.bucketPrefix + i, null);
+      this.plugin.app.saveLocalStorage(this.partsKey, "[]");
+      this.plugin.app.saveLocalStorage(this.storageKey, null);
+      this.plugin.app.saveLocalStorage(this.syncStorageKey, null);
+      this.plugin.app.saveLocalStorage(this.confirmedStorageKey, "[]");
+      this.plugin.app.saveLocalStorage(this.baselineStorageKey, emptyBaseline);
+      this.plugin.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.bucketRevisions));
+      this.plugin.app.saveLocalStorage(this.schemaKey, String(HASH_SCHEMA_VERSION));
+    } catch {
+      /* schema marker will make the next start reject stale data again */
+    }
+    this.mirror.scheduleWrite("{}");
+    this.mirror.flush();
+    this.syncMirror.scheduleWrite("{}");
+    this.syncMirror.flush();
+    this.baselineMirror.scheduleWrite(emptyBaseline);
+    this.baselineMirror.flush();
+  }
+
+  private async restoreBuckets(): Promise<void> {
+    const app = this.plugin.app;
+    let indexed = false;
+    let invalidIndex = false;
+    try {
+      const saved: unknown = app.loadLocalStorage(this.revisionKey);
+      if (typeof saved === "string") {
+        const revisions: unknown = JSON.parse(saved);
+        if (!Array.isArray(revisions) || revisions.length !== 64 ||
+            !revisions.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= -1 && n < Number.MAX_SAFE_INTEGER)) {
+          throw new Error("Invalid revision index");
+        }
+        this.bucketRevisions = revisions;
+      } else if (saved != null) {
+        throw new Error("Invalid revision index");
+      }
+    } catch (error) {
+      invalidIndex = true;
+      dump("Invalid hash revisions", error);
+    }
+    try {
+      const saved: unknown = app.loadLocalStorage(this.partsKey);
+      const parsed: unknown = typeof saved === "string" ? JSON.parse(saved) : saved;
+      if (Array.isArray(parsed) && parsed.length <= 64 &&
+          parsed.every((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0 && n < 64)) {
+        this.partIds = new Set<number>(parsed);
+        indexed = true;
+      }
+    } catch (error) {
+      dump("Hash part index unavailable", error);
+    }
+    const adapter = (app as unknown as { vault?: { adapter?: { list?: (p: string) => Promise<{ files: string[] }> } } })?.vault?.adapter;
+    // Only enumerate disk on migration / local storage eviction. Never wait
+    // indefinitely for a config directory just to start note sync.
+    if ((!indexed || invalidIndex) && typeof adapter?.list === "function") {
+      let timer: number | undefined;
+      try {
+        const listing = await Promise.race([
+          adapter.list(this.pluginDir()),
+          new Promise<never>((_, reject) => { timer = window.setTimeout(reject, 3000); }),
+        ]);
+        for (const file of listing.files ?? []) {
+          const n = /(?:^|\/)hash-part-(\d{1,2})\.json$/.exec(file);
+          if (n && Number(n[1]) < 64) this.partIds.add(Number(n[1]));
+        }
+      } catch (error) {
+        // Unverified old snapshots cannot authorize an offline deletion.
+        this.syncHashMap.clear();
+        this.hashMap.clear();
+        invalidIndex = true;
+        dump("Hash mirrors unavailable, scheduling background verification");
+        dump("Hash part listing failed", error);
+      } finally {
+        if (timer !== undefined) window.clearTimeout(timer);
+      }
+    }
+    if (invalidIndex) this.bucketRevisions.fill(-1);
+    const damaged: number[] = [];
+    for (let id = 0; id < 64; id++) {
+      const key = this.bucketPrefix + id;
+      let local: unknown;
+      try { local = app.loadLocalStorage(key); } catch (e) { dump("Hash cache read failed", e); }
+      if (local === "null") local = null;
+      const apply = (value: unknown): boolean => {
+        if (typeof value !== "string") return false;
+        try {
+          const expected = this.bucketRevisions[id];
+          let revision = 0, guarded = false, incomplete = false;
+          let payload = value;
+          if (!value.startsWith("v2:")) return false;
+          {
+            const match = /^v2:([0-9a-f]+):(\d+):(\d+):([012]):/.exec(value);
+            if (!match || Number(match[2]) !== id ||
+                this.checksum(value.slice(4 + match[1].length)) !== match[1]) return false;
+            revision = Number(match[3]);
+            if (!Number.isSafeInteger(revision) || revision <= 0) return false;
+            guarded = match[4] !== "0";
+            incomplete = match[4] === "2";
+            payload = value.slice(match[0].length);
+          }
+          if (expected < 0 || revision < expected) return false;
+          const isValidCache = (v: unknown): v is HashCache => {
+            if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+            const rec = v as Record<string, unknown>;
+            return typeof rec.hash === "string" && typeof rec.mtime === "number" && Number.isFinite(rec.mtime) &&
+              typeof rec.size === "number" && Number.isFinite(rec.size);
+          };
+          const isBucketRow = (row: unknown): row is [string, HashCache | null, string | null] =>
+            Array.isArray(row) && row.length === 3 &&
+            typeof row[0] === "string" && this.bucket(row[0]) === id &&
+            (row[1] === null || isValidCache(row[1])) &&
+            (row[2] === null || typeof row[2] === "string");
+          const parsedRows: unknown = JSON.parse(payload);
+          if (!Array.isArray(parsedRows) || !parsedRows.every(isBucketRow)) return false;
+          if ((expected && revision !== expected) || (!expected && parsedRows.length)) return false;
+          if (new Set(parsedRows.map(row => row[0])).size !== parsedRows.length) return false;
+          this.bucketRevisions[id] = revision;
+          if (guarded) this.quarantined.add(id);
+          if (guarded || incomplete) this.lostMembership.add(id);
+          const set = (this.buckets ?? this.indexBuckets())[id];
+          for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
+          set.clear();
+          for (const [path, cache, base] of parsedRows) {
+            set.add(path);
+            if (cache) this.hashMap.set(path, cache);
+            if (!guarded && base !== null) this.syncHashMap.set(path, base);
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (apply(local)) {
+        this.partIds.add(id);
+        continue;
+      }
+      if (this.bucketRevisions[id] || this.partIds.has(id) || local != null) {
+        this.partIds.add(id);
+        const mirror = this.bucketRevisions[id] < 0 ? null : await this.bucketMirror(id).read();
+        if (!apply(mirror)) {
+          const set = (this.buckets ?? this.indexBuckets())[id];
+          for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
+          set.clear();
+          this.quarantined.add(id);
+          this.lostMembership.add(id);
+          damaged.push(id);
+          continue;
+        }
+        try { app.saveLocalStorage(key, mirror); } catch (e) { dump("Hash cache restore failed", e); }
+      }
+    }
+    if (damaged.length) {
+      dump("Hash partitions queued for silent repair", damaged);
+      // Leave the originals untouched until the scan produces replacement
+      // data. A transient read failure must not overwrite a healthy mirror.
+    }
+    let indexedFresh = false;
+    if (!this.buckets && this.hashMap.size >= 1024) {
+      this.indexBuckets();
+      indexedFresh = true;
+    }
+    // A previously guarded shard whose paths are all verified no longer needs isolation.
+    let cleared = false;
+    for (const id of Array.from(this.quarantined)) {
+      if (damaged.includes(id)) continue;
+      if (this.resolveQuarantine(id)) cleared = true;
+    }
+    if (cleared) this.saveBuckets();
+    if (indexedFresh) this.persistInitialBuckets();
+  }
+
+  private saveBuckets(): void {
+    if (!this.buckets) return;
+    const previousCount = this.partIds.size;
+    for (const id of this.changed) {
+      this.partIds.add(id);
+      const rows = JSON.stringify(Array.from(this.buckets[id], path =>
+        [path, this.hashMap.get(path) ?? null, this.syncHashMap.get(path) ?? null]));
+      const payload = id + ":" + this.bucketRevisions[id] + ":" + (this.lostMembership.has(id) ? 2 : Number(this.quarantined.has(id))) + ":" + rows;
+      const data = "v2:" + this.checksum(payload) + ":" + payload;
+      const key = this.bucketPrefix + id;
+      try {
+        this.plugin.app.saveLocalStorage(key, data);
+        this.changed.delete(id);
+        this.pendingMirrors.delete(id);
+        this.storageResult(key, true);
+      } catch (e) {
+        try { this.plugin.app.saveLocalStorage(key, null); } catch { /* quota */ }
+        this.pendingMirrors.set(id, data);
+        this.storageResult(key, false, e);
+        this.isDirty = true;
+        dump("Hash cache write failed", e);
+      }
+      const mirror = this.bucketMirror(id);
+      mirror.scheduleWrite(data);
+      mirror.flush();
+    }
+    if (this.partIds.size !== previousCount) {
+      try {
+        this.plugin.app.saveLocalStorage(this.partsKey, JSON.stringify(Array.from(this.partIds)));
+      } catch (error) {
+        try { this.plugin.app.saveLocalStorage(this.partsKey, null); } catch { /* use disk */ }
+        if (isQuotaExceededError(error)) {
+          this.lastStorageErrorWasQuota = true;
+          dump("[IndexRecovery] localStorage quota exceeded while saving hash part index", error);
+        } else {
+          dump("Hash index write failed", error);
+        }
+      }
+    }
+  }
+
+  // 只确认一致内容或补建缺失文件，受损基线不能用于推断删除。
+  async repairPartitions(current: () => boolean, pause: () => Promise<boolean>): Promise<boolean> {
+    this.lastRepairPaused = false;
+    const p = this.plugin;
+    if (this.storageFailures.size && current()) {
+      for (const [id, data] of this.pendingMirrors) {
+        const saved = await this.bucketMirror(id).read();
+        if (!current()) return false;
+        if (saved === data && this.pendingMirrors.get(id) === data) {
+          this.pendingMirrors.delete(id);
+          this.changed.delete(id);
+          this.storageResult(this.bucketPrefix + id, true);
+        }
+      }
+      if (this.storageFailures.has("revision")) {
+        try {
+          p.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.bucketRevisions));
+          this.storageResult("revision", true);
+        } catch (error) {
+          this.storageResult("revision", false, error);
+        }
+      }
+      if (this.storageFailures.size && this.changed.size) this.saveBuckets();
+      if (!this.storageFailures.size) {
+        this.storageChecks = 0;
+        this.lastStorageErrorWasQuota = false;
+      } else if (++this.storageChecks === 3) {
+        if (this.lastStorageErrorWasQuota) {
+          dump("[IndexRecovery] localStorage quota exceeded while persisting sync hash index");
+          showSyncNotice(LOCAL_STORAGE_QUOTA_NOTICE, 6000);
+        } else {
+          showSyncNotice("多次保存同步记录失败，请检查本机存储空间和权限。", 6000);
+        }
+      }
+    }
+    if (!this.quarantined.size || !this.buckets || !current()) return false;
+    const ids = new Set(this.quarantined);
+    const sortedIds = [...ids].sort((a, b) => a - b);
+    type RepairSettings = {
+      api?: string; apiToken?: string; vault?: string;
+      cloudPreviewEnabled?: boolean; cloudPreviewTypeRestricted?: boolean; noteSyncLimit?: number;
+      binarySyncLimitEnabled?: boolean; attachmentSyncLimit?: number;
+      syncExcludeFolders?: string; syncExcludeExtensions?: string; syncExcludeWhitelist?: string; syncListMode?: string;
+    };
+    const s = p.settings as unknown as RepairSettings;
+    const cacheScope = JSON.stringify([
+      s.api ?? "", s.apiToken ?? "", s.vault ?? "",
+      s.cloudPreviewEnabled ?? false, s.cloudPreviewTypeRestricted ?? false, s.noteSyncLimit ?? 20,
+      s.binarySyncLimitEnabled ?? false, s.attachmentSyncLimit ?? 0,
+      s.syncExcludeFolders ?? "", s.syncExcludeExtensions ?? "", s.syncExcludeWhitelist ?? "",
+      s.syncListMode ?? "blacklist",
+    ]);
+    const blocked = new Map<number, Set<string>>();
+    const block = (id: number, path: string) => {
+      if (!blocked.has(id)) blocked.set(id, new Set());
+      blocked.get(id)!.add(path);
+    };
+    let inventoryFailed = false;
+    const skipped = new Set<string>();
+    const requests = new Set<string>();
+    const remote = new Map<string, { contentHash?: string; size?: number; revision?: string }>();
+    let count = 0;
+    try {
+      const cached = this.repairCache &&
+        this.repairCache.scope === cacheScope &&
+        Date.now() - this.repairCache.at < FileHashManager.REPAIR_CACHE_TTL_MS &&
+        sortedIds.every(id => this.repairCache!.buckets.has(id))
+        ? this.repairCache : undefined;
+      if (cached) {
+        for (const [path, item] of cached.remote) {
+          if (ids.has(this.bucket(path))) remote.set(path, item);
+        }
+      } else {
+        this.repairCache = undefined;
+        const api = (p as unknown as { api?: MirrorInventoryApi }).api;
+        if (!api || typeof api.mirrorInventory !== "function") throw new Error("远端清单不可用");
+        for (const kind of ["note", "file"] as const) {
+          if (!current()) return false;
+          const list = await api.mirrorInventory(kind, sortedIds);
+          if (!current()) return false;
+          if (!list) throw new Error("远端清单不可用");
+          for (const item of list) {
+            if (++count % 100 === 0 && await pause()) {
+              this.lastRepairPaused = true;
+              return false;
+            }
+            if (!item || typeof item.path !== "string") throw new Error("远端清单不完整");
+            const path = item.path;
+            const id = this.bucket(path);
+            if (!ids.has(id) || isPathExcluded(path, p)) continue;
+            if (remote.has(path) || path.startsWith("/") ||
+                path.split("/").some(part => !part || part === "." || part === "..") ||
+                path.includes("\\") || (kind === "note") !== path.toLowerCase().endsWith(".md"))
+              throw new Error("远端清单不完整");
+            if (typeof item.revision !== "string" || item.revision === "") throw new Error("远端清单不完整");
+            if (item.deleted === true) { block(id, path); continue; }
+            if (typeof item.contentHash !== "string" || item.contentHash === "" ||
+                typeof item.size !== "number" || !Number.isSafeInteger(item.size) || item.size < 0)
+              throw new Error("远端清单不完整");
+            if (this.skipRepair(path, item.size, item.revision)) { skipped.add(path); continue; }
+            remote.set(path, {
+              contentHash: item.contentHash,
+              size: item.size,
+              revision: item.revision,
+            });
+          }
+        }
+        this.repairCache = {
+          scope: cacheScope,
+          buckets: new Set(sortedIds),
+          at: Date.now(),
+          remote: new Map(remote),
+        };
+      }
+      const vault = p.app.vault;
+      for (const file of vault.getFiles()) {
+        if (++count % 100 === 0 && await pause()) {
+          this.lastRepairPaused = true;
+          return false;
+        }
+        const path = file.path, id = this.bucket(path);
+        if (!ids.has(id) || isPathExcluded(path, p)) continue;
+        const item = remote.get(path);
+        remote.delete(path);
+        if (this.syncHashMap.has(path) && this.confirmedPaths.has(path)) continue;
+        const note = file.extension.toLowerCase() === "md";
+        if (this.hasRemovalIntent(path) || skipped.has(path) || this.skipRepair(path, file.stat.size)) continue;
+        if (!item || p.syncState?.conflictedPaths?.has(path)) { block(id, path); continue; }
+        if (!current()) return false;
+        const { mtime, size } = file.stat;
+        const baseBefore = this.syncHashMap.get(path);
+        try {
+          let snapshot: { hash: string; size: number } | null = null;
+          if (note) {
+            const content = await vault.read(file);
+            snapshot = { hash: await hashContentAsync(content), size };
+          } else if (typeof hashFileWithSizeAsync === "function") {
+            const hashed = await hashFileWithSizeAsync(p.app, path);
+            snapshot = { hash: hashed.hash, size: hashed.size };
+          } else {
+            snapshot = { hash: await hashFileAsync(p.app, path), size };
+          }
+          if (!current()) return false;
+          const currentFile = typeof vault.getFileByPath === "function" ? vault.getFileByPath(path) : file;
+          if (file.path !== path || file.stat.mtime !== mtime || file.stat.size !== size ||
+              currentFile !== file || this.syncHashMap.get(path) !== baseBefore) {
+            this.lastRepairPaused = true;
+            return false;
+          }
+          if (!snapshot || snapshot.hash !== item.contentHash || (!note && snapshot.size !== item.size)) {
+            block(id, path);
+          } else {
+            this.setFileHash(path, snapshot.hash, mtime, snapshot.size, true, item.revision);
+          }
+        } catch {
+          block(id, path);
+        }
+        if (await pause()) {
+          this.lastRepairPaused = true;
+          return false;
+        }
+      }
+      if (!current()) return false;
+      for (const [path, item] of remote) {
+        if (await pause()) { this.lastRepairPaused = true; return false; }
+        if (!current()) return false;
+        if (this.hasRemovalIntent(path)) continue;
+        try {
+          if (await this.pullMissing(path, item, current)) continue;
+        } catch (error) { dump("Repair download failed", error); }
+        if (!current()) return false;
+        if (this.hasRemovalIntent(path)) continue;
+        if (!vault.getAbstractFileByPath(path)) requests.add(path);
+        block(this.bucket(path), path);
+      }
+    } catch {
+      this.repairCache = undefined;
+      if (!current()) return false;
+      inventoryFailed = true;
+      for (const id of ids) blocked.set(id, new Set());
+      requests.clear();
+    }
+    if (!current()) return false;
+    this.repairCache = undefined;
+    this.repairPulls = requests;
+    const failed = new Set<string>();
+    let reportInventory = false;
+    for (const id of ids) {
+      if (!this.quarantined.has(id)) continue;
+      if (!blocked.has(id)) {
+        // 完整核对后，未参与同步的缓存行无需伪造确认基线。
+        this.lostMembership.delete(id);
+        this.quarantined.delete(id);
+        this.repairFailures.delete(id);
+        this.reserve(id);
+        continue;
+      }
+      const attempts = (this.repairFailures.get(id) ?? 0) + 1;
+      this.repairFailures.set(id, attempts);
+      if (attempts === 3) {
+        if (inventoryFailed) reportInventory = true;
+        else for (const path of blocked.get(id) ?? []) failed.add(path);
+      }
+    }
+    if (failed.size || reportInventory) {
+      p.reportRepairFailure?.([...failed], reportInventory);
+      showSyncNotice($("ui.repair.notice"), 8000);
+    }
+    this.saveBuckets();
+    this.persistAuxiliaryState();
+    return [...requests].some(path => (this.repairFailures.get(this.bucket(path)) ?? 0) < 3);
   }
 
   /**
@@ -119,6 +881,21 @@ export class FileHashManager {
    */
   async initialize(): Promise<void> {
     dump("FileHashManager: starting init");
+
+    if (!this.ensureSchemaVersion()) {
+      dump(`FileHashManager: incompatible hash cache schema, discarding old state (expected ${HASH_SCHEMA_VERSION})`);
+      this.discardIncompatibleState();
+      await this.buildFileHashMap();
+      this.saveToStorage();
+      if (this.hashMap.size >= 1024) {
+        this.indexBuckets();
+        this.persistInitialBuckets();
+        this.persistAuxiliaryState();
+      }
+      this.syncBaselineRestoredFromPersisted = false;
+      this.isInitialized = true;
+      return;
+    }
 
     // 1. 先恢复云端确认同步基准表 (syncHashMap)。
     // Restore the acknowledged baseline first: restoring the computed cache below may call
@@ -138,37 +915,58 @@ export class FileHashManager {
         hasRestoredSync = true;
       }
     }
-    // 确认来源表单独恢复：旧版没有这张表，所有旧基线一律按“需内容相等自证”处理
-    // Restore the confirmation table separately: legacy installs lack it, so every old baseline
-    // is treated as needing an equality check before it can be trusted.
+
+    // 2. 恢复本地最新计算哈希缓存表 (hashMap)。优先读取 64 桶，避免一处损坏拖累整库。
+    await this.restoreBuckets();
+    let hasRestoredMap = !!this.buckets && this.partIds.size > 0;
+    // 纯桶恢复也会带回 syncHashMap 基线，不能仅凭旧整表缺失判为重建。
+    if (!hasRestoredSync && this.syncHashMap.size > 0) hasRestoredSync = true;
+
+    // 确认来源表必须在桶恢复之后按 syncHashMap 过滤，避免只恢复桶时误丢 confirmed 路径。
+    // Restore provenance after buckets so it is filtered against the restored baseline.
     this.loadConfirmedFromStorage();
     // revision 令牌与待删基线：绑定远端作用域恢复；切换目标后旧令牌作废
     // Revision tokens and pre-delete baselines: restored per remote scope; old tokens are void
     // after a target switch
     await this.loadBaselineState();
+    if (this.buckets && this.quarantined.size) {
+      let resolved = false;
+      for (const id of Array.from(this.quarantined)) {
+        if (this.resolveQuarantine(id)) resolved = true;
+      }
+      if (resolved) this.saveBuckets();
+    }
     if (hasRestoredSync && this.syncHashMap.size > 0) {
       dump(`FileHashManager: ${this.confirmedPaths.size} of ${this.syncHashMap.size} baselines are server-confirmed`);
     }
 
-    // 2. 恢复本地最新计算哈希缓存表 (hashMap)
-    const loaded = this.loadFromStorage();
-    let hasRestoredMap = false;
-
-    if (loaded) {
-      dump(`FileHashManager: loaded local hash cache from localStorage (${this.hashMap.size} files)`);
-      hasRestoredMap = true;
+    if (hasRestoredMap) {
+      dump(`FileHashManager: loaded hash buckets (${this.hashMap.size} files)`);
     } else {
-      const mirrored = await this.mirror.read();
-      if (mirrored && this.parseAndLoad(mirrored)) {
-        dump("FileHashManager: restored local hash cache from file mirror");
-        this.saveToStorage();
+      const loaded = this.loadFromStorage();
+      if (loaded) {
+        dump(`FileHashManager: loaded local hash cache from localStorage (${this.hashMap.size} files)`);
         hasRestoredMap = true;
+      } else {
+        const mirrored = await this.mirror.read();
+        if (mirrored && this.parseAndLoad(mirrored)) {
+          dump("FileHashManager: restored local hash cache from file mirror");
+          this.saveToStorage();
+          hasRestoredMap = true;
+        }
       }
     }
 
     if (!hasRestoredMap) {
       dump("FileHashManager: no local cache in localStorage or file mirror, building hash map");
       await this.buildFileHashMap();
+    }
+
+    // 旧版整表缓存和首次扫描在达到阈值后一次性迁移到桶。这里只迁移本地缓存，
+    // 不会把扫描结果提升为服务端确认基线。
+    if (!this.buckets && this.hashMap.size >= 1024) {
+      this.indexBuckets();
+      this.persistInitialBuckets();
     }
 
     // 3. 阶段 B 核心不变量：启动扫描（hashMap）绝不复制为可信基线。
@@ -183,6 +981,148 @@ export class FileHashManager {
     this.syncBaselineRestoredFromPersisted = hasRestoredSync;
 
     this.isInitialized = true;
+  }
+
+  private repairEnabled = false;
+
+  enableRepair(): void {
+    this.repairEnabled = true;
+    this.startRepair();
+  }
+
+  private repairTimer?: number;
+  private repairing = false;
+  private repairStopped = false;
+  private repairTask?: Promise<void>;
+  private landing = new Set<string>();
+
+  get repairActive(): boolean { return this.repairing; }
+  isRepairLanding(path: string): boolean { return this.landing.has(path); }
+  waitForRepair(): Promise<void> | undefined { return this.repairTask; }
+
+  // 已知删除或改名交由原队列按自己的基线与远端状态校验，不参与缺失恢复。
+  private hasRemovalIntent(path: string): boolean {
+    const p = this.plugin;
+    if (p.pendingDeleteNotePaths?.has(path) || p.pendingDeleteFilePaths?.has(path) ||
+        p.pendingNoteDeleteAcks?.has(path) || p.pendingFileDeleteAcks?.has(path)) return true;
+    for (let name = path; name; name = name.slice(0, Math.max(0, name.lastIndexOf("/")))) {
+      if (this.removedDuringRepair.has(name) || this.pendingDeleteBaselines.has(name) ||
+          p.pendingDeleteFolderPaths?.has(name) || p.retryQueue?.shouldSkipScanDelete(name)) return true;
+    }
+    return false;
+  }
+
+  private removedDuringRepair = new Set<string>();
+
+  protectRemoval(path: string): void {
+    if (this.quarantined.size) this.removedDuringRepair.add(path);
+  }
+
+  stopRepair(): void {
+    this.repairStopped = true;
+    this.repairEpoch++;
+    if (this.repairTimer !== undefined) window.clearTimeout(this.repairTimer);
+    this.repairTimer = undefined;
+  }
+
+  startRepair(): void {
+    const p = this.plugin;
+    if (!this.repairEnabled || this.repairStopped || !this.isInitialized || this.repairing || !this.repairCount()) return;
+    if (this.repairTimer !== undefined) window.clearTimeout(this.repairTimer);
+    this.repairTimer = undefined;
+    this.ensureBaselineScope();
+    const epoch = this.repairEpoch, scope = computeRemoteScope(p.settings), endpoint = p.runApi;
+    const current = () => !this.repairStopped && epoch === this.repairEpoch && scope === computeRemoteScope(p.settings) &&
+      endpoint === p.runApi && !!p.settings.syncEnabled && !p.settings.manualSyncEnabled && !!p.websocket?.isAuth && !!p.websocket.isOpen &&
+      !p.mirrorPreviewing && !p.mirrorSession && !p.isSyncing && !p.isSyncRequesting && !p.syncState?.activeSyncContext && !p.attachmentReleaseManager?.isRunning;
+    const editing = () => !!p.smartSync?.isUserEditing?.();
+    const retry = (delay = this.repairDelay()) => {
+      if (!this.repairStopped && this.repairCount()) this.repairTimer = window.setTimeout(() => this.startRepair(), delay);
+    };
+    if (!current()) { if (p.settings.syncEnabled) retry(); return; }
+    if (editing() || p.smartSync?.isInStartupQuiet?.()) { retry(5000); return; }
+    this.repairing = true;
+    this.clearRepairCache();
+    // 只在文件之间暂停，不打断已开始的落盘和回读确认。
+    let slice = Date.now();
+    const pause = async () => {
+      if (Date.now() - slice >= 16) {
+        await new Promise<void>(resolve => window.setTimeout(resolve, 0));
+        slice = Date.now();
+      }
+      return editing() || !current();
+    };
+    this.repairTask = this.repairPartitions(current, pause).then(() => {}, error => { dump("Bucket repair failed", error); })
+      .finally(() => {
+        this.repairTask = undefined;
+        this.repairing = false;
+        retry(this.lastRepairPaused ? 5000 : this.repairDelay());
+        if (current()) p.retryQueue?.resume?.();
+      });
+  }
+
+  private skipRepair(path: string, size: number, revision?: string): boolean {
+    const p = this.plugin;
+    if (path.split("/").some(part => !part || part.startsWith(".")) || path.includes("\\") || path.includes("\0") ||
+        isPathExcluded(path, p) || isPathInConfigSyncDirs?.(path, p)) return true;
+    if (revision !== undefined && this.readonlyMissingPaths.has(path)) {
+      this.ensureBaselineScope();
+      const baseline = this.getConfirmedBaseline(path, null);
+      if (baseline && baseline.revision === revision) return true;
+    }
+    if (/\.md$/i.test(path)) return size > (p.settings.noteSyncLimit ?? 20) * 1048576;
+    return this.isCloudPreviewOnly(path) || !!p.cloudAttachmentEviction?.isEvicted(path) ||
+      size > MAX_IN_MEMORY_FILE_SYNC_BYTES || isLargeBinarySyncRisk(size, p);
+  }
+
+  private async pullMissing(path: string, item: { contentHash?: string; size?: number; revision?: string }, current: () => boolean): Promise<boolean> {
+    const p = this.plugin, vault = p.app.vault, note = /\.md$/i.test(path);
+    const { size, contentHash, revision } = item;
+    if (size === undefined || !contentHash || !revision) return false;
+    const parts = path.split("/");
+    const parents = parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
+    const adapter = vault.adapter as typeof vault.adapter & { getRealPath?: (name: string) => string };
+    const safe = () => current() && !this.skipRepair(path, size, revision) && (note || p.cloudAttachmentEviction?.isUsable !== false) &&
+      !p.pendingNoteRenames?.size && !p.pendingFileRenames?.length && !this.hasRemovalIntent(path) &&
+      !p.pendingDeleteNotePaths?.has(path) && !p.pendingDeleteFilePaths?.has(path) && !p.pendingNoteDeleteAcks?.has(path) &&
+      !p.pendingFileDeleteAcks?.has(path) && !p.fileDownloadSessions?.has(path) && !vault.getAbstractFileByPath(path) &&
+      [...parents, path].every(name => !this.removedDuringRepair.has(name) && !this.pendingDeleteBaselines.has(name) &&
+        !p.pendingDeleteFolderPaths?.has(name) && !p.syncState?.conflictedPaths?.has(name) && !p.retryQueue?.shouldSkipScanDelete(name) &&
+        !p.isIgnoredFile?.(name) && (adapter.getRealPath?.(name) ?? name) === name);
+    if (!safe() || await adapter.exists(path) || !safe()) return false;
+    const data = note ? (await p.api.getNoteContent(path))?.content : await p.api.readMirrorAttachment(path, size);
+    if (data === undefined || !safe()) return false;
+    const hash = typeof data === "string" ? await hashContentAsync(data) : await hashArrayBuffer(data);
+    if (hash !== contentHash || (typeof data === "string" ? new TextEncoder().encode(data).length : data.byteLength) !== size || !safe()) return false;
+    return !!await p.lockManager.withLock(path, async () => {
+      if (!safe()) return false;
+      const latest = (await p.api.mirrorInventory(note ? "note" : "file", [this.bucket(path)])).find(row => row.path === path);
+      if (!latest || latest.deleted || latest.revision !== revision || latest.size !== size || latest.contentHash !== hash || !safe()) return false;
+      for (const parent of parents) {
+        let dir = vault.getAbstractFileByPath(parent);
+        if (!dir) {
+          if (await adapter.exists(parent) || !safe()) return false;
+          this.landing.add(parent);
+          p.addIgnoredFile(parent);
+          try { dir = await vault.createFolder(parent); }
+          finally { this.landing.delete(parent); p.removeIgnoredFile(parent); }
+        }
+        if (!("children" in dir) || dir.path !== parent || !safe()) return false;
+      }
+      if (await adapter.exists(path) || !safe()) return false;
+      this.landing.add(path);
+      p.addIgnoredFile(path);
+      try {
+        const file = typeof data === "string" ? await vault.create(path, data) : await vault.createBinary(path, data);
+        const { mtime } = file.stat;
+        const actual = note ? await hashContentAsync(await vault.read(file)) : (await hashFileWithSizeAsync(p.app, path)).hash;
+        if (!current() || actual !== hash || file.stat.size !== size || file.stat.mtime !== mtime || file.path !== path ||
+            vault.getAbstractFileByPath(path) !== file || this.removedDuringRepair.has(path)) return false;
+        this.setFileHash(path, hash, mtime, size, true, revision);
+        this.clearReadonlyMissing(path);
+        return true;
+      } finally { this.landing.delete(path); p.removeIgnoredFile(path); }
+    });
   }
 
   private loadConfirmedFromStorage(): void {
@@ -278,7 +1218,9 @@ export class FileHashManager {
           continue;
         }
 
-        if (file.extension !== "md" && isLargeBinarySyncRisk(file.stat.size, this.plugin)) {
+        // 与 mirror.ts 保持一致的 .md 大小写不敏感判定
+        const isNote = /\.md$/i.test(file.path);
+        if (!isNote && isLargeBinarySyncRisk(file.stat.size, this.plugin)) {
           dump(`FileHashManager: skip large binary hash (${describeBinarySyncLimit(this.plugin)} limit): ${file.path}`, file.stat.size);
           processedFiles++;
           continue;
@@ -290,7 +1232,7 @@ export class FileHashManager {
             let effectiveSize = file.stat.size;
 
             // 根据文件类型选择不同的哈希计算方式
-            if (file.extension === "md") {
+            if (isNote) {
               // md 文件使用文本内容计算哈希
               let content: string | null = await this.plugin.app.vault.read(file);
               contentHash = await hashContentAsync(content);
@@ -313,6 +1255,7 @@ export class FileHashManager {
               mtime: file.stat.mtime,
               size: effectiveSize
             });
+            this.touch(file.path);
           } catch (error) {
             // 单个文件哈希计算失败不应中断整个构建过程
             const msg = error instanceof Error ? error.message : String(error);
@@ -383,6 +1326,34 @@ export class FileHashManager {
     return this.syncHashMap.get(path) || null;
   }
 
+  isReadonlyMissing(path: string): boolean {
+    this.ensureBaselineScope();
+    return this.readonlyMissingPaths.has(path);
+  }
+
+  /** 有可信基线才允许保留缺失；已知远端版本变化时不能冻结旧版本。 */
+  keepReadonlyMissing(path: string, revision?: string): boolean {
+    this.ensureBaselineScope();
+    const baseline = this.getConfirmedBaseline(path, null);
+    if (!baseline || (revision !== undefined && baseline.revision !== revision)) return false;
+    if (!this.readonlyMissingPaths.has(path)) {
+      this.readonlyMissingPaths.add(path);
+      this.saveBaselineState();
+    }
+    return true;
+  }
+
+  /** 恢复或本地重新出现后清除记录；删除冲突时保留记录防止误删。 */
+  clearReadonlyMissing(path: string): void {
+    this.ensureBaselineScope();
+    if (this.readonlyMissingPaths.delete(path)) this.saveBaselineState();
+  }
+
+  getReadonlyMissingPaths(): string[] {
+    this.ensureBaselineScope();
+    return Array.from(this.readonlyMissingPaths);
+  }
+
   /**
    * 判断某条基线在当前本地内容下是否可信（阶段 B）。
    * 服务端确认过的基线直接可信；升级自旧版的持久化基线只有在本地内容仍等于记录值时才可信
@@ -423,7 +1394,15 @@ export class FileHashManager {
     this.baselineScope = scope;
     this.revisions.clear();
     this.pendingDeleteBaselines.clear();
+    this.readonlyMissingPaths.clear();
     this.confirmedPaths.clear();
+    // 切换远端作用域后，旧目标留下的隔离/修复运行态和桶标记一起失效。
+    const resetBuckets = new Set<number>([...this.quarantined, ...this.lostMembership]);
+    this.resetRepairState();
+    if (this.buckets && resetBuckets.size) {
+      for (const id of resetBuckets) this.reserve(id);
+      this.saveBuckets();
+    }
     dump("FileHashManager: remote scope changed; revisions and confirmed provenance cleared");
     this.saveBaselineState();
     this.saveSyncToStorage();
@@ -446,11 +1425,13 @@ export class FileHashManager {
     this.baselineScopeChangedAtLoad = scopeChanged;
     this.revisions = new Map(Object.entries(state.revisions));
     this.pendingDeleteBaselines = new Map(Object.entries(state.pendingDeletes));
+    this.readonlyMissingPaths = new Set(Object.keys(state.readonlyMissing ?? {}));
     if (scopeChanged) {
       // 旧目标的令牌绝不能发往新目标；哈希表保留，用作内容相等自证
       // Old-target tokens must never reach the new target; hashes stay for equality checks
       this.revisions.clear();
       this.pendingDeleteBaselines.clear();
+      this.readonlyMissingPaths.clear();
       this.confirmedPaths.clear();
       dump("FileHashManager: stored baseline belongs to another remote target; tokens discarded");
       this.saveBaselineState();
@@ -474,6 +1455,7 @@ export class FileHashManager {
       scope: this.baselineScope,
       revisions: Object.fromEntries(this.revisions),
       pendingDeletes: Object.fromEntries(this.pendingDeleteBaselines),
+      readonlyMissing: Object.fromEntries(Array.from(this.readonlyMissingPaths, path => [path, true])),
     };
     const data = serializeScopedState(state);
     try {
@@ -519,6 +1501,7 @@ export class FileHashManager {
     this.syncHashMap.set(path, hash);
     this.confirmedPaths.add(path);
     if (revision !== "") this.revisions.set(path, revision);
+    this.touch(path);
     this.scheduleSave();
   }
 
@@ -548,6 +1531,35 @@ export class FileHashManager {
 
   clearPendingDeleteBaseline(path: string): void {
     if (this.pendingDeleteBaselines.delete(path)) this.scheduleSave();
+  }
+
+  // ─── 冲突解决提交的回执兜底（内存记录，不持久化；说明见 ConfigHashManager 同名方法）──────
+  // A submit that adopts the remote content is identical to what the server already has, so the
+  // "content unchanged" ack carries neither content hash nor revision and the regular ack path
+  // leaves the baseline on the pre-conflict revision. The submit records the remote revision it
+  // was anchored to; an ack without those fields refreshes the baseline from it. In-memory for
+  // this run only: if lost, the next edit re-detects the conflict and nothing is lost.
+  private resolvedSubmits: Map<string, { hash: string; revision: string; scope: string }> = new Map();
+
+  /** 登记一次冲突解决提交：内容哈希 + 提交依据的远端版本号 / Record a conflict-resolution submit */
+  recordResolvedSubmit(path: string, contentHash: string, revision: string): void {
+    this.ensureBaselineScope();
+    if (revision === "") return;
+    this.resolvedSubmits.set(path, { hash: contentHash, revision, scope: this.baselineScope });
+  }
+
+  /** 取出并清除登记；登记后若换过远端目标则丢弃 / Take the recorded submit; dropped after a target switch */
+  takeResolvedSubmit(path: string): { hash: string; revision: string } | null {
+    const record = this.resolvedSubmits.get(path) ?? null;
+    this.resolvedSubmits.delete(path);
+    this.ensureBaselineScope();
+    if (!record || record.scope !== this.baselineScope) return null;
+    return { hash: record.hash, revision: record.revision };
+  }
+
+  /** 主动清除登记（如发送失败或收到 530 冲突）/ Clear a recorded submit (e.g. send failure or 530 conflict) */
+  clearResolvedSubmit(path: string): void {
+    this.resolvedSubmits.delete(path);
   }
 
   clearPendingDeleteBaselines(paths: Iterable<string>): void {
@@ -601,6 +1613,7 @@ export class FileHashManager {
       // Content changed without a token: the old revision describes old content, drop it
       this.revisions.delete(path);
     }
+    this.touch(path);
     this.scheduleSave();
   }
 
@@ -613,6 +1626,7 @@ export class FileHashManager {
     for (const [path, hash] of entries) {
       const stat = getStat?.(path);
       this.hashMap.set(path, { hash, mtime: stat?.mtime || 0, size: stat?.size || 0 });
+      this.touch(path);
       changed = true;
     }
     if (changed) this.saveToStorage();
@@ -627,6 +1641,7 @@ export class FileHashManager {
     this.confirmedPaths.delete(path);
     this.revisions.delete(path);
     if (deleted1 || deleted2) {
+      this.touch(path);
       this.scheduleSave();
     }
   }
@@ -638,6 +1653,7 @@ export class FileHashManager {
       changed = this.syncHashMap.delete(path) || changed;
       this.confirmedPaths.delete(path);
       this.revisions.delete(path);
+      this.touch(path);
     }
     if (changed) this.scheduleSave();
   }
@@ -717,6 +1733,11 @@ export class FileHashManager {
    */
   private saveToStorage(): void {
     let data: string;
+    if (this.buckets) {
+      this.saveBuckets();
+      this.persistAuxiliaryState();
+      return;
+    }
     try {
       const obj = Object.fromEntries(this.hashMap);
       data = JSON.stringify(obj);
@@ -778,7 +1799,16 @@ export class FileHashManager {
     // 只重建“本地磁盘哈希缓存”。手动重建同样不是服务端确认，绝不生成可信基线。
     // Rebuild only the local disk-hash cache. A manual rebuild is not a server confirmation and
     // must never create trusted baselines.
+    // 先摘除旧缓存里不再有效的桶成员；仍保留同步基线的路径继续留在桶中。
+    const stale = new Set<string>();
+    if (this.buckets) {
+      for (const path of this.hashMap.keys()) if (!this.syncHashMap.has(path)) stale.add(path);
+      for (const set of this.buckets) {
+        for (const path of set) if (!this.hashMap.has(path) && !this.syncHashMap.has(path)) stale.add(path);
+      }
+    }
     this.hashMap.clear();
+    for (const path of stale) this.touch(path);
     await this.buildFileHashMap();
     this.scheduleSave();
   }
@@ -791,12 +1821,46 @@ export class FileHashManager {
     this.syncHashMap.clear();
     this.confirmedPaths.clear();
     this.revisions.clear();
+    this.resolvedSubmits.clear();
     this.pendingDeleteBaselines.clear();
+    const oldBucketMirrors = new Map(this.bucketMirrors);
+    this.buckets = undefined;
+    this.changed.clear();
+    this.partIds.clear();
+    this.bucketRevisions.fill(0);
+    this.bucketMirrors.clear();
+    this.resetRepairState();
+    this.isDirty = false;
+    this.syncDigest = "";
     // 基线作用域跟随最新设置后再落盘：切库后若沿用旧 scope，镜像里的旧令牌会被当成新库的
     // Re-anchor the baseline scope to the current settings before persisting: after a vault
     // switch a stale scope would make mirrored old tokens look like the new vault's
     this.baselineScope = computeRemoteScope(this.plugin.settings);
-    this.saveToStorage();
+    const emptyBaseline = serializeScopedState({ scope: this.baselineScope, revisions: {}, pendingDeletes: {} });
+    const app = this.plugin.app;
+    try {
+      for (let id = 0; id < 64; id++) app.saveLocalStorage(this.bucketPrefix + id, null);
+      app.saveLocalStorage(this.partsKey, "[]");
+      app.saveLocalStorage(this.revisionKey, JSON.stringify(this.bucketRevisions));
+      app.saveLocalStorage(this.storageKey, "{}");
+      app.saveLocalStorage(this.syncStorageKey, "{}");
+      app.saveLocalStorage(this.confirmedStorageKey, "[]");
+      app.saveLocalStorage(this.baselineStorageKey, emptyBaseline);
+    } catch (error) {
+      dump("FileHashManager: failed to clear persisted hash state", error);
+    }
+    this.mirror.scheduleWrite("{}");
+    this.mirror.flush();
+    this.syncMirror.scheduleWrite("{}");
+    this.syncMirror.flush();
+    this.baselineMirror.scheduleWrite(emptyBaseline);
+    this.baselineMirror.flush();
+    // 覆盖全部旧分片镜像为合法空载荷，避免 localStorage 被清后从旧镜像复活基线或判损坏。
+    for (let id = 0; id < 64; id++) {
+      const mirror = oldBucketMirrors.get(id) ?? new LocalStateFileMirror(this.plugin, `hash-part-${id}.json`);
+      mirror.scheduleWrite(this.emptyBucketData(id));
+      mirror.flush();
+    }
   }
 
   /**
@@ -814,10 +1878,17 @@ export class FileHashManager {
       const existing = this.hashMap.get(path);
       if (!existing || existing.mtime <= cache.mtime) {
         this.hashMap.set(path, { hash: cache.hash, mtime: cache.mtime, size: cache.size });
+        this.touch(path);
         changed = true;
       }
     }
     if (changed) {
+      if (this.buckets) {
+        // 桶模式必须与 revisionKey 同步落盘；旧整表此时不再承载权威数据。
+        this.saveBuckets();
+        this.persistAuxiliaryState();
+        return;
+      }
       // 仅触发本地缓存表的 localStorage 和文件镜像保存
       let data: string;
       try {
@@ -841,12 +1912,14 @@ export class FileHashManager {
    */
   cleanupExcludedHashes(): void {
     let deletedCount = 0;
-    for (const path of this.hashMap.keys()) {
+    const paths = new Set([...this.hashMap.keys(), ...this.syncHashMap.keys()]);
+    for (const path of paths) {
       if (isPathExcluded(path, this.plugin)) {
         this.hashMap.delete(path);
         this.syncHashMap.delete(path);
         this.confirmedPaths.delete(path);
         this.revisions.delete(path);
+        this.touch(path);
         deletedCount++;
       }
     }

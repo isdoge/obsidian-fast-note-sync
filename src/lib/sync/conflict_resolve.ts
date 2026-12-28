@@ -5,7 +5,8 @@ import { CONFLICT_REASON_SERVER_MISSING, CONFLICT_KIND_FOLDER, CONFLICT_KIND_NOT
 import { conflictBackupPaths, noteDeleteByPath, noteModify } from "./operator_note";
 import { fileDeleteByPath, fileModify } from "./operator_file";
 import { folderDeleteByPath, folderModify } from "./operator_folder";
-import { configModify } from "./operator_config";
+import { configModify, configReload } from "./operator_config";
+import { BaselineDeleteRecord } from "../storage/baseline_scope";
 import { blockAliasedRemoteMutation } from "./remote_path_guard";
 import type FastSync from "../../main";
 
@@ -47,6 +48,23 @@ function readonlyResult(path: string): ConflictResolveResult {
   return { path, ok: false, reason: "readonly" };
 }
 
+/**
+ * 冲突解决“保留本地 / 保留双份”提交时使用的内容基线：取用户在冲突窗口核对过的远端哈希与版本。
+ * 本地旧同步记录不能代替它：无共同基线时并不存在，远端已删时已随墓碑失效，双方都改时指向冲突前的旧内容。
+ * 远端已删时不带内容哈希，只凭精确的墓碑版本号完成条件校验（服务端墓碑闸门只校验版本号）。
+ *
+ * The content baseline for a "keep local / keep both" submit in conflict resolution: the remote hash
+ * and revision the user verified in the conflict window. The local sync record cannot stand in for
+ * it: absent with no common baseline, dead with the tombstone when the remote was deleted, and
+ * pre-conflict when both sides changed. With a deleted remote no content hash is carried; the exact
+ * tombstone revision alone performs the conditional check (the server tombstone gate checks only the revision).
+ */
+export function resolvedSubmitBaseline(meta: { serverHash?: string; serverRevision?: string; serverDeleted?: boolean }): BaselineDeleteRecord {
+  const revision = meta.serverRevision || "";
+  const hash = meta.serverDeleted ? "" : (meta.serverHash || "");
+  return { hash, hashMissing: hash === "", revision };
+}
+
 async function pickVisibleCopyPath(plugin: FastSync, path: string, suffix: string): Promise<string> {
   const dot = path.lastIndexOf(".");
   const base = dot > 0 ? path.slice(0, dot) : path;
@@ -64,10 +82,16 @@ async function pickVisibleCopyPath(plugin: FastSync, path: string, suffix: strin
 }
 
 async function confirmBaseline(plugin: FastSync, kind: string, path: string, hash: string, revision: string, mtime = 0, size = 0): Promise<void> {
-  if (!hash || !revision) return;
+  if (!hash) return;
   if (kind === CONFLICT_KIND_SETTING) {
-    plugin.configHashManager?.setConfirmedBaseline?.(path, hash, revision, mtime, size);
-  } else {
+    if (revision) {
+      plugin.configHashManager?.setConfirmedBaseline?.(path, hash, revision, mtime, size);
+    } else {
+      // 缺 revision 时也要记录哈希，避免后续 raw 事件因无基线而把采用的内容重新上传
+      // Without a revision still record the hash so a later raw event cannot re-upload the adopted content
+      plugin.configHashManager?.setFileHash?.(path, hash, mtime, size);
+    }
+  } else if (revision) {
     plugin.fileHashManager?.setConfirmedBaseline?.(path, hash, revision, mtime, size);
   }
 }
@@ -250,6 +274,7 @@ async function resolveNote(plugin: FastSync, path: string, mode: ConflictResolve
   await noteModify(file, plugin, true, {
     isConflictResolved: true,
     baseRevision: meta.serverRevision || "",
+    baseline: resolvedSubmitBaseline(meta),
   });
   return { path, ok: true };
 }
@@ -280,7 +305,33 @@ async function loadRemoteSettingBody(plugin: FastSync, path: string, meta: NonNu
     return { kind: "binary", bytes, hash: meta.serverHash || await hashFileAsync(plugin.app, remoteBackupPath) };
   }
   const text = await adapter.read(remoteBackupPath);
-  return { kind: "text", text, hash: meta.serverHash || await hashContentAsync(text) };
+  // 磁盘配置按原始字节哈希，与 configModify / localSettingHash 口径一致（非 ASCII 结果不同）
+  // Disk configs hash raw bytes, matching configModify / localSettingHash (differs on non-ASCII)
+  return { kind: "text", text, hash: meta.serverHash || await hashFileAsync(plugin.app, remoteBackupPath) };
+}
+
+async function applyDiskSettingMutation<T>(plugin: FastSync, path: string, mutation: () => Promise<T>, reloadData: string): Promise<T> {
+  const fullPath = normalizePath(path);
+  plugin.addIgnoredConfigFile?.(path);
+  let reloadScheduled = false;
+  try {
+    const result = await mutation();
+    const stat = await plugin.app.vault.adapter.stat(fullPath).catch(() => null);
+    if (plugin.configManager) {
+      if (stat) {
+        plugin.configManager.updateFileState?.(fullPath, stat.mtime);
+      } else {
+        plugin.configManager.removeFileState?.(fullPath);
+      }
+    }
+    await configReload(path, plugin, false, reloadData);
+    reloadScheduled = true;
+    return result;
+  } finally {
+    // 正常交给 configReload 在其 finally 中延迟解除 ignore；写盘/重载调度失败时立即释放
+    // Normally configReload releases the ignore in its finally; release at once when writing or scheduling fails
+    if (!reloadScheduled) plugin.removeIgnoredConfigFile?.(path);
+  }
 }
 
 /** 把远端配置正文写回本地（虚拟项走 localStorage，磁盘项按二进制/文本分别写） */
@@ -288,17 +339,20 @@ async function applyRemoteSettingBody(plugin: FastSync, path: string, body: Sett
   const adapter = plugin.app.vault.adapter;
   const fullPath = normalizePath(path);
   if (body.kind === "virtual") {
-    void plugin.localStorageManager.handleReceivedUpdate?.(path, body.text);
+    const applied = await plugin.localStorageManager.handleReceivedUpdate?.(path, body.text);
+    if (applied !== true) throw new Error(`Unable to apply virtual setting: ${path}`);
     return { mtime: Date.now(), size: body.text.length };
   }
-  if (body.kind === "binary") {
-    await adapter.writeBinary(fullPath, body.bytes);
+  return await applyDiskSettingMutation(plugin, path, async () => {
+    if (body.kind === "binary") {
+      await adapter.writeBinary(fullPath, body.bytes);
+      const stat = await adapter.stat(fullPath).catch(() => null);
+      return { mtime: stat?.mtime || Date.now(), size: body.bytes.byteLength };
+    }
+    await adapter.write(fullPath, body.text);
     const stat = await adapter.stat(fullPath).catch(() => null);
-    return { mtime: stat?.mtime || Date.now(), size: body.bytes.byteLength };
-  }
-  await adapter.write(fullPath, body.text);
-  const stat = await adapter.stat(fullPath).catch(() => null);
-  return { mtime: stat?.mtime || Date.now(), size: body.text.length };
+    return { mtime: stat?.mtime || Date.now(), size: body.text.length };
+  }, body.kind === "text" ? body.text : "");
 }
 
 /** 本地配置在解决侧的复核哈希（虚拟项按字符串，磁盘项按原始字节） */
@@ -373,10 +427,13 @@ async function resolveSetting(plugin: FastSync, path: string, mode: ConflictReso
     if (meta.serverDeleted) {
       if (isVirtual) {
         await adapter.write(localBackupPath, plugin.localStorageManager.getItemValue(plugin.localStorageManager.pathToKey(path) || "") || "");
-        void plugin.localStorageManager.handleReceivedUpdate?.(path, "");
+        const applied = await plugin.localStorageManager.handleReceivedUpdate?.(path, "");
+        if (applied !== true) throw new Error(`Unable to clear virtual setting: ${path}`);
       } else {
         await adapter.writeBinary(localBackupPath, await adapter.readBinary(fullPath));
-        await adapter.remove(fullPath);
+        await applyDiskSettingMutation(plugin, path, async () => {
+          await adapter.remove(fullPath);
+        }, "");
       }
       plugin.configHashManager?.removeFileHash?.(path);
       clearConflictState(plugin, path, { keepBackup: true });
@@ -426,6 +483,7 @@ async function resolveSetting(plugin: FastSync, path: string, mode: ConflictReso
   await configModify(path, plugin, false, virtualContent, true, {
     isConflictResolved: true,
     baseRevision: meta.serverRevision || "",
+    baseline: resolvedSubmitBaseline(meta),
   });
   return { path, ok: true };
 }
@@ -487,7 +545,10 @@ async function resolveFile(plugin: FastSync, path: string, mode: ConflictResolve
     // 删除本地后触发远端重推，由下载流程绑定 serverRevision 落盘
     // Remove the local copy and re-push; the download path binds serverRevision when it lands
     await plugin.app.fileManager.trashFile(file);
-    clearConflictState(plugin, path);
+    // 被远端版本覆盖的本地字节必须留下来：与笔记、配置及上面“远端已删”分支一致，只保留本地侧备份
+    // The local bytes an incoming remote version replaces must survive: keep the local-side copy,
+    // as notes, settings and the tombstone branch above already do
+    clearConflictState(plugin, path, { keepBackup: true });
     void plugin.websocket.SendMessage("FileRePush", { vault: plugin.settings.vault, path, pathHash: hashContent(path) });
     return { path, ok: true };
   }
@@ -504,9 +565,13 @@ async function resolveFile(plugin: FastSync, path: string, mode: ConflictResolve
   }
 
   clearConflictState(plugin, path);
+  // 条件提交以用户在冲突窗口核对过的远端版本为准，内容基线同样取那一刻的远端哈希（见 resolvedSubmitBaseline）。
+  // The conditional submit is anchored to the remote version the user verified in the conflict
+  // window; the content baseline comes from that same moment (see resolvedSubmitBaseline).
   await fileModify(file, plugin, true, true, {
     isConflictResolved: true,
     baseRevision: meta.serverRevision || "",
+    baseline: resolvedSubmitBaseline(meta),
   });
   return { path, ok: true };
 }

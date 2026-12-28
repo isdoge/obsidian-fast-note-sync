@@ -24,6 +24,7 @@ const helpers = new Proxy({
   isLargeBinarySyncRisk: () => false,
   hashContent: s => `p:${s}`,
   hashFileAsync: async (_app, p) => localHash.get(p),
+  hashFileWithSizeAsync: async (_app, p) => ({ hash: localHash.get(p), size: 3 }),
   getSafeCtime: stat => stat.ctime,
   normalizeServerTimestamp: ts => ts === undefined ? undefined : (ts > 0 && ts < 100_000_000_000 ? ts * 1000 : ts),
   addRandomParam: url => url,

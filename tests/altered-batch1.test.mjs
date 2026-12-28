@@ -210,6 +210,11 @@ function loadTsModule(relPath, requireStub, extraGlobals = {}) {
     if (id === "../../i18n/lang") return { $: (k) => k };
     if (id === "../storage/baseline_scope") return {};
     if (id === "../utils/sync_diagnostics") return {};
+    if (id === "./conflict_store") return {
+      storeSyncConflict: async () => false,
+      CONFLICT_REASON_NO_BASELINE: "no_baseline",
+      CONFLICT_REASON_BOTH_MODIFIED: "both_modified",
+    };
     throw new Error(`Unexpected require in operator_config: ${id}`);
   });
 
@@ -275,6 +280,7 @@ function loadTsModule(relPath, requireStub, extraGlobals = {}) {
     if (id === "../lib/sync/operator_note") return {};
     if (id === "../lib/sync/operator_config") return {};
     if (id === "../lib/sync/conflict_resolve") return {};
+  if (id === "../lib/storage/baseline_scope") return {};
     throw new Error(`Unexpected require in conflict-resolve-modal: ${id}`);
   });
 

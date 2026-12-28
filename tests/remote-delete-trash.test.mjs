@@ -51,7 +51,9 @@ function fixture(kind, fail = false) {
     addIgnoredFile: noop, removeIgnoredFile: noop, ignoredConfigFiles: new Set(),
     lastSyncPathDeleted: new Set(), lastSyncMtime: new Map(), pendingNoteModifies: new Map(), pendingUploadHashes: new Map(),
     fileHashManager: { removeFileHash: path => removedHashes.push(path), getPathHash: () => 'synced', getValidHash: () => 'synced' },
-    configHashManager: { isReady: () => true, removeFileHash: path => removedHashes.push(path) },
+    // 此用例验证已同步配置的删除去向。无基线删除保护由 config-need-upload-no-baseline 覆盖。
+    configHashManager: { isReady: () => true, getPathHash: () => 'synced', getVerifiedPathHash: () => 'synced',
+      removeFileHash: path => removedHashes.push(path) },
     configManager: { removeFileState: noop }, folderSnapshotManager: { removeFolder: noop },
     localStorageManager: { savePending: noop, getMetadata: () => 0, setMetadata: noop },
     concurrencyLimiter: { releaseSlot: noop },

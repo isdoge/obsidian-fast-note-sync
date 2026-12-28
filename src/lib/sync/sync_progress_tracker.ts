@@ -4,6 +4,7 @@ import { $ } from "../../i18n/lang";
 
 export type SyncType = 'note' | 'file' | 'setting' | 'folder';
 export type SyncPhase = 'hash' | 'upload' | 'download' | 'idle';
+export type SyncProgressStatus = 'active' | 'completed' | 'failed' | 'cancelled' | 'timeout' | 'partial';
 
 /**
  * Tracks progress state for a single sync type.
@@ -66,6 +67,8 @@ export class SyncProgressTracker {
 
   // Track if synchronization has been officially completed / 标记同步是否已正式完成
   private isForcedComplete = false;
+  private terminalStatus: Exclude<SyncProgressStatus, 'active'> | null = null;
+  private terminalPct: number | null = null;
 
   // --- 多页在途：15s 无明细停滞重发最高已确认页 ack 的轻量 timer（设计稿 §4.5）---
   // 挂在 progressTracker 上而非按页单独起 timer，同步结束/取消（reset/forceComplete）时统一清理
@@ -94,13 +97,13 @@ export class SyncProgressTracker {
    * Progress change callback, triggers status bar render.
    * 进度变更回调，用于触发状态栏渲染。
    */
-  onChange?: (pct: number, detail: string, phase: SyncPhase) => void;
+  onChange?: (pct: number, detail: string, phase: SyncPhase, status?: SyncProgressStatus) => void;
 
   /**
    * Secondary progress callback, used by SyncLogView for mobile display.
    * 独立的进度变更回调，供同步日志视图（移动端）订阅，与状态栏回调互相独立。
    */
-  onProgressChange?: (pct: number, detail: string, phase: SyncPhase) => void;
+  onProgressChange?: (pct: number, detail: string, phase: SyncPhase, status?: SyncProgressStatus) => void;
 
   getActiveTypes(): SyncType[] {
     return Array.from(this.activeTypes);
@@ -127,10 +130,19 @@ export class SyncProgressTracker {
    */
   reset(activeTypes: SyncType[]): void {
     this.activeTypes = new Set(activeTypes);
+    if (this.notifyTimer !== null) {
+      window.clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+    this.notifyPending = false;
+    this.lastNotifiedPct = -1;
+    this.lastNotifiedPhase = null;
     this.progressMap.clear();
     this.lastReportedPct = 0;
     this.hashProgress = 0;
     this.isForcedComplete = false;
+    this.terminalStatus = null;
+    this.terminalPct = null;
 
     // 新一轮同步开始，清空上一轮遗留的停滞重发 timer（设计稿 §4.5：同步结束/取消时清理）
     // New sync round starting; clear any stagnation-resend timers left from the previous round
@@ -429,21 +441,35 @@ export class SyncProgressTracker {
    * 当同步完成时，强制将进度推到 100%。
    */
   forceComplete(): void {
-    this.isForcedComplete = true;
-    // 同步已结束（完成/取消/超时保底），清理所有停滞重发 timer（设计稿 §4.5）
-    // Sync has ended (completed/cancelled/timeout fallback); clear all stagnation-resend timers
+    this.finish('completed');
+  }
+
+  /** End a round without turning cancellation, errors or partial failures into 100%. */
+  finish(status: Exclude<SyncProgressStatus, 'active'>): void {
+    if (this.terminalStatus !== null) return;
+    const pct = status === 'completed' ? 100 : this.getOverallPct();
+    this.terminalStatus = status;
+    this.isForcedComplete = status === 'completed';
+    this.lastReportedPct = pct;
+    this.terminalPct = pct;
+    this.clearStagnationTimers();
+    if (this.notifyTimer !== null) {
+      window.clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+    this.notifyPending = false;
+    const detail = this.getDetailText();
+    this.onChange?.(pct, detail, 'idle', status);
+    this.onProgressChange?.(pct, detail, 'idle', status);
+  }
+
+  private clearStagnationTimers(): void {
     for (const timer of this.stagnationTimers.values()) {
       window.clearTimeout(timer);
     }
     this.stagnationTimers.clear();
-    this.lastReportedPct = 100;
-    if (this.onChange) {
-      this.onChange(100, this.getDetailText(), 'idle');
-    }
-    if (this.onProgressChange) {
-      this.onProgressChange(100, this.getDetailText(), 'idle');
-    }
   }
+
 
   /**
    * Check if a type is completely done with all uploads and server push pages.
@@ -467,7 +493,7 @@ export class SyncProgressTracker {
    * 判定当前活跃阶段 (哈希/上传/推送/空闲)。
    */
   getPhase(): SyncPhase {
-    if (this.activeTypes.size === 0) return 'idle';
+    if (this.terminalStatus !== null || this.activeTypes.size === 0) return 'idle';
 
     if (this.hashProgress < 1) {
       return 'hash';
@@ -497,30 +523,32 @@ export class SyncProgressTracker {
 
     const phase = this.getPhase();
     if (phase === 'hash') {
-      const hashPct = this.hashProgress * 5;
-      return Math.min(5, Math.round(hashPct));
+      // The existing per-file scan count drives the first half; never claim it finished early.
+      // 真实扫描计数驱动前 50%，扫描完成前最高显示 49%。
+      return Math.min(49, Math.floor(this.hashProgress * 50));
     }
-
-    const hasSetting = this.activeTypes.has('setting');
-    const uploadTotalWeight = hasSetting ? 20 : 15;
 
     const activeUploadComponents = ['folder', 'note', 'file', 'setting'].filter(
       type => this.activeTypes.has(type as SyncType)
     ) as SyncType[];
+    // Upload acknowledgements are coarse steps; downloads then fill the remainder to 100%.
+    // 上行确认按类型推进为台阶，下行任务再填满剩余进度。
+    const uploadStep = 3;
+    const uploadTotalWeight = activeUploadComponents.length * uploadStep;
 
     let uploadSum = 0;
     for (const type of activeUploadComponents) {
       const prog = this.progressMap.get(type);
       if (prog && prog.uploadComplete) {
-        uploadSum += 5;
+        uploadSum += uploadStep;
       }
     }
 
     if (phase === 'upload') {
-      return Math.min(5 + uploadTotalWeight, 5 + uploadSum);
+      return 50 + uploadSum;
     }
 
-    const downloadTotalWeight = hasSetting ? 75 : 80;
+    const downloadTotalWeight = 50 - uploadTotalWeight;
 
     let downloadSum = 0;
     let activeDownloadCount = 0;
@@ -538,10 +566,10 @@ export class SyncProgressTracker {
 
     // If no download pages are active yet, the ratio should be 0 instead of 1 to prevent progress jump to 99%.
     // 如果尚未激活任何下载分页，比例应为 0 而非 1，以防进度条直接跳跃到 99%。
-    const avgDownloadRatio = activeDownloadCount > 0 ? (downloadSum / activeDownloadCount) : 0;
+    const avgDownloadRatio = activeDownloadCount > 0 ? Math.min(1, downloadSum / activeDownloadCount) : 0;
     const downloadPct = avgDownloadRatio * downloadTotalWeight;
 
-    return Math.min(100, Math.round(5 + uploadTotalWeight + downloadPct));
+    return Math.min(99, Math.round(50 + uploadTotalWeight + downloadPct));
   }
 
   /**
@@ -549,19 +577,16 @@ export class SyncProgressTracker {
    * 计算整体进度百分比，在未正式完成前限制最高为 99%。
    */
   getOverallPct(): number {
+    if (this.terminalPct !== null) return this.terminalPct;
     if (this.isForcedComplete) return 100;
 
     const raw = this.getRawOverallPct();
-    let overall = Math.min(99, raw);
+    const overall = Math.min(99, raw);
 
-    // Enforce monotonic increase / 确保进度只增不减
-    if (overall < this.lastReportedPct) {
-      overall = this.lastReportedPct;
-    } else {
-      this.lastReportedPct = overall;
-    }
-
-    return overall;
+    // Reads are observational, but repeated reads must never move backwards.
+    // 读取不推进通知水位，但多次读取之间仍保持单调。
+    this.lastReportedPct = Math.max(this.lastReportedPct, overall);
+    return this.lastReportedPct;
   }
 
   /**
@@ -601,6 +626,7 @@ export class SyncProgressTracker {
   }
 
   private fireNotify(pct: number, phase: SyncPhase): void {
+    this.lastReportedPct = pct;
     this.lastNotifyTime = Date.now();
     this.lastNotifiedPct = pct;
     this.lastNotifiedPhase = phase;
@@ -615,6 +641,7 @@ export class SyncProgressTracker {
   }
 
   private notify(): void {
+    if (this.terminalStatus !== null) return;
     const pct = this.getOverallPct();
     const phase = this.getPhase();
     const changed = pct !== this.lastNotifiedPct || phase !== this.lastNotifiedPhase;

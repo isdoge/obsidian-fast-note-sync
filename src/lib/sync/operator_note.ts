@@ -343,8 +343,14 @@ async function probeRemoteNoteState(plugin: FastSync, path: string): Promise<{ p
 /**
  * 笔记修改事件处理
  */
-export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, options?: { isConflictResolved?: boolean; baseRevision?: string }) {
+export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, options?: { isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord }) {
+  if (!options?.isConflictResolved && plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
+  // 网络流量策略：移动网络下暂停全部同步时，实时笔记上传也暂停（冲突解决等明确操作除外）
+  if (!options?.isConflictResolved && plugin.trafficPolicy?.shouldPauseSync()) {
+    dump(`Note modify paused by network traffic policy: ${file.path}`)
+    return
+  }
   if (!(file instanceof TFile)) return
   if (!file.path.endsWith(".md")) return
   if (eventEnter && plugin.isIgnoredFile(file.path)) {
@@ -406,9 +412,14 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         pathHash: hashContent(file.path),
         content: content,
         contentHash: contentHash,
-        // 基线模式携带服务端确认的 {baseHash, baseRevision}；兼容模式保持旧字段
-        // Baseline mode carries the server-confirmed {baseHash, baseRevision}; compat mode keeps the old field
-        ...buildBaselineFields(plugin, "note", file.path, contentHash),
+        // 冲突解决提交使用用户在冲突窗口核对过的远端基线（本地旧记录此时不可信，理由同附件）；
+        // 其余情况在基线模式携带服务端确认的 {baseHash, baseRevision}，兼容模式保持旧字段。
+        // A resolved submit uses the remote baseline the user verified in the conflict window (the
+        // local record is not trusted then, as for attachments); otherwise baseline mode carries the
+        // server-confirmed {baseHash, baseRevision} and compat mode keeps the old field.
+        ...(options?.isConflictResolved && options.baseline
+            ? baselineFieldsFromDeleteRecord(options.baseline)
+            : buildBaselineFields(plugin, "note", file.path, contentHash)),
         ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
         ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),
       }
@@ -422,7 +433,16 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
       }
       if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) return
-      void plugin.websocket.SendMessage("NoteModify", data)
+      // 冲突解决提交记下依据的远端版本：采用远端时内容与远端相同，服务端按“内容未变”回执，
+      // 不带哈希与版本号，回执处理据此刷新基线（见 receiveNoteModifyAck）
+      // A conflict-resolution submit records the remote revision it is anchored to: adopting the
+      // remote content is a no-change on the server, whose ack carries no hash/revision, so the
+      // ack handler refreshes the baseline from this record (see receiveNoteModifyAck)
+      if (options?.isConflictResolved) plugin.fileHashManager?.recordResolvedSubmit?.(file.path, contentHash, options.baseRevision || "")
+      void Promise.resolve(plugin.websocket.SendMessage("NoteModify", data)).catch((err) => {
+        if (options?.isConflictResolved) plugin.fileHashManager?.clearResolvedSubmit?.(file.path)
+        dumpError("NoteModify send failed:", err)
+      })
       dump(`Note modify send`, data.path, data.contentHash, data.mtime, data.pathHash)
     } finally {
       plugin.removeIgnoredFile(file.path)
@@ -434,6 +454,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
  * 笔记删除事件处理
  */
 export const noteDelete = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (!(file instanceof TFile)) return
   if (!file.path.endsWith(".md")) return
@@ -449,6 +470,13 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
   // A frozen conflicted path never auto-uploads a deletion; the resolver decides
   if (plugin.syncState?.conflictedPaths?.has(file.path)) {
     dump(`Note delete paused, unresolved conflict: ${file.path}`)
+    return
+  }
+  // 移动网络 pause_all：不发删除消息，保留本地删除意图，解除暂停后由队列重放
+  // pause_all: never send the delete; keep local delete intent and replay it after pause ends
+  if (plugin.trafficPolicy?.shouldPauseSync()) {
+    dump(`Note delete paused by network traffic policy: ${file.path}`)
+    plugin.retryQueue?.observe("note", "delete", file.path)
     return
   }
 
@@ -487,10 +515,16 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
  * Send note delete message by path string (for scenarios where TFile object is unavailable, e.g., old path after rename)
  */
 export const noteDeleteByPath = async function (filePath: string, plugin: FastSync, retryGuard?: () => boolean, explicitBaseline?: BaselineDeleteRecord) {
+  if (plugin.fileHashManager?.awaitingRepair?.(filePath)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (!filePath.endsWith(".md")) return
   if (isPathExcluded(filePath, plugin)) return
   if (plugin.lastSyncPathDeleted.has(filePath)) return
+  if (plugin.trafficPolicy?.shouldPauseSync()) {
+    dump(`Note delete paused by network traffic policy: ${filePath}`)
+    if (!retryGuard) plugin.retryQueue?.observe("note", "delete", filePath)
+    return
+  }
 
   await plugin.lockManager.withLock(filePath, async () => {
     if (retryGuard && !retryGuard()) return
@@ -524,10 +558,16 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
  * 笔记重命名事件处理
  */
 export const noteRename = async function (file: TAbstractFile, oldfile: string, plugin: FastSync, eventEnter: boolean = false, retryGuard?: () => boolean, retryBaselineHash?: string, retryBaselineRevision?: string) {
+  if (plugin.fileHashManager?.awaitingRepair?.(oldfile) || plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (!(file instanceof TFile)) return
   if (!file.path.endsWith(".md")) return
   if (eventEnter && plugin.isIgnoredFile(file.path)) return
+  if (plugin.trafficPolicy?.shouldPauseSync()) {
+    dump(`Note rename paused by network traffic policy: ${file.path}`)
+    if (!retryGuard) plugin.retryQueue?.observe("note", "rename", file.path, oldfile)
+    return
+  }
   const newExcluded = isPathExcluded(file.path, plugin)
   const oldExcluded = isPathExcluded(oldfile, plugin)
 
@@ -823,7 +863,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
     plugin.recordSyncCompleted('note', data.pageIndex)
     return
   }
-  if (isPathExcluded(data.path, plugin)) {
+  if (plugin.fileHashManager?.awaitingRepair?.(data.path) || isPathExcluded(data.path, plugin)) {
     plugin.recordSyncCompleted('note', data.pageIndex)
     return
   }
@@ -1284,7 +1324,29 @@ export const receiveNoteModifyAck = async function (data: { lastTime?: number; p
     const file = plugin.app.vault.getFileByPath(normalizePath(data.path))
     const pendingHash = plugin.pendingNoteModifies.get(data.path)
     const ackHash = typeof data.contentHash === "string" && data.contentHash !== "" ? data.contentHash : undefined
-    if (ackHash && plugin.isSyncBaselineModeEnabled?.() === true && plugin.fileHashManager.setConfirmedBaseline) {
+    // 冲突解决提交的登记：回执带版本号时用回执（更准），缺失时（服务端判定内容未变）才用登记值
+    // The recorded conflict-resolution submit: used only when the ack lacks a revision
+    // (server judged the content unchanged); an ack that carries one is always preferred
+    const resolvedSubmit = plugin.fileHashManager?.takeResolvedSubmit?.(data.path) ?? null
+    if (!ackHash && resolvedSubmit && plugin.isSyncBaselineModeEnabled?.() === true && plugin.fileHashManager.setConfirmedBaseline) {
+      // 内容与远端相同，服务端未写入：远端仍是提交时核对过的那个版本。仅当本地内容仍是提交的
+      // 那份时才刷新，上传途中若有新编辑则不刷新，由后续上传按常规回执确认。
+      // Content equals the server's, so nothing was written and the remote is still the version
+      // verified at submit time. Refresh only while the local content is still the submitted one;
+      // an edit made meanwhile is left for its own upload and ack.
+      let diskHash: string | null = null
+      if (file) {
+        try { diskHash = await hashContentAsync(await plugin.app.vault.read(file)) } catch { diskHash = null }
+      }
+      if (diskHash === resolvedSubmit.hash) {
+        plugin.fileHashManager.setConfirmedBaseline(data.path, resolvedSubmit.hash, resolvedSubmit.revision,
+          file?.stat.mtime || 0, file?.stat.size || 0, true)
+        if (pendingHash === resolvedSubmit.hash) {
+          plugin.pendingNoteModifies.delete(data.path)
+          plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
+        }
+      }
+    } else if (ackHash && plugin.isSyncBaselineModeEnabled?.() === true && plugin.fileHashManager.setConfirmedBaseline) {
       // 回执只能确认“发送时的快照”，绝不能把上传途中产生的新编辑当成已同步（设计稿 §5.2）
       // An Ack confirms only the sent snapshot, never an edit made during the upload (§5.2)
       let diskHash: string | null = null

@@ -22,6 +22,10 @@ const ERROR_SYNC_CONFLICT = 530;
 export const DETERMINISTIC_MUTATION_ERRORS = new Set([305, 306, 307, 308, 309, 310,
     312, 313, 314, 315, 411, 414, 422, 423, 438, 444]);
 const RETRY_DELAYS = [2000, 5000, 15000, 60000];
+// 确认门禁通过后的限定排空最长等待时间：超时仍无法排空即按无法排空处理，调用方不得继续发包。
+// Max wait for the confirmed drain after a safety gate; past it the drain counts as
+// unable to complete and the caller must not proceed to send.
+export const RETRY_QUEUE_CONFIRM_DRAIN_TIMEOUT_MS = 30000;
 type ObjectType = "note" | "file" | "folder";
 type Operation = "delete" | "rename";
 export interface RetryQueueEntry {
@@ -59,6 +63,16 @@ export class RetryQueue {
     private retiredAckKeys = new Set<string>();
     private reconnectRequested = false;
     private waiters: (() => void)[] = [];
+    // 确认门禁通过后的限定排空：只重放已确认快照内的条目；resolve 后立即清空，避免影响常规发送
+    // Confirmed-gate drain: replays only entries covered by the confirmed snapshot; cleared on resolve
+    private confirmedIds: Set<string> | null = null;
+    private confirmedAbort: (() => boolean) | null = null;
+    private confirmedResolver: ((status: "drained" | "aborted") => void) | null = null;
+    // 每次确认排空开始/结束时递增：在途 pump 与 sendGuard 捕获该代号，
+    // 超时、取消或切轮后旧任务不能凭当前轮状态放行。
+    // Bumped whenever a confirmed drain starts or ends: in-flight pumps and sendGuard
+    // capture it so an old task cannot be released by a newer round after timeout/cancel.
+    private drainEpisode = 0;
     // 卡住提示：每个连接只报一次；定时器在等待结束/断线时清理
     // Stall report: once per connection; timers cleared when the wait ends or the link drops
     private stallReported = false;
@@ -193,6 +207,7 @@ export class RetryQueue {
         if (objectType === "folder" && this.connected()) this.liveFolders.add(entry.id);
         this.prune();
         this.persist();
+        this.plugin.syncSafety?.guardRetryQueue?.(this.plugin, this.entries);
         this.kick();
     }
 
@@ -222,7 +237,8 @@ export class RetryQueue {
 
     private enabled(): boolean {
         const s = this.plugin.settings;
-        return !!s.syncEnabled && !s.readonlySyncEnabled && !s.manualSyncEnabled;
+        return !!s.syncEnabled && !s.readonlySyncEnabled && !s.manualSyncEnabled
+            && !this.plugin.trafficPolicy?.shouldPauseSync();
     }
 
     private release(e: RetryQueueEntry): void {
@@ -319,13 +335,21 @@ export class RetryQueue {
         const e = this.active;
         if (!e || !this.matches(e, action, data)) return undefined;
         const generation = this.generation;
+        const confirmedIds = this.confirmedIds;
+        const confirmedEpisode = this.drainEpisode;
+        const confirmedAbort = this.confirmedAbort;
         const vault = this.plugin.app.vault;
         const target = vault.getAbstractFileByPath(e.path);
         const source = e.oldPath ? vault.getAbstractFileByPath(e.oldPath) : null;
         const sourceStat = e.attempts > 0 ? this.activeSourceStat : source && "stat" in source ? JSON.stringify(source.stat) : "";
         const targetStat = e.attempts > 0 ? this.activeTargetStat : target && "stat" in target ? JSON.stringify(target.stat) : "";
+        const drainValid = () => confirmedIds === null
+            ? this.confirmedIds === null
+            : this.confirmedIds === confirmedIds && this.drainEpisode === confirmedEpisode
+                && (!confirmedAbort || confirmedAbort());
         return () => this.active === e && this.entries.includes(e) && generation === this.generation
             && this.getScope() === this.scope && this.connected() && this.enabled()
+            && drainValid()
             && !(e.objectType === "file" && e.operation === "delete" && this.plugin.cloudAttachmentEviction?.isEvicted(e.path))
             && (e.operation === "delete" ? !vault.getAbstractFileByPath(e.path)
                 : vault.getAbstractFileByPath(e.path) === target && !!target
@@ -443,6 +467,10 @@ export class RetryQueue {
             && !this.plugin.app.vault.getAbstractFileByPath(path) && !this.excluded(kind, path)).map(([path]) => path);
     }
 
+    deleteEntries(): RetryQueueEntry[] {
+        return this.entries.filter(e => e.operation === "delete");
+    }
+
     completeScan(types: readonly string[] = ["note", "file", "folder"]): void {
         for (const [path, type] of this.replayedPaths) if (types.includes(type)) this.replayedPaths.delete(path);
         for (const [path, type] of this.recoveryPaths) if (types.includes(type)) this.recoveryPaths.delete(path);
@@ -454,22 +482,75 @@ export class RetryQueue {
 
     private kick(): void {
         if (this.timer !== null) { window.clearTimeout(this.timer); this.timer = null; }
-        if (!this.connected() || !this.enabled() || this.plugin.isSyncing) { this.settleWaiters(); return; }
+        if (!this.connected() || !this.enabled()) { this.settleWaiters(); this.finishConfirmedDrain("aborted"); return; }
+        // 确认排空期间不因 isSyncing 短路：这正是已确认删除要在发包前重放的时机 /
+        // During a confirmed drain do not short-circuit on isSyncing: replaying confirmed deletes
+        // before the send phase is exactly the point of this drain.
+        if (this.confirmedIds) {
+            if (this.confirmedAbort && !this.confirmedAbort()) { this.settleWaiters(); this.finishConfirmedDrain("aborted"); return; }
+        } else if (this.plugin.isSyncing) { this.settleWaiters(); return; }
+        // 异常批量熔断待确认：重试队列不得绕开确认发送删除/改名 / breaker hold blocks replay bypass
+        if (this.plugin.syncSafety?.isRetryHeld?.()) { this.settleWaiters(); this.finishConfirmedDrain("aborted"); return; }
         if (this.busy) return;
         const delay = this.active ? Math.max(0, this.due - Date.now()) : 0;
         if (delay > 0) this.timer = window.setTimeout(() => { this.timer = null; void this.pump(); }, delay);
         else void this.pump();
     }
 
+    private held(entry: RetryQueueEntry): boolean {
+        const manager = this.plugin.fileHashManager;
+        return entry.objectType !== "folder" && !!(manager?.awaitingRepair?.(entry.path) ||
+            (entry.oldPath && manager?.awaitingRepair?.(entry.oldPath)));
+    }
+
     private async pump(): Promise<void> {
-        if (this.busy || !this.connected() || !this.enabled() || this.plugin.isSyncing) return;
+        if (this.busy) return;
+        if (!this.connected() || !this.enabled() || (this.confirmedAbort && !this.confirmedAbort())) {
+            this.settleWaiters();
+            this.finishConfirmedDrain("aborted");
+            return;
+        }
+        // 确认排空期间绕开 isSyncing 与重试暂停：已确认条目必须在发包前重放 /
+        // In confirmed-drain mode bypass isSyncing and the retry hold: confirmed entries must
+        // be replayed before the send phase.
+        if (!this.confirmedIds) {
+            if (this.plugin.isSyncing) return;
+            if (this.plugin.syncSafety?.isRetryHeld?.()) { this.settleWaiters(); return; }
+        } else if (this.plugin.syncSafety?.isRetryHeld?.()) {
+            this.settleWaiters();
+            this.finishConfirmedDrain("aborted");
+            return;
+        }
         this.busy = true;
         this.checkScope();
         this.prune();
         const generation = this.generation;
+        const drainIds = this.confirmedIds;
+        const drainEpisode = this.drainEpisode;
         const e = this.active || this.entries[0];
+        if (this.confirmedIds) {
+            // 已确认条目全部出队即排空完成；队首是未确认的新操作时不得跳过放行，按无法排空中止
+            // All confirmed entries gone means drained; an unconfirmed head must not be skipped
+            // or let through, so that counts as unable to drain.
+            if (!this.entries.some(en => this.confirmedIds!.has(en.id))) {
+                this.busy = false;
+                this.finishConfirmedDrain("drained");
+                if (!this.entries.length) this.settleWaiters();
+                return;
+            }
+            if (!e || !this.confirmedIds.has(e.id)) {
+                this.busy = false;
+                this.finishConfirmedDrain("aborted");
+                return;
+            }
+        }
+        if (!e || this.held(e)) {
+            this.busy = false;
+            this.settleWaiters();
+            if (this.confirmedIds) this.finishConfirmedDrain("aborted");
+            return;
+        }
         try {
-            if (!e) return;
             this.active = e;
             if (this.retiredAckKeys.has(this.ackKey(e))) {
                 // The wire ACK has no operation ID. A new operation with the same action/path
@@ -485,7 +566,8 @@ export class RetryQueue {
             let safe = false;
             try { safe = await this.safe(e); }
             catch (error) { dump("[RetryQueue] State check failed; discarding operation", e.path, error); }
-            if (generation !== this.generation || !this.connected() || !this.entries.includes(e)) return;
+            if (generation !== this.generation || !this.connected() || !this.enabled()
+                || !this.entries.includes(e) || !this.confirmedDrainLive(drainIds, drainEpisode)) return;
             if (!safe) {
                 dump("[RetryQueue] State no longer safe; discarding operation", e.objectType, e.operation, e.path);
                 this.recoveryPaths.set(e.oldPath || e.path, e.objectType);
@@ -496,7 +578,9 @@ export class RetryQueue {
             }
             // Recheck local state after HTTP yields. The send guard also checks identity after drain.
             if (!await this.localValid(e)) { this.remove(e); this.persist(); return; }
-            if (generation !== this.generation || !this.connected() || !this.entries.includes(e)) return;
+            if (generation !== this.generation || !this.connected() || !this.enabled()
+                || !this.entries.includes(e) || !this.confirmedDrainLive(drainIds, drainEpisode)) return;
+            if (this.plugin.syncSafety?.isRetryHeld?.()) { this.due = Date.now() + 5000; return; }
             this.refillBaselineToken(e);
             if (this.active === e && e.attempts > 0) {
                 const action = `${e.objectType[0].toUpperCase() + e.objectType.slice(1)}${e.operation === "delete" ? "Delete" : "Rename"}`;
@@ -527,19 +611,88 @@ export class RetryQueue {
             dump("[RetryQueue] Send failed; retaining operation", e?.path, error);
         } finally {
             this.busy = false;
+            if (this.confirmedIds && !this.entries.some(en => this.confirmedIds!.has(en.id))) {
+                this.finishConfirmedDrain("drained");
+            }
             if (!this.entries.length) this.settleWaiters();
             else this.kick();
         }
     }
 
+    /** 确认排空是否仍属于开始时的同一轮且未超时/取消；非确认模式直接放行。 */
+    /** Whether the confirmed drain is still the same live round; non-drain pumps always pass. */
+    private confirmedDrainLive(ids: Set<string> | null, episode: number): boolean {
+        if (ids === null) return true;
+        return this.confirmedIds === ids && this.drainEpisode === episode
+            && (!this.confirmedAbort || this.confirmedAbort());
+    }
+
+    /** 结束限定排空并唤醒调用方；已 resolve 或未在排空时为空操作 */
+    /** Finish a confirmed drain and wake the caller; no-op when not draining or already resolved */
+    private finishConfirmedDrain(status: "drained" | "aborted"): void {
+        if (this.confirmedIds === null && this.confirmedAbort === null && this.confirmedResolver === null) return;
+        this.drainEpisode++;
+        const resolve = this.confirmedResolver;
+        this.confirmedResolver = null;
+        this.confirmedIds = null;
+        this.confirmedAbort = null;
+        resolve?.(status);
+    }
+
+    /**
+     * 确认门禁通过后的限定排空：只重放已纳入确认快照的条目并等待其 ACK。
+     * 不因 plugin.isSyncing 短路（这正是要在发包前重放已确认删除的时机）；确认期间新增的
+     * 未确认条目不会被放行。切轮、断线、暂停、队首出现未确认新操作或超时仍无法排空时返回
+     * "aborted"，调用方不得继续发包。
+     *
+     * Bounded drain after a confirmed safety gate: replays only entries covered by the confirmed
+     * snapshot and waits for their ACKs. It does not short-circuit on plugin.isSyncing (replaying
+     * confirmed deletes before the send phase is the point). Unconfirmed entries added during the
+     * confirmation window are never let through. Returns "aborted" on round switch, disconnect,
+     * hold, an unconfirmed head, or a timeout with the queue still not drained; the caller must not
+     * proceed to send in that case.
+     */
+    async drainConfirmedBeforeSync(
+        confirmedIds: ReadonlySet<string> | readonly string[],
+        isCurrentRound: () => boolean,
+        timeoutMs: number = RETRY_QUEUE_CONFIRM_DRAIN_TIMEOUT_MS,
+    ): Promise<"drained" | "aborted"> {
+        const ids = confirmedIds instanceof Set ? new Set(confirmedIds) : new Set(confirmedIds);
+        if (!ids.size) return "drained";
+        if (!this.entries.some(e => ids.has(e.id))) return "drained";
+        // 仅在确有需要重放的已确认条目时才要求在线/启用/未暂停：空集（手动、只读、仅配置等模式无重试）
+        // 直接算排空完成，不能因此中止整轮同步。
+        // Only require connected/enabled/unpaused when confirmed entries actually need replay: an
+        // empty/unmatched set (manual, read-only, config-only rounds without retries) is already drained.
+        if (!this.connected() || !this.enabled() || this.busy) return "aborted";
+        if (this.plugin.syncSafety?.isRetryHeld?.()) return "aborted";
+        this.drainEpisode++;
+        this.confirmedIds = ids;
+        this.confirmedAbort = isCurrentRound;
+        let timer: number | null = null;
+        try {
+            return await new Promise<"drained" | "aborted">(resolve => {
+                this.confirmedResolver = resolve;
+                timer = window.setTimeout(() => this.finishConfirmedDrain("aborted"), timeoutMs);
+                this.kick();
+            });
+        } finally {
+            if (timer !== null) window.clearTimeout(timer);
+            this.finishConfirmedDrain("aborted");
+        }
+    }
+
     async onAuthenticated(): Promise<void> {
         this.checkScope();
+        if (this.plugin.syncSafety?.guardRetryQueue?.(this.plugin, this.entries)) return;
         this.kick();
         await this.drainBeforeSync();
     }
 
-    async drainBeforeSync(): Promise<void> {
+    async drainBeforeSync(skipGuard = false): Promise<void> {
         if (!this.connected() || !this.enabled() || !this.entries.length) return;
+        // 暂停期间不等待队列清空，让普通同步进入预览/确认门禁 / do not block sync behind a held queue
+        if (!skipGuard && this.plugin.syncSafety?.guardRetryQueue?.(this.plugin, this.entries)) return;
         const wait = new Promise<void>(resolve => this.waiters.push(resolve));
         this.kick();
         // 等待超过 30 秒仍未清空：记录一次并提示，但不改变等待行为（不超时返回）
@@ -580,6 +733,7 @@ export class RetryQueue {
         this.stallTimers.clear();
         if (this.timer !== null) window.clearTimeout(this.timer);
         this.timer = null;
+        this.finishConfirmedDrain("aborted");
         if (this.active) this.release(this.active);
         this.active = null;
         this.activeTargetStat = "";
@@ -617,6 +771,7 @@ export class RetryQueue {
         this.retiredAckKeys.clear();
         this.reconnectRequested = false;
         this.scope = this.getScope();
+        this.finishConfirmedDrain("aborted");
         this.settleWaiters();
         this.persist();
     }

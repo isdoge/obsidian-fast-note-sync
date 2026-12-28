@@ -45,7 +45,7 @@ const helpers = new Proxy({
   isFolderSyncPathExcluded: () => false,
   hashContent: (s) => `p${s.length}`,
   hashContentAsync: async (s) => `h:${s}`,
-  hashFileAsync: async (_app, p) => `file:${p}`,
+  hashFileAsync: async (app, p) => `file:${app.vault.getFileByPath(p)?.__content ?? p}`,
   hashArrayBuffer: async () => "arr",
   computeMirrorDigest: (s) => `digest:${s.length}`,
   getPluginDir: () => ".obsidian/plugins/fns",
@@ -95,25 +95,70 @@ function makeBackupPaths(plugin, p) {
   };
 }
 
+// clearConflictState() schedules removal asynchronously (a dynamic import in the product), so the
+// stub reproduces that: the removal is queued and runs on the next macrotask, not inline.
+const pendingBackupRemovals = [];
 const noteStub = {
   conflictBackupPaths: makeBackupPaths,
   readConflictMeta: async (plugin, p) => (plugin.meta.has(p) ? JSON.parse(plugin.meta.get(p)) : null),
   writeConflictMeta: async (plugin, p, meta) => { plugin.meta.set(p, JSON.stringify(meta)); },
-  removeConflictBackups: async () => undefined,
+  // Same targets as the real removeConflictBackups(): the local-side copy goes too unless kept.
+  removeConflictBackups: async (plugin, p, options = {}) => {
+    const { baseBackupPath, remoteBackupPath, metaPath, localBackupPath } = makeBackupPaths(plugin, p);
+    const targets = [baseBackupPath, remoteBackupPath, metaPath];
+    if (!options.keepLocalBackup) targets.push(localBackupPath);
+    for (const target of targets) if (plugin.files.has(target)) plugin.files.delete(target);
+  },
   noteDeleteByPath: async (p, plugin, _guard, baseline) => { plugin.deletes.push(["NoteDelete", p, baseline]); },
-  noteModify: async (file, plugin) => { plugin.modifies.push(file.path); },
+  // 与真实 noteModify 相同的组装顺序：冲突解决提交带显式基线时使用它，否则取本地记录
+  noteModify: async (file, plugin, _eventEnter, options) => {
+    plugin.modifies.push(file.path);
+    const fields = options?.isConflictResolved && options?.baseline
+      ? baselineScope.baselineFieldsFromDeleteRecord(options.baseline)
+      : baselineScope.buildBaselineFields(plugin, "note", file.path, "local-content");
+    plugin.noteUploads.push({
+      ...fields,
+      ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
+      ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),
+    });
+  },
   CONFLICT_REASON_UNALIGNED: "unaligned_no_baseline",
 };
 const fileStub = {
   fileDeleteByPath: async (p, plugin, _guard, baseline) => { plugin.deletes.push(["FileDelete", p, baseline]); },
-  fileModify: async (file, plugin) => { plugin.modifies.push(file.path); },
+  // Mirrors the real fileModify payload assembly: a resolved submit with an explicit baseline uses
+  // that baseline; everything else comes from the plugin's baseline manager, with the resolver's
+  // options spread on top.
+  fileModify: async (file, plugin, _eventEnter, _forceCheck, options) => {
+    plugin.modifies.push(file.path);
+    const fields = options?.isConflictResolved && options?.baseline
+      ? baselineScope.baselineFieldsFromDeleteRecord(options.baseline)
+      : baselineScope.buildBaselineFields(plugin, "file", file.path, "local-content");
+    plugin.fileUploads.push({
+      ...fields,
+      ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
+      ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),
+    });
+  },
 };
 const folderStub = {
   folderModify: (folder, plugin) => folderOps.folderModify(folder, plugin),
   folderDeleteByPath: (p, plugin, guard, baseline) => folderOps.folderDeleteByPath(p, plugin, guard, baseline),
 };
 const configStub = {
-  configModify: async (p, plugin) => { plugin.configModifies.push(p); },
+  // 与真实 configModify 相同的组装顺序（同 noteModify 替身）
+  configModify: async (p, plugin, _eventEnter, _content, _forceUpload, options) => {
+    plugin.configModifies.push(p);
+    const fields = options?.isConflictResolved && options?.baseline
+      ? baselineScope.baselineFieldsFromDeleteRecord(options.baseline)
+      : baselineScope.buildBaselineFields(plugin, "setting", p, "local-content");
+    plugin.configUploads.push({
+      ...fields,
+      ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
+      ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),
+    });
+  },
+  configReload: async () => undefined,
 };
 
 const store = loadModule("src/lib/sync/conflict_store.ts", (id) => {
@@ -134,6 +179,7 @@ let plugin;
 const resolve = loadModule("src/lib/sync/conflict_resolve.ts", (id) => {
   if (id === "obsidian") return { normalizePath: (p) => p, TFile, TFolder };
   if (id === "../utils/helpers") return helpers;
+  if (id === "../storage/baseline_scope") return baselineScope;
   if (id === "./conflict_store") return store;
   if (id === "./remote_path_guard") return { blockAliasedRemoteMutation: (p) => p.alias === true };
   if (id === "./operator_note") return noteStub;
@@ -180,7 +226,7 @@ function makePlugin(overrides = {}) {
           exists: async (p) => files.has(p),
           read: async (p) => files.get(p)?.__content ?? "",
           write: async (p, data) => { written.push([p, data]); files.set(p, Object.assign(new TFile(p), { __content: data })); },
-          readBinary: async (p) => files.get(p)?.__bytes ?? new ArrayBuffer(0),
+          readBinary: async (p) => files.get(p)?.__bytes ?? new TextEncoder().encode(files.get(p)?.__content ?? "").buffer,
           writeBinary: async (p, data) => { written.push([p, new Uint8Array(data)]); files.set(p, Object.assign(new TFile(p), { __bytes: data })); },
           stat: async () => ({ mtime: 111, size: 3, ctime: 1 }),
           remove: async (p) => { files.delete(p); },
@@ -205,8 +251,16 @@ function makePlugin(overrides = {}) {
       savePending: noop, setConflictedPaths: noop, getMetadata: () => 0,
     },
     statusBarManager: { updateConflictBadge: noop },
-    fileHashManager: { removeFileHash: noop, setConfirmedBaseline: (...a) => confirmed.push(["file", ...a]) },
-    configHashManager: { removeFileHash: noop, setConfirmedBaseline: (...a) => confirmed.push(["setting", ...a]), recordPendingDeleteBaseline: noop },
+    fileHashManager: {
+      removeFileHash: noop, setConfirmedBaseline: (...a) => confirmed.push(["file", ...a]),
+      // Baseline lookup used by buildBaselineFields. Tests override these to model a stale or
+      // absent local record; the default models "no local record at all".
+      getConfirmedBaseline: () => null, getPathHash: () => null, getVerifiedPathHash: () => null,
+    },
+    configHashManager: {
+      removeFileHash: noop, setConfirmedBaseline: (...a) => confirmed.push(["setting", ...a]), recordPendingDeleteBaseline: noop,
+      getConfirmedBaseline: () => null, getPathHash: () => null, getVerifiedPathHash: () => null,
+    },
     folderSnapshotManager: {
       removeFolder: (p) => removedFolders.push(p),
       setFolderMtime: (p, m) => folderSnapshots.push([p, m]),
@@ -224,6 +278,7 @@ function makePlugin(overrides = {}) {
   };
   Object.assign(p, {
     files, created, written, sent, trashed, deletes, modifies, folderModifies, configModifies, confirmed, folders, canSend,
+    fileUploads: [], noteUploads: [], configUploads: [],
   });
   plugin = p;
   return p;
@@ -461,6 +516,144 @@ for (const scenario of ["legacy", "new", "edited", "no-hash", "backup-failed", "
   if (scenario === "prior-backup") assert.equal(await p.app.vault.adapter.read(localBackupPath), "previous");
   if (scenario !== "no-file") assert.equal(p.files.get(path).__content, scenario === "edited" ? "edited" : "original");
   assert.deepEqual([...p.sent, ...p.deletes, ...p.modifies], []);
+}
+
+// 无共同基线的文本配置：只读下采用远端只改变本地，并复核检测后编辑。
+{
+  const path = ".obsidian/app.json";
+  const p = makePlugin({ settings: { vault: "v", syncEnabled: true, configSyncEnabled: true, readonlySyncEnabled: true }, syncRoundReadonly: true });
+  p.files.set(path, Object.assign(new TFile(path), { __content: "local" }));
+  const paths = makeBackupPaths(p, path);
+  p.files.set(paths.remoteBackupPath, Object.assign(new TFile(paths.remoteBackupPath), { __content: "remote" }));
+  storeMeta(p, path, { kind: "setting", reason: "no_baseline", serverHash: "h:remote", serverRevision: "rev-1", localHashAtDetection: "file:local", baseMissing: true, hasServerContent: true });
+  const result = await resolve.resolveConflictEntry(p, path, "remote");
+  assert.equal(result.ok, true);
+  assert.equal(p.files.get(path).__content, "remote");
+  assert.equal(new TextDecoder().decode(p.files.get(paths.localBackupPath).__bytes), "local");
+  assert.deepEqual(p.sent, [], "read-only remote adoption sends no request");
+  assert.deepEqual(p.configModifies, [], "remote adoption never submits SettingModify");
+  assert.equal(p.syncState.conflictedPaths.has(path), false);
+  assert.ok(p.confirmed.some(([kind, target, hash, revision]) => kind === "setting" && target === path && hash === "h:remote" && revision === "rev-1"));
+
+  p.files.get(path).__content = "edited after detection";
+  p.syncState.conflictedPaths.add(path);
+  const oldBaseline = p.confirmed.length;
+  const edited = await resolve.resolveConflictEntry(p, path, "remote");
+  assert.equal(edited.reason, "new_edit");
+  assert.equal(p.files.get(path).__content, "edited after detection");
+  assert.equal(p.confirmed.length, oldBaseline);
+}
+
+// 附件冲突解决：提交本地时必须携带用户在冲突窗口核对过的远端 {hash, revision}。
+// A resolved attachment submit must carry the remote {hash, revision} the user verified.
+// jp p03-file 实测（候选 067616a4，runId 20261227180435）第 19、26 项：
+// resolveFile 只把 baseRevision 交给 fileModify，baseHash/baseHashMissing 由 buildBaselineFields
+// 从本地旧记录推算，于是“无共同基线”丢掉远端哈希，“远端已删”把已失效的旧基线当作有效基线发出。
+{
+  // 11a. no_baseline：本地从未有过基线，远端哈希必须显式随提交发出。
+  const p = makePlugin();
+  const path = "fd/nb.bin";
+  const local = new Uint8Array([1, 2, 3]).buffer;
+  p.files.set(path, Object.assign(new TFile(path), { __bytes: local }));
+  storeMeta(p, path, { kind: "file", reason: "no_baseline", serverHash: "h:remote-nb", serverRevision: "rev-nb", serverDeleted: false, baseMissing: true, hasServerContent: false });
+  const result = await resolve.resolveConflictEntry(p, path, "local");
+  assert.equal(result.ok, true);
+  assert.equal(p.fileUploads.length, 1, "keep-local submits the attachment exactly once");
+  const sentNb = p.fileUploads[0];
+  assert.equal(sentNb.isConflictResolved, true);
+  assert.equal(sentNb.baseRevision, "rev-nb", "the detection-time revision is carried");
+  assert.equal(sentNb.baseHash, "h:remote-nb", "the verified remote hash is carried instead of being dropped");
+  assert.notEqual(sentNb.baseHashMissing, true, "a verified remote hash is never reported as a missing baseline");
+
+  // 11b. remote_deleted + keep local：本地还留着冲突前的旧同步记录，它已随墓碑失效，不得当作有效基线。
+  const q = makePlugin();
+  const pathRd = "fd/rd-local.bin";
+  q.files.set(pathRd, Object.assign(new TFile(pathRd), { __bytes: new Uint8Array([9, 9]).buffer }));
+  q.fileHashManager.getConfirmedBaseline = () => ({ hash: "h:stale-pre-conflict", revision: "rev-stale" });
+  storeMeta(q, pathRd, { kind: "file", reason: "remote_deleted", serverHash: "h:tombstone", serverRevision: "rev-tomb", serverDeleted: true, baseMissing: false, hasServerContent: false });
+  const resultRd = await resolve.resolveConflictEntry(q, pathRd, "local");
+  assert.equal(resultRd.ok, true);
+  assert.equal(q.fileUploads.length, 1);
+  const sentRd = q.fileUploads[0];
+  assert.equal(sentRd.isConflictResolved, true);
+  assert.equal(sentRd.baseRevision, "rev-tomb", "the exact tombstone revision is carried");
+  assert.notEqual(sentRd.baseHash, "h:stale-pre-conflict", "the stale pre-conflict baseline is not sent as trusted");
+  assert.notEqual(sentRd.baseHashMissing, false, "a baseline that died with the tombstone is not reported as valid");
+
+  // 11c. both_modified + keep local：同样携带检测时的远端 {hash, revision}。
+  const r = makePlugin();
+  const pathBm = "fd/both.bin";
+  r.files.set(pathBm, Object.assign(new TFile(pathBm), { __bytes: new Uint8Array([4, 4]).buffer }));
+  r.fileHashManager.getConfirmedBaseline = () => ({ hash: "h:old-base", revision: "rev-old-base" });
+  storeMeta(r, pathBm, { kind: "file", reason: "both_modified", serverHash: "h:remote-both", serverRevision: "rev-both", serverDeleted: false, baseMissing: false, hasServerContent: false });
+  const resultBm = await resolve.resolveConflictEntry(r, pathBm, "local");
+  assert.equal(resultBm.ok, true);
+  assert.equal(r.fileUploads[0].baseHash, "h:remote-both");
+  assert.equal(r.fileUploads[0].baseRevision, "rev-both");
+  assert.notEqual(r.fileUploads[0].baseHashMissing, true);
+}
+
+// 12. both_modified + adopt remote：被覆盖的本地字节必须留在 .local-backup 中。
+//     jp p03-file 实测第 23 项：备份刚写入就被默认的 clearConflictState() 清掉。
+{
+  const p = makePlugin();
+  const path = "fd/both-loc.bin";
+  const localBytes = new Uint8Array([7, 7, 7, 7]).buffer;
+  p.files.set(path, Object.assign(new TFile(path), { __bytes: localBytes }));
+  storeMeta(p, path, { kind: "file", reason: "both_modified", serverHash: "h:remote", serverRevision: "rev-1", serverDeleted: false, baseMissing: false, hasServerContent: true });
+  const result = await resolve.resolveConflictEntry(p, path, "remote");
+  assert.equal(result.ok, true);
+  assert.deepEqual(p.trashed, [path], "the local copy is removed so the remote can land");
+  assert.equal(p.sent.length, 1);
+  assert.equal(p.sent[0][0], "FileRePush");
+  const { localBackupPath } = makeBackupPaths(p, path);
+  // The conflict-state cleanup runs asynchronously after the resolver returns; judge the backup
+  // once that cleanup has had its turn, which is when the real deletion happens.
+  for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
+  const kept = p.files.get(localBackupPath);
+  assert.ok(kept, "the overwritten local bytes remain in the .local-backup after the state is cleared");
+  assert.deepEqual(Array.from(new Uint8Array(kept.__bytes)), Array.from(new Uint8Array(localBytes)), "the backup is byte-exact");
+}
+
+// 13. 笔记与配置的“保留本地 / 保留双份”与附件遵循同一条规则：提交携带用户在冲突窗口核对过的
+//     远端 {hash, revision}；远端已删时不带内容哈希，只带精确的墓碑版本号；本地旧记录不能代替它。
+//     Notes and settings follow the same rule as attachments for "keep local / keep both".
+const resolvedSubmitCases = [
+  { kind: "note", path: "nd/nb.md", reason: "no_baseline", local: null, serverHash: "h:remote-nb", serverRevision: "rev-nb", serverDeleted: false,
+    uploads: "noteUploads", want: { baseHash: "h:remote-nb", baseHashMissing: false, baseRevision: "rev-nb" } },
+  { kind: "note", path: "nd/rd.md", reason: "remote_deleted", local: { hash: "h:stale", revision: "rev-stale" }, serverHash: "h:tombstone", serverRevision: "rev-tomb", serverDeleted: true,
+    uploads: "noteUploads", want: { baseHash: undefined, baseHashMissing: true, baseRevision: "rev-tomb" } },
+  { kind: "note", path: "nd/both.md", reason: "both_modified", local: { hash: "h:old-base", revision: "rev-old-base" }, serverHash: "h:remote-both", serverRevision: "rev-both", serverDeleted: false,
+    uploads: "noteUploads", want: { baseHash: "h:remote-both", baseHashMissing: false, baseRevision: "rev-both" } },
+  { kind: "setting", path: ".obsidian/graph.json", reason: "no_baseline", local: null, serverHash: "h:remote-cfg", serverRevision: "rev-cfg", serverDeleted: false,
+    uploads: "configUploads", want: { baseHash: "h:remote-cfg", baseHashMissing: false, baseRevision: "rev-cfg" } },
+  { kind: "setting", path: ".obsidian/graph.json", reason: "remote_deleted", local: { hash: "h:stale", revision: "rev-stale" }, serverHash: "h:tombstone", serverRevision: "rev-tomb", serverDeleted: true,
+    uploads: "configUploads", want: { baseHash: undefined, baseHashMissing: true, baseRevision: "rev-tomb" } },
+  { kind: "setting", path: ".obsidian/hotkeys.json", reason: "both_modified", local: { hash: "h:old-base", revision: "rev-old-base" }, serverHash: "h:remote-both", serverRevision: "rev-both", serverDeleted: false,
+    uploads: "configUploads", want: { baseHash: "h:remote-both", baseHashMissing: false, baseRevision: "rev-both" } },
+];
+for (const c of resolvedSubmitCases) {
+  for (const mode of ["local", "both"]) {
+    const p = makePlugin();
+    const file = Object.assign(new TFile(c.path), { __content: "local body" });
+    p.files.set(c.path, file);
+    const manager = c.kind === "note" ? p.fileHashManager : p.configHashManager;
+    manager.getConfirmedBaseline = () => (c.local ? { ...c.local } : null);
+    manager.getPathHash = () => c.local?.hash ?? null;
+    manager.getVerifiedPathHash = () => c.local?.hash ?? null;
+    storeMeta(p, c.path, {
+      kind: c.kind, reason: c.reason, serverHash: c.serverHash, serverRevision: c.serverRevision,
+      serverDeleted: c.serverDeleted, baseMissing: c.local === null, hasServerContent: false,
+    });
+    const result = await resolve.resolveConflictEntry(p, c.path, mode);
+    assert.equal(result.ok, true, `${c.kind} ${c.reason} ${mode} resolves`);
+    const uploads = p[c.uploads];
+    assert.equal(uploads.length, 1, `${c.kind} ${c.reason} ${mode} submits exactly once`);
+    assert.equal(uploads[0].isConflictResolved, true);
+    const { baseHash, baseHashMissing, baseRevision } = uploads[0];
+    assert.deepEqual({ baseHash, baseHashMissing, baseRevision }, c.want,
+      `${c.kind} ${c.reason} ${mode} anchors the submit to the verified remote baseline`);
+  }
 }
 
 console.log("PASS: empty remote bodies, binary settings, confirmed-baseline deletes, folder routing and 530 freezing");

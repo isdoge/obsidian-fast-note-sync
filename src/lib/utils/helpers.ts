@@ -48,6 +48,19 @@ export interface SyncRule {
 }
 
 /**
+ * 扩展名排除规则匹配（与 isPathExcluded 使用同一套规则）
+ * Extension exclusion rule match (shared by isPathExcluded and the rule explainer)
+ */
+export const matchExcludedExtension = function (normalizedPath: string, rule: SyncRule): boolean {
+  const dotIndex = normalizedPath.lastIndexOf(".")
+  const ext = dotIndex !== -1 ? normalizedPath.substring(dotIndex).toLowerCase() : ""
+  if (!ext) return false
+  const e = rule.pattern.toLowerCase()
+  // 扩展名匹配目前强制不区分大小写，因为系统文件扩展名通常被视为同类
+  return ext === e || (e.startsWith(".") && ext === e) || (!e.startsWith(".") && ext === "." + e)
+}
+
+/**
  * =============================================================================
  * 路径与过滤相关 (Path & Exclusion)
  * =============================================================================
@@ -263,8 +276,18 @@ export const isSystemJunkPath = function (path: string): boolean {
 export const isPathExcluded = function (path: string, plugin: FastSync): boolean {
   const { syncExcludeFolders, syncExcludeExtensions, syncExcludeWhitelist } = plugin.settings
   const normalizedPath = path.replace(/\\/g, "/")
+  const storage = plugin.localStorageManager
+  if (storage?.syncPathPrefix && normalizedPath.startsWith(storage.syncPathPrefix)) {
+    if (!storage.getKeys().includes(normalizedPath.slice(storage.syncPathPrefix.length))) return true
+  }
   // Recovery copies must never be uploaded or deleted by remote sync, even with a whitelist.
   if (normalizedPath === '.trash' || normalizedPath.startsWith('.trash/')) return true
+  // 恢复备份和下载临时文件不能被白名单放行。
+  if (normalizedPath.includes("/history-restore-backups") || normalizedPath.includes("/download-center")) {
+    const dir = getPluginDir(plugin)
+    if (["history-restore-backups", "download-center"].some(name =>
+      normalizedPath === `${dir}/${name}` || normalizedPath.startsWith(`${dir}/${name}/`))) return true
+  }
 
   // 0. 检查白名单 (优先级最高)
   if (syncExcludeWhitelist) {
@@ -284,17 +307,8 @@ export const isPathExcluded = function (path: string, plugin: FastSync): boolean
   // 1. 检查扩展名排除
   if (syncExcludeExtensions) {
     const extList = parseRules(syncExcludeExtensions)
-    const dotIndex = normalizedPath.lastIndexOf(".")
-    const ext = dotIndex !== -1 ? normalizedPath.substring(dotIndex).toLowerCase() : ""
 
-    if (
-      ext &&
-      extList.some((rule) => {
-        const e = rule.pattern.toLowerCase()
-        // 扩展名匹配目前强制不区分大小写，因为系统文件扩展名通常被视为同类
-        return ext === e || (e.startsWith(".") && ext === e) || (!e.startsWith(".") && ext === "." + e)
-      })
-    ) {
+    if (extList.some((rule) => matchExcludedExtension(normalizedPath, rule))) {
       return true
     }
   }
@@ -346,32 +360,86 @@ export const isInWhitelist = function (path: string, plugin: FastSync): boolean 
 }
 
 /**
+ * 检查路径是否被排除
+ */
+export interface ConfigSelfExclusionMatch {
+  kind: "recovery_state" | "plugin_state";
+  pattern: string;
+}
+
+/**
+ * 插件自身状态/恢复文件的固定排除（先于白名单）
+ * Hard exclusion for the plugin's own state/recovery files (checked before whitelist)
+ */
+export const matchConfigSelfExclusion = function (normalizedPath: string, plugin: FastSync): ConfigSelfExclusionMatch | null {
+  const pluginSelfDir = getPluginDir(plugin)
+  // 本机恢复状态必须在白名单和磁盘镜像初始化之前排除。
+  const prefix = `${pluginSelfDir}/`.toLowerCase()
+  if (normalizedPath.toLowerCase().startsWith(prefix) &&
+      /^(?:hash-part-(?:[0-9]|[1-5][0-9]|6[0-3])|(?:file|config|folder)BaselineState)\.json(?:\.tmp)?$/i.test(normalizedPath.slice(prefix.length))) {
+    return { kind: "recovery_state", pattern: normalizedPath }
+  }
+  const selfFiles = [
+    "configHashMap.json",
+    "fileHashMap.json",
+    "syncHashMap.json",
+    "folderSnapshot.json",
+    "syncState.json",
+    "retryQueue.json",
+    "diagnostics.json",
+    "cloud-attachments-evicted.json",
+    "cloud-attachments-evicted.json.tmp",
+  ]
+  for (const name of selfFiles) {
+    if (normalizedPath === `${pluginSelfDir}/${name}`) {
+      return { kind: "plugin_state", pattern: normalizedPath }
+    }
+  }
+  if (
+    normalizedPath === `${pluginSelfDir}/conflict-notes` ||
+    normalizedPath.startsWith(`${pluginSelfDir}/conflict-notes/`)
+  ) {
+    return { kind: "plugin_state", pattern: `${pluginSelfDir}/conflict-notes` }
+  }
+  if (normalizedPath === `${pluginSelfDir}/download-center` || normalizedPath.startsWith(`${pluginSelfDir}/download-center/`)) {
+    return { kind: "plugin_state", pattern: `${pluginSelfDir}/download-center` }
+  }
+  if (
+    normalizedPath === `${pluginSelfDir}/history-restore-backups` ||
+    normalizedPath.startsWith(`${pluginSelfDir}/history-restore-backups/`)
+  ) {
+    return { kind: "plugin_state", pattern: `${pluginSelfDir}/history-restore-backups` }
+  }
+  return null
+}
+
+/**
+ * 命中运行期临时排除集合的具体规则（用于解释器展示，不改变判定）
+ * Matched runtime exclusion-set pattern (for explanation; does not change behavior)
+ */
+export const matchConfigInternalExclude = function (normalizedPath: string): string | null {
+  for (const p of Array.from(CONFIG_EXCLUDE_SET)) {
+    if (isPathMatch(normalizedPath, p, false)) return p
+  }
+  return null
+}
+
+/**
  * 检查配置文件路径是否被排除
  */
 export const configIsPathExcluded = function (relativePath: string, plugin: FastSync): boolean {
   const normalizedPath = relativePath.replace(/\\/g, "/")
+  const storage = plugin.localStorageManager
+  if (storage?.syncPathPrefix && normalizedPath.startsWith(storage.syncPathPrefix)) {
+    if (!storage.getKeys().includes(normalizedPath.slice(storage.syncPathPrefix.length))) return true
+  }
   // Recovery copies must never be uploaded or deleted by remote sync, even with a whitelist.
   if (normalizedPath === '.trash' || normalizedPath.startsWith('.trash/')) return true
   const { syncExcludeFolders, syncExcludeWhitelist } = plugin.settings
 
   // 固定排除插件自身的数据库和缓存文件，无论如何都不进行同步
   // Hard exclude the plugin's own database and cache files; do not sync them under any circumstances
-  const pluginSelfDir = getPluginDir(plugin)
-  if (
-    normalizedPath === `${pluginSelfDir}/configHashMap.json` ||
-    normalizedPath === `${pluginSelfDir}/fileHashMap.json` ||
-    normalizedPath === `${pluginSelfDir}/syncHashMap.json` ||
-    normalizedPath === `${pluginSelfDir}/folderSnapshot.json` ||
-    normalizedPath === `${pluginSelfDir}/syncState.json` ||
-    normalizedPath === `${pluginSelfDir}/retryQueue.json` ||
-    normalizedPath === `${pluginSelfDir}/diagnostics.json` ||
-    normalizedPath === `${pluginSelfDir}/cloud-attachments-evicted.json` ||
-    normalizedPath === `${pluginSelfDir}/cloud-attachments-evicted.json.tmp` ||
-    normalizedPath === `${pluginSelfDir}/conflict-notes` ||
-    normalizedPath.startsWith(`${pluginSelfDir}/conflict-notes/`)
-  ) {
-    return true
-  }
+  if (matchConfigSelfExclusion(normalizedPath, plugin)) return true
 
   // 0. 检查白名单 (优先级最高 - 使用共享设置)
   if (syncExcludeWhitelist) {
@@ -382,7 +450,7 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
   }
 
   // 1. 检查内部排除集合 (支持左匹配) - 重要逻辑保留
-  if (Array.from(CONFIG_EXCLUDE_SET).some((p) => isPathMatch(normalizedPath, p, false))) {
+  if (matchConfigInternalExclude(normalizedPath)) {
     return true
   }
 

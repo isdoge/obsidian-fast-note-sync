@@ -14,8 +14,12 @@ import { SettingHistoryModal } from "./note-history/history-modal";
 import { MenuItemWithInternal } from "../lib/utils/types";
 import { $ } from "../i18n/lang";
 import FastSync from "../main";
+import type { SyncProgressStatus } from "../lib/sync/sync_progress_tracker";
 
 export type LogBehaviorFilter = "all" | "upload" | "download" | "delete" | "rename" | "conflict";
+
+type LogActionKey = Extract<Parameters<typeof $>[0], `ui.log.action.${string}`>;
+const logActionKey = (action: string): LogActionKey => `ui.log.action.${action}` as LogActionKey;
 
 export function classifyLogBehavior(log: Pick<SyncLog, "action" | "type">): Exclude<LogBehaviorFilter, "all"> | "other" {
     const action = (log.action || "").toLowerCase();
@@ -84,6 +88,7 @@ const ObsidianIcon = ({ icon, className, style }: { icon: string, className?: st
 interface SyncSummaryStats {
     syncType?: string;
     hasChanges?: boolean;
+    failed?: number;
     note?: { upload: number; modify: number; delete: number };
     file?: { upload: number; modify: number; delete: number };
     config?: { upload: number; modify: number; delete: number };
@@ -104,7 +109,8 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
         note = { upload: 0, modify: 0, delete: 0 },
         file = { upload: 0, modify: 0, delete: 0 },
         config = { upload: 0, modify: 0, delete: 0 },
-        hasChanges
+        hasChanges,
+        failed = 0
     } = stats;
 
     // 辅助渲染每一行，如果该类别没有任何变更，则不显示它（符合“只展示有变化的行”）
@@ -151,21 +157,29 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
 
     const timeStr = safeMoment(log.timestamp).format("HH:mm:ss");
     const isCancelled = log.status === 'cancelled';
+    const isFailed = log.status === 'error' || log.status === 'failed' || failed > 0;
     const titleText = isCancelled
-        ? (syncType === 'full' 
-            ? ($("ui.log.summary.title_cancelled_full") || "同步已取消 (全量)") 
+        ? (syncType === 'full'
+            ? ($("ui.log.summary.title_cancelled_full") || "同步已取消 (全量)")
             : ($("ui.log.summary.title_cancelled_inc") || "同步已取消 (增量)"))
-        : (syncType === 'full' 
-            ? ($("ui.log.summary.title_full") || "同步完成 (全量)") 
+        : failed > 0 ? $("ui.log.summary.title_partial")
+        : isFailed ? $("ui.log.summary.title_failed")
+        : (syncType === 'full'
+            ? ($("ui.log.summary.title_full") || "同步完成 (全量)")
             : ($("ui.log.summary.title_inc") || "同步完成 (增量)"));
 
     return (
         <div className={`fns-sync-summary-card ${isCancelled ? 'is-cancelled-card' : ''} ${(!hasChanges || isCancelled) ? 'no-changes-card' : ''}`}>
             <div className={`fns-summary-header ${(hasChanges && !isCancelled) ? 'has-border' : ''}`}>
                 <div className="fns-summary-title">
-                    <ObsidianIcon icon={isCancelled ? "x-circle" : "check-circle-2"} />
+                    <ObsidianIcon icon={isFailed || isCancelled ? "x-circle" : "check-circle-2"} />
                     <span>{titleText}</span>
-                    {!hasChanges && !isCancelled && (
+                    {failed > 0 && !isCancelled && (
+                        <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'normal', marginLeft: '6px' }}>
+                            {$("ui.log.summary.failed_count", { count: String(failed) })}
+                        </span>
+                    )}
+                    {!hasChanges && !isCancelled && !isFailed && (
                         <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'normal', marginLeft: '6px' }}>
                             ({$("ui.log.summary.no_changes") || "无内容变更"})
                         </span>
@@ -248,6 +262,7 @@ interface SyncProgressState {
     pct: number;
     detail: string;
     phase: 'hash' | 'upload' | 'download' | 'idle';
+    status: SyncProgressStatus;
     visible: boolean;
 }
 
@@ -255,25 +270,57 @@ interface SyncProgressPayload {
     pct: number;
     detail: string;
     phase: SyncProgressState['phase'];
+    status?: SyncProgressStatus;
+}
+
+export function nextSyncProgressState(
+    previous: SyncProgressState,
+    payload: SyncProgressPayload,
+    hasActiveRound: boolean,
+): SyncProgressState {
+    const status = payload.status ?? 'active';
+    if (status === 'active' && !hasActiveRound) {
+        return previous;
+    }
+    const pct = Number.isFinite(payload.pct) ? Math.min(100, Math.max(0, Math.round(payload.pct))) : 0;
+    return {
+        ...payload,
+        pct: status === 'completed' ? 100 : status === 'active' ? pct : Math.min(99, pct),
+        status,
+        visible: true,
+    };
 }
 
 const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
     const [progress, setProgress] = React.useState<SyncProgressState>({
-        pct: 0, detail: '', phase: 'idle', visible: false
+        pct: 0, detail: '', phase: 'idle', status: 'active', visible: false
     });
 
     React.useEffect(() => {
         let hideTimer: number | null = null;
+        let generation = 0;
 
         const handler = (data: SyncProgressPayload) => {
-            if (hideTimer) window.clearTimeout(hideTimer);
-            setProgress({ ...data, visible: true });
+            const status = data.status ?? 'active';
+            generation++;
+            const currentGeneration = generation;
+            if (hideTimer !== null) {
+                window.clearTimeout(hideTimer);
+                hideTimer = null;
+            }
+            setProgress(previous => nextSyncProgressState(
+                previous,
+                data,
+                plugin.isSyncing || plugin.syncState.activeSyncContext !== null,
+            ));
 
-            if (data.pct === 100) {
-                // Auto-hide 2s after completion / 完成后 2 秒自动隐藏
+            if (status !== 'active') {
+                // 终态只短暂停留；新轮或新终态会使这个定时器失效 / Only the latest terminal hides the banner
                 hideTimer = window.setTimeout(() => {
-                    setProgress(prev => ({ ...prev, visible: false }));
-                }, 2000);
+                    if (generation === currentGeneration) {
+                        setProgress(prev => ({ ...prev, visible: false }));
+                    }
+                }, status === 'completed' ? 2000 : 5000);
             }
         };
 
@@ -281,7 +328,7 @@ const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
             .on('fns:sync-progress', handler);
 
         return () => {
-            if (hideTimer) window.clearTimeout(hideTimer);
+            if (hideTimer !== null) window.clearTimeout(hideTimer);
             (plugin.app.workspace as unknown as { off: (name: string, cb: (data: SyncProgressPayload) => void) => void })
                 .off('fns:sync-progress', handler);
         };
@@ -290,16 +337,24 @@ const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
     if (!progress.visible) return null;
 
     const phaseIcon = progress.phase === 'hash' ? '\uD83D\uDD0D' : progress.phase === 'upload' ? '\u2191' : '\u2193';
-    const isComplete = progress.pct === 100;
+    const isComplete = progress.status === 'completed';
+    const statusText = progress.status === 'cancelled' ? $("ui.status.cancelled")
+        : progress.status === 'timeout' ? $("ui.status.stalled_gave_up")
+        : progress.status === 'partial' ? $("ui.log.summary.title_partial")
+        : progress.status === 'failed' ? $("ui.status.failed")
+        : $("ui.status.completed");
 
     return (
-        <div className={`fns-mobile-progress-banner${isComplete ? ' is-complete' : ''}`}>
+        <div className={`fns-mobile-progress-banner${isComplete ? ' is-complete' : ''}`}
+            role="status" aria-label={isComplete ? $("ui.status.completed") : `${progress.pct}%`}>
             <div className="fns-mobile-progress-header">
                 <span className="fns-mobile-progress-phase">{isComplete ? '\u2713' : phaseIcon}</span>
                 <div className="fns-mobile-progress-bar-wrap">
                     <div className="fns-mobile-progress-fill" style={{ width: `${progress.pct}%` }} />
                 </div>
-                <span className="fns-mobile-progress-pct">{progress.pct}%</span>
+                <span className="fns-mobile-progress-pct">
+                    {progress.status === 'active' || isComplete ? `${progress.pct}%` : `${progress.pct}% ${statusText}`}
+                </span>
             </div>
         </div>
     );
@@ -858,7 +913,7 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                         // Determine if it is a delete operation or configuration log. If so, copy the path on click; otherwise, open the file.
                         const isDeleteType = log.action.toLowerCase().includes('delete');
                         const isConfigType = log.category === 'config';
-                        const isCopyable = isDeleteType || isConfigType;
+                        const isCopyable = isDeleteType || isConfigType || log.action === "IndexRecovery";
                         const isNoteOrAttachment = ['note', 'attachment'].includes(log.category);
                         const isOpenable = isNoteOrAttachment && !isDeleteType;
 
@@ -924,7 +979,7 @@ const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                             <div key={log.id} className={`fns-sync-log-item fns-sync-log-category-${log.category} fns-sync-log-status-${log.status} fns-sync-log-type-${log.type}`}>
                                 <div className="fns-sync-log-item-header">
                                     <span className="fns-sync-log-time">{safeMoment(log.timestamp).format("HH:mm:ss")}</span>
-                                    <span className="fns-sync-log-action">{$(`ui.log.action.${log.action}` as Parameters<typeof $>[0])}</span>
+                                    <span className="fns-sync-log-action">{$(logActionKey(log.action))}</span>
                                     <span className="fns-sync-log-type-tag">
                                         {log.type === 'send' ? (
                                             <svg viewBox="0 0 24 24" width="10" height="10" stroke="currentColor" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5 12l7-7 7 7" /></svg>

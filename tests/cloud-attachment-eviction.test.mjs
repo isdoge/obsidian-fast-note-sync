@@ -31,6 +31,8 @@ function runModule(relPath, requires) {
     WebSocket: { OPEN: 1 },
     require: (id) => {
       if (id in requires) return requires[id];
+      if (id === "./download_range") return {};
+      if (id === "../../i18n/lang") return { $: key => key };
       throw new Error(`Unexpected require: ${id}`);
     },
   }, { filename: sourcePath });

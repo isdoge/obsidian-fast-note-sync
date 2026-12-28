@@ -1,3 +1,4 @@
+import { resourceAdvice } from "./resource_advice";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 import { showSyncNotice, dumpError } from "../utils/helpers";
@@ -70,6 +71,7 @@ export class HealthManager {
   private scope = "";
   private inflight: Promise<void> | null = null;
   private disposed = false;
+  private lastAdvice = "";
 
   constructor(private plugin: FastSync) {}
 
@@ -142,6 +144,21 @@ export class HealthManager {
           this.failed = true;
           this.unsupported = false;
           return;
+        }
+        const advice = resourceAdvice(health.resourceHints);
+        if (advice) {
+          const key = "fns-resource-advice-" + advice.key;
+          try {
+            const last = Number(this.plugin.app.loadLocalStorage(key));
+            const now = Date.now();
+            if (this.lastAdvice !== key && !(last > now - 86400000 && last <= now)) {
+              this.lastAdvice = key;
+              this.plugin.app.saveLocalStorage(key, String(now));
+              showSyncNotice(advice.text, 10000);
+            }
+          } catch (error) {
+            dumpError("[HealthManager] Resource advice", error);
+          }
         }
         if (health.integrity && typeof health.integrity === "object") {
           const integrity = health.integrity;

@@ -4,7 +4,8 @@ import { $ } from "../i18n/lang";
 import { hashContent, hashContentAsync } from "../lib/utils/helpers";
 import { removeConflictBackups } from "../lib/sync/operator_note";
 import { configModify } from "../lib/sync/operator_config";
-import { acceptMissingNote, readonlyResolutionBlocked } from "../lib/sync/conflict_resolve";
+import { acceptMissingNote, readonlyResolutionBlocked, resolveConflictEntry, resolvedSubmitBaseline } from "../lib/sync/conflict_resolve";
+import { baselineFieldsFromDeleteRecord } from "../lib/storage/baseline_scope";
 
 /**
  * ConflictResolveModal provides a 3-column diff view for manual note conflict resolution.
@@ -35,6 +36,7 @@ export class ConflictResolveModal extends Modal {
   private serverRevision: string;
   private serverDeleted: boolean;
   private missingNoteHash?: string;
+  private conflictReason: string;
 
   private editorEl: HTMLTextAreaElement;
   private editorContainerEl: HTMLElement;
@@ -51,7 +53,7 @@ export class ConflictResolveModal extends Modal {
     baseContent: string,
     serverHash: string,
     baseMissing: boolean = false,
-    options: { kind?: string; path?: string; serverRevision?: string; serverDeleted?: boolean; missingNoteHash?: string } = {}
+    options: { kind?: string; path?: string; serverRevision?: string; serverDeleted?: boolean; missingNoteHash?: string; conflictReason?: string } = {}
   ) {
     super(app);
     this.plugin = plugin;
@@ -66,6 +68,7 @@ export class ConflictResolveModal extends Modal {
     this.serverRevision = options.serverRevision || "";
     this.serverDeleted = options.serverDeleted === true;
     this.missingNoteHash = options.missingNoteHash;
+    this.conflictReason = options.conflictReason || "";
   }
 
   /**
@@ -77,10 +80,69 @@ export class ConflictResolveModal extends Modal {
    * during upload and schedules a loop resend. handleReceivedUpdate records the hash/mtime and
    * breaks the loop. Disk configs are still written to their file.
    */
+  /**
+   * 笔记“解决冲突”的提交：先覆写本地文件，再以冲突窗口核对过的远端版本为基线向服务端提交。
+   * 这条提交由本窗口直接发送，不经过 noteModify。
+   * Submit a resolved note: overwrite the local file, then commit against the remote version
+   * verified in this window. Sent directly by this modal; it does not go through noteModify.
+   */
+  private async submitResolvedNote(finalContent: string): Promise<void> {
+    // 1. Overwrite local file // 覆写本地文件
+    await this.app.vault.modify(this.file, finalContent);
+
+    // 2. Repush NoteModify marked as resolved // 向服务器发起携带 resolved 标志的推送
+    const contentHash = await hashContentAsync(finalContent);
+    // 基线取用户在本窗口核对过的远端版本，与保留本地/保留双份（resolveNote）一致：
+    // 远端已删时不带内容哈希，只凭墓碑版本号完成条件校验，墓碑哈希不冒充有效基线。
+    // The baseline is the remote version verified in this window, same as "use local" /
+    // "keep both" (resolveNote): with a deleted remote no content hash is sent and the
+    // tombstone revision alone performs the conditional check.
+    const baseline = resolvedSubmitBaseline({ serverHash: this.serverHash, serverRevision: this.serverRevision, serverDeleted: this.serverDeleted });
+    const data = {
+      vault: this.plugin.settings.vault,
+      path: this.targetPath,
+      pathHash: hashContent(this.targetPath),
+      ...baselineFieldsFromDeleteRecord(baseline),
+      ...(this.serverRevision ? { baseRevision: this.serverRevision } : {}),
+      content: finalContent,
+      contentHash: contentHash,
+      ctime: this.file.stat.ctime,
+      mtime: this.file.stat.mtime,
+      isConflictResolved: true,
+    };
+
+    // Remove path from suppressed collection // 解除路径抑制
+    this.plugin.menuManager.removeConflictedPath(this.targetPath);
+
+    if (!await this.plugin.concurrencyLimiter.waitForSlot(this.targetPath)) {
+      this.close();
+      return;
+    }
+    // 冲突解决提交记下依据的远端版本：采用远端时内容与远端相同，服务端按“内容未变”回执，
+    // 不带哈希与版本号，回执处理据此刷新基线（见 receiveNoteModifyAck）。这条提交不经过 noteModify，
+    // 所以在这里登记。
+    // Record the remote revision this resolved submit is anchored to: adopting the remote
+    // content is a no-change on the server, whose ack carries no hash/revision, so the ack
+    // handler refreshes the baseline from this record (see receiveNoteModifyAck). This submit
+    // does not go through noteModify, hence the record here.
+    this.plugin.fileHashManager?.recordResolvedSubmit?.(this.targetPath, contentHash, this.serverRevision);
+    // 先受控提交（等消息写入连接），再由调用方清理备份：提交失败时保留冲突备份与元数据，便于重新打开解决窗口
+    // Submit under control (wait until the frame is written); the caller cleans up backups
+    // afterwards so a failed submit keeps them and the resolver can be reopened
+    try {
+      await this.plugin.websocket.SendMessage("NoteModify", data);
+    } catch (err) {
+      this.plugin.fileHashManager?.clearResolvedSubmit?.(this.targetPath);
+      throw err;
+    }
+  }
+
   private async applySettingResolution(finalContent: string): Promise<void> {
     const isVirtual = this.plugin.localStorageManager.isVirtualPath(this.targetPath);
     if (isVirtual) {
-      await this.plugin.localStorageManager.handleReceivedUpdate(this.targetPath, finalContent);
+      if (!await this.plugin.localStorageManager.handleReceivedUpdate(this.targetPath, finalContent)) {
+        throw new Error('Unsupported virtual setting');
+      }
     } else {
       await this.app.vault.adapter.write(normalizePath(this.targetPath), finalContent);
     }
@@ -90,13 +152,43 @@ export class ConflictResolveModal extends Modal {
     // Submit first, clean up backups only after it succeeds: cleaning first loses both the
     // stashed remote version and the conflict marker when the submit fails
     await this.plugin.lockManager.withLock(this.targetPath, async () => {
+      // 提交以用户在本窗口核对过的远端版本为准，内容基线同样取这一刻的远端哈希；
+      // 远端已删时不带内容哈希，只凭精确的墓碑版本号完成条件校验。与笔记、附件的冲突解决一致。
+      // The submit is anchored to the remote version verified in this window, and so is the content
+      // baseline; with a deleted remote no content hash is carried and the exact tombstone revision
+      // alone performs the conditional check. Consistent with note and attachment resolution.
       await configModify(this.targetPath, this.plugin, false, isVirtual ? finalContent : undefined, true,
-        { isConflictResolved: true, baseRevision: this.serverRevision });
+        {
+          isConflictResolved: true, baseRevision: this.serverRevision,
+          baseline: resolvedSubmitBaseline({ serverHash: this.serverHash, serverRevision: this.serverRevision, serverDeleted: this.serverDeleted }),
+        });
     }, { maxRetries: 2, retryInterval: 50 });
     try {
       await removeConflictBackups(this.plugin, this.targetPath);
     } catch (e) {
       console.error("Failed to clean up conflict-notes files on resolve:", e);
+    }
+  }
+
+  // 无基线配置：采用远端是本地动作，不发 SettingModify；暂留则保持冲突冻结。
+  private async acceptRemoteSetting() {
+    if (this.resolved) return;
+    this.resolved = true;
+    try {
+      const result = await this.plugin.lockManager.withLock(this.targetPath,
+        () => resolveConflictEntry(this.plugin, this.targetPath, "remote"));
+      if (result?.ok) {
+        this.plugin.statusBarManager.updateConflictBadge();
+        new Notice($("ui.conflict.setting_remote_applied"));
+        this.close();
+      } else {
+        new Notice(result?.reason === "new_edit" ? $("ui.conflict.setting_changed")
+          : $("ui.conflict.action_failed"));
+      }
+    } catch {
+      new Notice($("ui.conflict.action_failed"));
+    } finally {
+      this.resolved = false;
     }
   }
 
@@ -145,7 +237,9 @@ export class ConflictResolveModal extends Modal {
     // Without an ancestor the diff-vs-base wording is misleading: empty text is not a real base
     container.createDiv({
       cls: this.baseMissing ? "conflict-resolve-desc conflict-resolve-desc-base-missing" : "conflict-resolve-desc",
-      text: this.missingNoteHash !== undefined ? $("ui.conflict.reason_server_missing") : this.baseMissing
+      text: this.missingNoteHash !== undefined ? $("ui.conflict.reason_server_missing") : this.kind === "setting" && this.conflictReason === "no_baseline"
+        ? (this.serverDeleted ? $("ui.conflict.modal_desc_setting_no_base_server_missing") : $("ui.conflict.modal_desc_setting_no_base"))
+        : this.baseMissing
         ? ($("ui.conflict.modal_desc_no_base") || "本地笔记与远端同名笔记内容不同，但两端没有可用的共同基线（可能是首次接入或本地同步状态丢失）。两侧内容均未被改动，请在最右侧编辑最终内容后提交；差异仅作对照，不代表本地或远端是对方的修改。")
         : ($("ui.conflict.modal_desc") || "本地版本和远端版本为只读对照，请在最右侧的「冲突解决版本」中编辑出最终内容，然后点击下方「解决冲突」进行保存和提交。")
     });
@@ -179,10 +273,15 @@ export class ConflictResolveModal extends Modal {
       diffWrap,
       ($("ui.conflict.server_title") || "远端版本"),
       remoteDiffLines,
-      this.missingNoteHash !== undefined ? $("ui.conflict.accept_missing_note") : ($("ui.conflict.use_remote") || "使用远端->"),
+      this.missingNoteHash !== undefined ? $("ui.conflict.accept_missing_note") : this.kind === "setting" && this.conflictReason === "no_baseline" && !this.serverDeleted
+        ? $("ui.conflict.setting_accept_remote") : ($("ui.conflict.use_remote") || "使用远端->"),
       () => {
         if (this.missingNoteHash !== undefined) {
           void this.confirmMissingNote(this.missingNoteHash);
+          return;
+        }
+        if (this.kind === "setting" && this.conflictReason === "no_baseline" && !this.serverDeleted) {
+          void this.acceptRemoteSetting();
           return;
         }
         if (this.editorEl) {
@@ -192,6 +291,18 @@ export class ConflictResolveModal extends Modal {
         }
       }
     );
+    // 配置 no_baseline 且 serverDeleted：这是旧服务端对无基线配置的查询回包（可能是"不存在"，
+    // 也可能是查库失败），不是可信的远端删除。隐藏"使用远端"按钮，避免把空远端一键套用成本地删除；
+    // 用户仍可在编辑器里自行编辑，或选择"保留本地"完成上传。
+    // Setting no_baseline + serverDeleted: a legacy server's reply to a baseline-less probe, which
+    // may mean "absent" or "DB lookup failed" — not a trusted remote delete. Hide the "use remote"
+    // button so an empty remote cannot be applied as a local delete in one click; the user can still
+    // edit freely or choose "keep local" to upload.
+    if (this.kind === "setting" && this.conflictReason === "no_baseline" && this.serverDeleted) {
+      remoteScrollEl.querySelectorAll(".col-btn-group button").forEach((b) => {
+        if ((b.textContent || "") === ($("ui.conflict.use_remote") || "使用远端->")) b.remove();
+      });
+    }
 
     const { textarea, lineNumbers } = this.createEditorColumn(diffWrap);
     this.editorEl = textarea;
@@ -497,36 +608,7 @@ export class ConflictResolveModal extends Modal {
           return;
         }
 
-        // 1. Overwrite local file // 覆写本地文件
-        await this.app.vault.modify(this.file, finalContent);
-
-        // 2. Repush NoteModify marked as resolved // 向服务器发起携带 resolved 标志的推送
-        const contentHash = await hashContentAsync(finalContent);
-        const data = {
-          vault: this.plugin.settings.vault,
-          path: this.targetPath,
-          pathHash: hashContent(this.targetPath),
-          baseHash: this.serverHash,
-          ...(this.serverDeleted || this.serverHash === "" ? { baseHashMissing: true } : {}),
-          ...(this.serverRevision ? { baseRevision: this.serverRevision } : {}),
-          content: finalContent,
-          contentHash: contentHash,
-          ctime: this.file.stat.ctime,
-          mtime: this.file.stat.mtime,
-          isConflictResolved: true,
-        };
-
-        // Remove path from suppressed collection // 解除路径抑制
-        this.plugin.menuManager.removeConflictedPath(this.targetPath);
-
-        if (!await this.plugin.concurrencyLimiter.waitForSlot(this.targetPath)) {
-          this.close();
-          return;
-        }
-        // 先受控提交（等消息写入连接），再清理备份：提交失败时保留冲突备份与元数据，便于重新打开解决窗口
-        // Submit under control (wait until the frame is written), then clean up backups: a failed
-        // submit keeps the backups and metadata so the resolver can be reopened
-        await this.plugin.websocket.SendMessage("NoteModify", data);
+        await this.submitResolvedNote(finalContent);
 
         // 清理本地 conflict-notes 中的备份文件（含阶段 B 的元数据与本地侧备份）
         // Clean up conflict-notes backups, including the stage-B metadata and local-side copy
@@ -545,6 +627,15 @@ export class ConflictResolveModal extends Modal {
         cancelBtn.disabled = false;
       }
     });
+
+    // 无基线配置的暂留不是“解决”：不改本地、不清冻结，也不产生远端写入。
+    if (this.kind === "setting" && this.conflictReason === "no_baseline") {
+      const keepLocalBtn = actionEl.createEl("button", { text: $("ui.conflict.setting_keep_local") });
+      keepLocalBtn.onClickEvent(() => {
+        new Notice($("ui.conflict.setting_kept_local"));
+        this.close();
+      });
+    }
 
     // Cancel Button // 稍后处理
     const cancelBtn = actionEl.createEl("button", {
@@ -884,7 +975,7 @@ export function collectDiffHunkAnchors(
  * Represents a single line in a Myers diff output.
  * 表示 Myers 差异算法输出的单行数据。
  */
-interface DiffLine {
+export interface DiffLine {
   type: "normal" | "add" | "delete"; // Type of change // 变更类型
   text: string;                       // Line text content // 行文本内容
   lineNumber?: number;                // Visible line number in the new version // 在新版本中的显示行号
@@ -898,7 +989,7 @@ interface DiffLine {
  * @param oldText - Base/previous version text // 基础（旧）版本文本
  * @param newText - New version text // 新版本文本
  */
-function computeDiffLines(oldText: string, newText: string): DiffLine[] {
+export function computeDiffLines(oldText: string, newText: string): DiffLine[] {
   const oldLines = oldText.split(/\r?\n/);
   const newLines = newText.split(/\r?\n/);
   const M = oldLines.length;

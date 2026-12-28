@@ -67,7 +67,10 @@ function makeAdapter(initial = null) {
 }
 
 async function newDiagnostics(adapter) {
-  const mod = load('src/lib/utils/sync_diagnostics.ts', { './redact_log': redact });
+  const mod = load('src/lib/utils/sync_diagnostics.ts', {
+    './redact_log': redact,
+    '../sync/sync_perf_stats': { syncPerf: null, textByteLength: () => 0 },
+  });
   await mod.initSyncDiagnostics(makePlugin(adapter), '.obsidian/plugins/fast-note-sync/diagnostics.json');
   return mod;
 }

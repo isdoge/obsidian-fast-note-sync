@@ -38,7 +38,7 @@ function formatErrorCodeMessage(code: number): string {
 
 
 export type LogType = 'send' | 'receive' | 'info' | 'error';
-export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled';
+export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled' | 'failed';
 
 export type LogCategory = 'note' | 'attachment' | 'config' | 'folder' | 'summary' | 'other';
 
@@ -276,6 +276,11 @@ export class SyncLogManager {
 
     public getUnreadFailedCount(): number {
         return this.unreadFailedCount;
+    }
+
+    /** 当前保留的失败记录总数（区别于未读数），供同步健康中心展示。 */
+    public getFailedCount(): number {
+        return this.failedCount;
     }
 
     public markFailedSeen(): void {

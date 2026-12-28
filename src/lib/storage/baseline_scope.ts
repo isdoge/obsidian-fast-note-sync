@@ -30,6 +30,9 @@ export interface ScopedBaselineState {
   revisions: Record<string, string>;
   /** path -> 删除前基线 / path -> pre-delete baseline */
   pendingDeletes: Record<string, BaselineDeleteRecord>;
+  /** 只读时用户明确保留的本地缺失附件；恢复前禁止推断删除 */
+  /** Locally missing attachments explicitly kept in read-only mode; never infer a remote deletion */
+  readonlyMissing?: Record<string, true>;
 }
 
 /**
@@ -44,7 +47,7 @@ export function computeRemoteScope(settings: { api?: string; vault?: string; api
 }
 
 export function emptyScopedState(scope: string): ScopedBaselineState {
-  return { scope, revisions: {}, pendingDeletes: {} };
+  return { scope, revisions: {}, pendingDeletes: {}, readonlyMissing: {} };
 }
 
 /**
@@ -79,7 +82,13 @@ export function parseScopedState(raw: string | null | undefined, scope: string):
         };
       }
     }
-    return { state: { scope, revisions, pendingDeletes }, scopeChanged: false };
+    const readonlyMissing: Record<string, true> = {};
+    if (parsed.readonlyMissing && typeof parsed.readonlyMissing === "object") {
+      for (const [path, value] of Object.entries(parsed.readonlyMissing)) {
+        if (typeof path === "string" && value === true) readonlyMissing[path] = true;
+      }
+    }
+    return { state: { scope, revisions, pendingDeletes, readonlyMissing }, scopeChanged: false };
   } catch {
     return { state: emptyScopedState(scope), scopeChanged: false };
   }

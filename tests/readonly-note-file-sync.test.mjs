@@ -24,8 +24,9 @@ function transpile(relPath) {
 
 const notices = [];
 const logs = [];
+const excludedPaths = new Set();
 const helpersStub = {
-  dump: noop, dumpError: noop, isPathExcluded: () => false, isFolderSyncPathExcluded: () => false,
+  dump: noop, dumpError: noop, isPathExcluded: (p) => excludedPaths.has(p), isFolderSyncPathExcluded: () => false,
   configIsPathExcluded: () => false, getConfigSyncCustomDirs: () => [],
   hashContent: (x) => `p:${x}`, hashContentAsync: async (x) => `h:${x}`,
   hashFileAsync: async () => "f", getPluginDir: () => ".obsidian/plugins/fast-note-sync",
@@ -107,6 +108,9 @@ function makePlugin({
   trackedConfigPaths = [],
   baselineConfirmed = () => true,
   onSend = undefined,
+  keptReadonlyMissing = new Set(),
+  readonlyKeepMissingEnabled = false,
+  keepReadonlyMissing = undefined,
 } = {}) {
   const sent = [];
   const meta = new Map([
@@ -120,6 +124,7 @@ function makePlugin({
     syncState,
     settings: {
       syncEnabled: true, configSyncEnabled, readonlySyncEnabled: readonly,
+      readonlyKeepMissingAttachmentsEnabled: readonlyKeepMissingEnabled,
       offlineDeleteSyncEnabled: offlineDelete, isShowNotice: false, manualSyncEnabled: false,
       hashSyncLimitEnabled: false, hashSyncLimit: 50000, noteSyncLimit: 20, attachmentSyncLimit: 50,
       vault: "v1", cloudPreviewEnabled: false, cloudPreviewTypeRestricted: true,
@@ -158,6 +163,9 @@ function makePlugin({
       getBaselineProvenance: (p) => (baselineConfirmed(p) ? "confirmed" : "none"),
       isBaselineConfirmed: (p) => baselineConfirmed(p),
       bulkSetFromScanned: noop, setFileHashes: noop, removeFileHashes: noop, flush: noop,
+      isReadonlyMissing: (p) => keptReadonlyMissing.has(p),
+      keepReadonlyMissing: keepReadonlyMissing ?? ((p) => { keptReadonlyMissing.add(p); return true; }),
+      getReadonlyMissingPaths: () => [...keptReadonlyMissing],
     },
     configHashManager: {
       isReady: () => true,
@@ -263,6 +271,26 @@ const payloadFor = (sent, action) => sent.find((entry) => entry.action === actio
   assert.equal("delNotes" in payloadFor(fallbackSent, "NoteSync"), false, "default opts falls back to settings.readonlySyncEnabled");
 }
 
+// ── 3b. A previously kept missing attachment recovers, never deletes, after switching modes ──
+{
+  const { plugin, sent } = makePlugin({ readonly: false, offlineDelete: true, trackedFilePaths: ["kept.png"], keptReadonlyMissing: new Set(["kept.png"]) });
+  await operator.handleSync(plugin, true);
+  const fileSync = payloadFor(sent, "FileSync");
+  assert.equal("delFiles" in fileSync && fileSync.delFiles.some(f => f.path === "kept.png"), false);
+  assert.deepEqual(plain(fileSync.missingFiles).map(f => f.path), ["kept.png"], "writable mode restores the old kept path");
+
+  const { plugin: direct, sent: directSent } = makePlugin({ readonly: false, keptReadonlyMissing: new Set(["kept.png"]) });
+  await operator.handleRequestSend(direct, "note",
+    { lastTime: 10, notes: [], delNotes: [], missingNotes: [], context: "c" },
+    { lastTime: 10, files: [], delFiles: [{ path: "kept.png", pathHash: "p:kept.png" }], missingFiles: [], context: "c" },
+    { lastTime: 10, configs: [], delConfigs: [], missingConfigs: [], context: "c" },
+    { lastTime: 10, folders: [], delFolders: [], missingFolders: [], context: "c" },
+  );
+  const directFile = payloadFor(directSent, "FileSync");
+  assert.equal(directFile.delFiles.some(f => f.path === "kept.png"), false, "the send guard strips the inferred delete");
+  assert.deepEqual(plain(directFile.missingFiles).map(f => f.path), ["kept.png"], "direct restore path also queues recovery");
+}
+
 // ── 4. Non-read-only control: deletes are sent and pending baselines are recorded ──
 {
   const edited = new ScanTFile("edited.md", "md", 200, 10);
@@ -335,6 +363,91 @@ const payloadFor = (sent, action) => sent.find((entry) => entry.action === actio
   assert.equal(made.plugin.syncRoundReadonly, true, "snapshot stays published while the round is active");
   operator.checkSyncCompletion(made.plugin);
   assert.equal(made.plugin.syncRoundReadonly, false, "round completion clears the snapshot");
+}
+
+// ── 8. Read-only keep scan: filters excluded/conflicted and notifies only for newly kept ──
+{
+  excludedPaths.clear();
+  notices.length = 0;
+  logs.length = 0;
+  const kept = new Set();
+  const { plugin, sent } = makePlugin({
+    readonly: true, offlineDelete: true, readonlyKeepMissingEnabled: true,
+    trackedFilePaths: ["new.png", "skip-blocked.png", "conflict.png"],
+    keptReadonlyMissing: kept,
+  });
+  excludedPaths.add("skip-blocked.png");
+  plugin.syncState.conflictedPaths.add("conflict.png");
+  await operator.handleSync(plugin, true);
+  const fileSync = payloadFor(sent, "FileSync");
+  assert.deepEqual([...kept].sort(), ["new.png"], "only eligible paths are kept");
+  assert.equal(notices.filter((n) => n.includes("ui.notice.readonly_missing_kept_count")).length, 1, "newly kept count notified once");
+  assert.ok(notices.find((n) => n.includes("ui.notice.readonly_missing_kept_count")).includes('"count":"1"'));
+  assert.equal(logs.filter((entry) => entry.action === "ReadonlyMissingKept").length, 1, "keep log recorded once");
+  assert.equal(plugin.readonlyMissingNoticeShown, true, "notice flag set for the round");
+  assert.equal(fileSync.missingFiles, undefined, "kept paths are not queued as missing");
+
+  // Next round (flag reset by handleSync): an already-kept path is not announced again.
+  operator.checkSyncCompletion(plugin);
+  assert.equal(plugin.isSyncing, false, "previous round settled");
+  notices.length = 0;
+  logs.length = 0;
+  await operator.handleSync(plugin, true);
+  assert.equal(notices.filter((n) => n.includes("ui.notice.readonly_missing_kept_count")).length, 0, "existing marker does not re-notify");
+  assert.equal(logs.filter((entry) => entry.action === "ReadonlyMissingKept").length, 0, "existing marker does not re-log");
+  assert.equal(plugin.readonlyMissingNoticeShown, false, "flag stays unset when nothing is newly kept");
+  assert.deepEqual([...kept].sort(), ["new.png"], "existing marker remains");
+}
+
+// ── 9. Restore lists filter excluded/conflicted (scan + handleRequestSend) ────
+{
+  excludedPaths.clear();
+  notices.length = 0;
+  logs.length = 0;
+  const kept = new Set(["excluded.png", "conflict.png", "normal.png"]);
+  const { plugin, sent } = makePlugin({
+    readonly: false, offlineDelete: true, keptReadonlyMissing: kept,
+  });
+  excludedPaths.add("excluded.png");
+  plugin.syncState.conflictedPaths.add("conflict.png");
+  await operator.handleSync(plugin, true);
+  const fileSync = payloadFor(sent, "FileSync");
+  assert.deepEqual(plain(fileSync.missingFiles).map((f) => f.path), ["normal.png"], "only eligible kept paths enter the scan restore list");
+  assert.equal((fileSync.delFiles ?? []).some((f) => kept.has(f.path)), false, "no kept path is reported as a delete");
+
+  excludedPaths.clear();
+  const directKept = new Set(["excluded2.png", "conflict2.png", "normal2.png"]);
+  const { plugin: direct, sent: directSent } = makePlugin({
+    readonly: false, keptReadonlyMissing: directKept,
+  });
+  excludedPaths.add("excluded2.png");
+  direct.syncState.conflictedPaths.add("conflict2.png");
+  await operator.handleRequestSend(direct, "note",
+    { lastTime: 10, notes: [], delNotes: [], missingNotes: [], context: "c" },
+    { lastTime: 10, files: [], delFiles: [{ path: "normal2.png", pathHash: "p:normal2.png" }], missingFiles: [], context: "c" },
+    { lastTime: 10, configs: [], delConfigs: [], missingConfigs: [], context: "c" },
+    { lastTime: 10, folders: [], delFolders: [], missingFolders: [], context: "c" },
+  );
+  const directFile = payloadFor(directSent, "FileSync");
+  assert.deepEqual(plain(directFile.missingFiles).map((f) => f.path).sort(), ["normal2.png"], "send-phase restore list also filters excluded/conflicted");
+  assert.equal(directFile.delFiles.some((f) => directKept.has(f.path)), false, "kept paths are stripped from deletes");
+}
+
+// ── 10. Turning the keep option off recovers the kept path without deleting ──
+{
+  excludedPaths.clear();
+  notices.length = 0;
+  logs.length = 0;
+  const kept = new Set(["kept.png"]);
+  const { plugin, sent } = makePlugin({
+    readonly: true, offlineDelete: true, readonlyKeepMissingEnabled: false,
+    trackedFilePaths: ["kept.png"], keptReadonlyMissing: kept,
+  });
+  await operator.handleSync(plugin, true);
+  const fileSync = payloadFor(sent, "FileSync");
+  assert.deepEqual(plain(fileSync.missingFiles).map((f) => f.path), ["kept.png"], "option off queues the kept path for restore");
+  assert.equal("delFiles" in fileSync, false, "read-only still never reports deletes");
+  assert.equal(notices.filter((n) => n.includes("ui.notice.readonly_missing_kept_count")).length, 0, "keep notice not shown when option is off");
 }
 
 console.log("read-only note/file/config sync tests passed");

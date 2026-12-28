@@ -44,6 +44,7 @@ function load(name) {
         hashContent: s => `h:${s}`,
         getSafeCtime: s => s.ctime ?? 1,
       }, { get: (t, k) => t[k] ?? noop })
+      : id.includes("sync_state") ? load("sync_state")
       : id.includes("config_codec") ? loadUtil("config_codec")
       : id === "./operator_config" ? load("operator_config")
       : id.includes("sync_log_manager") ? { SyncLogManager: { getInstance: () => ({ addLog: noop }) } }

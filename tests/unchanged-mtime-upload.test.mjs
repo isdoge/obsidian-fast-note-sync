@@ -17,16 +17,17 @@ class TFile { constructor(p) { this.path = p; this.stat = { size: 10, mtime: 200
 let localHash = "base";
 const ops = load("src/lib/sync/operator_file.ts", id => id === "obsidian" ? { TFile, normalizePath: p => p, Platform: { isMobile: false } }
   : id.includes("helpers") ? new Proxy({ isPathExcluded: () => false, isLargeBinarySyncRisk: () => false, hashFileAsync: async () => localHash,
+      hashFileWithSizeAsync: async () => ({ hash: localHash, size: 10 }),
       hashContent: () => "p", getSafeCtime: s => s.ctime }, { get: (t, k) => t[k] ?? noop })
   : id.includes("sync_log_manager") ? { SyncLogManager: { getInstance: () => ({ addLog: noop }) } } : id.includes("baseline_scope") ? { buildBaselineFields: (plugin, kind, path) => { if (kind === "folder" || !plugin) return {}; const m = kind === "setting" ? plugin.configHashManager : plugin.fileHashManager; const b = m && typeof m.getPathHash === "function" ? m.getPathHash(path) : null; return b !== null && b !== undefined ? { baseHash: b } : { baseHashMissing: true }; }, buildDeleteBaselineFields: () => ({}), baselineFieldsFromDeleteRecord: () => ({}), computeRemoteScope: () => "scope", parseScopedState: () => ({ state: { scope: "scope", revisions: {}, pendingDeletes: {} }, scopeChanged: false }), serializeScopedState: (state) => JSON.stringify(state) } : id.includes("conflict_store") ? { storeSyncConflict: async () => false, normalizeConflict: () => null, conflictKindToSyncType: () => "note", conflictReasonLabel: () => "", conflictKindLabel: () => "" } : {});
 
-async function modify({ hash, pending = false, force = false }) {
+async function modify({ hash, pending = false, force = false, held = false }) {
   localHash = hash;
   const sent = [];
   const plugin = {
     settings: { syncEnabled: true, readonlySyncEnabled: false, vault: "v" },
     lockManager: { withLock: async (_, fn) => fn() }, addIgnoredFile: noop, removeIgnoredFile: noop, isIgnoredFile: () => false,
-    fileHashManager: { getPathHash: () => "base", getValidHash: () => null },
+    fileHashManager: { awaitingRepair: () => held, getPathHash: () => "base", getValidHash: () => null },
     lastSyncMtime: new Map(), pendingUploadHashes: new Map(pending ? [["board.canvas", "x"]] : []), pendingFileDeleteAcks: new Set(),
     localStorageManager: { savePending: noop }, concurrencyLimiter: { waitForSlot: async () => true },
     syncState: { activeSyncContext: null }, websocket: { SendMessage: async a => sent.push(a) },
@@ -38,6 +39,8 @@ assert.equal(await modify({ hash: "base" }), 0, "unchanged content with a new mt
 assert.equal(await modify({ hash: "edited" }), 1, "real edits upload");
 assert.equal(await modify({ hash: "base", pending: true }), 1, "a revert while an upload is pending still uploads");
 assert.equal(await modify({ hash: "base", force: true }), 1, "forced checks still upload");
+
+assert.equal(await modify({ hash: "edited", held: true, force: true }), 0, "隔离期间强制检查也不能上传");
 
 const storage = new Map();
 const { FileHashManager } = load("src/lib/storage/file_hash_manager.ts", id => id.includes("helpers")

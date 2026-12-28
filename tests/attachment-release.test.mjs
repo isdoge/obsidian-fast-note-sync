@@ -191,7 +191,8 @@ const { prepareAttachmentRelease, selectReleaseCandidates } = mod;
   assert.deepEqual(pick({ cloudPreviewEnabled: false, cloudPreviewTypeRestricted: false }), [], 'cloud preview off: nothing to release');
   assert.deepEqual(pick({ cloudPreviewEnabled: true, readonlySyncEnabled: true }), [], 'read-only: local copies may hold unsynced edits, never release');
 
-  const previewSource = fs.readFileSync(path.join(root, 'src/lib/storage/file_cloud_preview.ts'), 'utf8');
+  const previewSource = fs.readFileSync(path.join(root, 'src/lib/utils/cloud_preview_types.ts'), 'utf8');
+  assert.match(fs.readFileSync(path.join(root, 'src/lib/storage/file_cloud_preview.ts'), 'utf8'), /IMAGE_EXTS\s*=\s*CLOUD_PREVIEW_IMAGE_EXTS/);
   const imageExtsMatch = previewSource.match(/IMAGE_EXTS\s*=\s*\[([^\]]*)\]/);
   assert.ok(imageExtsMatch, 'FileCloudPreview.IMAGE_EXTS is declared');
   for (const ext of ['.avif', '.heic', '.heif']) {

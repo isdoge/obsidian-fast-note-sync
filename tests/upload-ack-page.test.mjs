@@ -25,7 +25,7 @@ function fixture() {
     vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
     }).outputText, {
-      module, exports: module.exports, console, Map, Set, TextEncoder, Uint8Array, ArrayBuffer, DataView,
+      module, exports: module.exports, console, Map, Set, AbortController, TextEncoder, Uint8Array, ArrayBuffer, DataView,
       Date: ClockDate, WebSocket: { OPEN: 1 },
       window: {
         setTimeout: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId; },

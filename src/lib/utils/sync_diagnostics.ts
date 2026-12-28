@@ -4,6 +4,12 @@ import type FastSync from "../../main";
 import { dump } from "../helpers_obsidian_bypass";
 import { formatDiagnostic, redactDiagnosticText } from "./redact_log";
 
+// 性能统计入口经此转发，核心同步模块无需新增依赖；测试里的诊断桩可选调用即可静默跳过。
+// Performance stats facade re-exported here so core sync modules need no new import, and
+// tests that stub diagnostics can keep calling it optionally.
+export { syncPerf, textByteLength } from "../sync/sync_perf_stats";
+export type { PerfKind, PerfSpan } from "../sync/sync_perf_stats";
+
 /**
  * 同步诊断缓冲。
  * Sync diagnostics buffer.

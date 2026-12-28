@@ -125,6 +125,7 @@ const plain = v => JSON.parse(JSON.stringify(v));
         configAllPaths: async () => [...diskFiles.keys()],
         isPluginConfigPathExcluded: () => false,
         isConfigResourcePathExcluded: () => false,
+        isConfigNoiseFile: () => false,
       }
       : {},
   });
@@ -241,18 +242,28 @@ const plain = v => JSON.parse(JSON.stringify(v));
   const mainCode = ts.transpileModule(fs.readFileSync("src/main.ts", "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
+  // reloadServices 用真实 RuntimeConfig 记录上次生效的连接作用域；这里给真实实现而非 stub
+  // reloadServices records the last effective connection scope on a real RuntimeConfig; provide the real one, not a stub
+  const runtimeConfigModule = { exports: {} };
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync("src/lib/sync/runtime_config.ts", "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText, { module: runtimeConfigModule, exports: runtimeConfigModule.exports });
   vm.runInNewContext(mainCode, {
     module: mainModule, exports: mainModule.exports, console,
     window: { setTimeout: fn => { scheduledSyncTimerFn = fn; return 1; }, clearTimeout: noop },
     require: id => id === "obsidian" ? { Plugin: class {}, Platform: {}, Notice: class {}, normalizePath: x => x, moment: stub }
-      : id.includes("sync/operator") ? { handleSync: (...args) => fullSyncCalls.push(args.slice(1)), cleanupConfigReloadTimer: noop, clearAllTempChunks: async () => {}, abortAllFileOperations: noop, resetFileOperations: noop, resetSettingSyncTime: noop, rebuildAllHashes: noop, clearAllHashes: noop, receiveSyncMessage: noop }
+      : id.includes("sync/runtime_config") ? runtimeConfigModule.exports
+      : id.includes("sync/operator") ? { handleSync: (...args) => fullSyncCalls.push(args.slice(1)), cleanupConfigReloadTimer: noop, clearAllTempChunks: async () => {}, abortAllFileOperations: noop, resetFileOperations: noop, resetSettingSyncTime: noop, rebuildAllHashes: noop, clearAllHashes: noop, receiveSyncMessage: noop, clearRangeResume: noop }
       : new Proxy({}, { get: (_, k) => k === "__esModule" ? false : stub }),
   });
 
   let customDirReloadCount = 0;
   const self = {
     settings: { api: "https://a", apiToken: "tok", configSyncEnabled: true, autoRedirectEnabled: false, wsPreProbeEnabled: false, logEnabled: "off" },
+    runtimeConfig: new runtimeConfigModule.exports.RuntimeConfig(),
     runApi: "https://a", runWsApi: "wss://a",
+    // 直接调用原型方法绕过了类字段初始化，重载序号须从 0 开始。
+    reloadRegisterAttempt: 0,
     isFirstSync: true, wsSettingChange: false, syncTimer: null,
     websocket: { isRegister: false, isAuth: true, register: noop, unRegister: noop },
     configManager: { reloadCustomDirs: async () => { customDirReloadCount++; } },

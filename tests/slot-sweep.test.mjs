@@ -58,9 +58,9 @@ const MAX_IDLE = 60_000;
 // (a) 超时无动静的键被清掉并唤醒排队任务；刚 touch 过的键保留
 {
   const { limiter } = makeLimiter({ max: 2 });
-  const base = Date.now();
   await limiter.waitForSlot("stale.md");
   await limiter.waitForSlot("fresh.md");
+  const base = Date.now();
   limiter.touch("fresh.md", base + 1);
 
   let queuedGranted = false;
@@ -83,9 +83,9 @@ const MAX_IDLE = 60_000;
 // (b) isBusy 判定为忙的不过期
 {
   const { limiter } = makeLimiter({ max: 2 });
-  const base = Date.now();
   await limiter.waitForSlot("uploading.bin");
   await limiter.waitForSlot("idle.md");
+  const base = Date.now();
   const swept = limiter.sweepStale(MAX_IDLE, key => key === "uploading.bin", base + MAX_IDLE + 1);
   assert.deepEqual([...swept], ["idle.md"], "(b) busy key is kept, idle key is swept");
   assert.deepEqual([...limiter.activeKeys], ["uploading.bin"]);
@@ -94,8 +94,8 @@ const MAX_IDLE = 60_000;
 // (c) touch 续期后，即使总额度足够也不再被清
 {
   const { limiter } = makeLimiter({ max: 1 });
-  const base = Date.now();
   await limiter.waitForSlot("chunked.bin");
+  const base = Date.now();
   limiter.touch("chunked.bin", base + MAX_IDLE - 1);
   assert.deepEqual([...limiter.sweepStale(MAX_IDLE, undefined, base + MAX_IDLE + 1)], [], "(c) refreshed key is not stale");
   limiter.touch("chunked.bin", base + 2 * MAX_IDLE);
@@ -105,8 +105,8 @@ const MAX_IDLE = 60_000;
 // (d) FIFO 键被清扫后离开名额，排队任务被唤醒；迟到的 releaseSlot 是空操作
 {
   const { limiter } = makeLimiter({ max: 1 });
-  const base = Date.now();
   await limiter.waitForSlot("renamed-a.md", true);
+  const base = Date.now();
   let queuedGranted = false;
   const queued = limiter.waitForSlot("renamed-b.md").then(granted => { queuedGranted = granted; return granted; });
   assert.deepEqual([...limiter.sweepStale(MAX_IDLE, undefined, base + MAX_IDLE + 1)], ["renamed-a.md"]);

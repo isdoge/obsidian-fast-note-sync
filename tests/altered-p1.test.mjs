@@ -77,6 +77,7 @@ function loadTsModule(relPath, requireStub, extraGlobals = {}) {
         dumpError: () => {},
       };
     }
+    if (id === "./resource_advice") return { resourceAdvice: () => null };
     throw new Error(`Unexpected require in health_manager: ${id}`);
   });
 

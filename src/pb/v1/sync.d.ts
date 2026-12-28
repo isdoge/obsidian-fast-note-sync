@@ -669,6 +669,9 @@ export namespace proto {
             /** CheckVersionInfo syncBaselineVersion. */
             syncBaselineVersion: number;
 
+            /** CheckVersionInfo syncRoundReport. */
+            syncRoundReport: boolean;
+
             /**
              * Creates a new CheckVersionInfo instance using the specified properties.
              * @param [properties] Properties to set
@@ -806,6 +809,9 @@ export namespace proto {
 
                 /** CheckVersionInfo syncBaselineVersion */
                 syncBaselineVersion?: (number|null);
+
+                /** CheckVersionInfo syncRoundReport */
+                syncRoundReport?: (boolean|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
