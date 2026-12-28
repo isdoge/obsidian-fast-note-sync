@@ -42,7 +42,7 @@ This repository is an independently maintained edition of [haierkeys/obsidian-fa
 - **Versioning**: Incremented independently starting from v2.5.0 and no longer tracks upstream.
 - **Plugin ID Unchanged**: Remains `fast-note-sync`. Overwrite the files in `.obsidian/plugins/fast-note-sync` with the releases from this repository and all existing settings and sync state will carry over—no reconfiguration needed.
 - **Installation & Updates**: Distributed exclusively via [GitHub Releases](https://github.com/isdoge/obsidian-fast-note-sync/releases) in this repository and not listed on the Obsidian Community Plugins store. One-click upgrades inside the plugin download from this repository's Releases; new-version notifications are pushed by the connected server and point to this repository when paired with this repository's server. Obsidian's built-in "Check for updates" checks the upstream version in the store—do not use it to update this plugin.
-- **Companion Server**: Use alongside the independently maintained [isdoge/fast-note-sync-service](https://github.com/isdoge/fast-note-sync-service). Basic sync requires server v3.7.0 or later; the full sync-baseline protocol requires v3.8.4 or later; the Firefly blog auto-publish assistant requires v3.8.5 or later; token permission notices require v3.8.8 or later. Some fixes take effect only when both the plugin and the server are updated.
+- **Companion Server**: Use alongside the independently maintained [isdoge/fast-note-sync-service](https://github.com/isdoge/fast-note-sync-service). Basic sync requires server v3.7.0 or later; the full sync-baseline protocol requires v3.8.4 or later; the Firefly blog auto-publish assistant requires v3.8.5 or later; token permission notices require v3.8.8 or later; one-way mirroring, pre-sync change previews, resumable chunk downloads/download task center, setting history rollback, and point-in-time batch restore require v3.9.8 or later. Some fixes take effect only when both the plugin and the server are updated.
 - **Preserved**: Original author credits and sponsorship links remain unchanged.
 - **Feedback**: Please report issues and feature requests in this repository's [Issues](https://github.com/isdoge/obsidian-fast-note-sync/issues), not in the upstream repository.
 
@@ -101,6 +101,7 @@ The following items have been removed in this independently maintained edition. 
     - One-click upgrades download from this repository's GitHub Releases.
 - ☁️ **Cloud Preview of Attachments**:
     - Provides online attachment preview, meaning attachments do not need to be synced to the local device, thereby saving local storage space.
+    - Supports "Free local attachment space": verifies the complete cloud copy before moving only the local copy to the trash, with persisted progress plus stop/resume controls (v2.7.5–v2.7.6).
     - "Delete After Upload" compares local files with the complete server content before cleaning them up; files are kept locally if they do not match.
     > Combined with the plugin's exclusion settings, you can directly use a third-party repository (like WebDav) for certain types of attachments without uploading via the server.
 - 🗒️ **Sync Logs**:
@@ -119,6 +120,20 @@ The following items have been removed in this independently maintained edition. 
     > ⚠️ **Note**: Token permission notices require server v3.8.8+. Read-only devices follow the server: when another device deletes a file, the file with the same name on this device is also deleted, even if it has changes that have not been uploaded.
 - 🧹 **Automatic Debug Log Redaction**:
     - Debug logs automatically hide tokens, passwords, note contents, local paths, system usernames, server addresses, and vault names when recorded and copied, so you can paste them directly when reporting issues.
+- 🧭 **First-Run Setup Wizard & Connection Diagnostics**:
+    - Opens once automatically on fresh installs without saved connection info, reminding you to back up, verifying the server and token, and forcing manual sync mode without starting any sync.
+    - Remote settings include read-only "Test connection" and "Copy sanitized fault diagnostics" to troubleshoot without modifying settings.
+- 🪞 **One-Way Mirror, Change Preview & Batch Confirmation**:
+    - Align locally or with the server via one-way mirror (overwritten local files are backed up to `.trash`), preview pending sync changes, pause large batches of edits/deletes for confirmation, and review/clean remote items safely.
+    > ⚠️ **Note**: Requires server v3.9.8+.
+- 📥 **Resumable Chunk Downloads & Download Task Center**:
+    - Large attachments download in verified chunks and resume across reconnects within the same session; the Download Task Center manages missing cloud attachments with progress, pause, manual resume, and retry (stays paused after restart).
+    > ⚠️ **Note**: Requires server v3.9.8+.
+- 🕰️ **History Comparison, Batch Restore & Setting History Rollback**:
+    - Side-by-side comparison for any two note or setting history versions (or against the local file), point-in-time batch restore for Markdown notes with local backups and pre-write checks, and setting history rollback.
+    > ⚠️ **Note**: Batch restore and setting history rollback require server v3.9.8+.
+- 🧰 **Sync Dashboard, Health Check & Utilities**:
+    - Includes a sync status dashboard, health check and damaged-cache rechecks, centralized config conflict resolution, sync rule import/export and rule explainer, safe multi-device online sync status, opt-in traffic policy (off by default: metered rules, speed limits, deferred large downloads), customizable quick actions and status bar icons, read-only orphan attachment scanner, in-memory sync performance stats, and an illegal filename repair dialog.
 - **Cloud Backup**: Provides cloud backup functionality to protect your note data from being lost.
 
 ### Recovery of remotely deleted files
