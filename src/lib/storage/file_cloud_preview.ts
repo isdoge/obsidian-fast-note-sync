@@ -3,6 +3,13 @@ import { ViewPlugin, ViewUpdate, EditorView } from "@codemirror/view";
 
 import { hashContent, showSyncNotice, dumpError } from "../utils/helpers";
 import { CLIENT_TYPE } from "../utils/types";
+import {
+  CLOUD_PREVIEW_AUDIO_EXTS,
+  CLOUD_PREVIEW_IMAGE_EXTS,
+  CLOUD_PREVIEW_PDF_EXTS,
+  CLOUD_PREVIEW_VIDEO_EXTS,
+  isCloudPreviewRestrictedType,
+} from "../utils/cloud_preview_types";
 import type FastSync from "../../main";
 
 
@@ -54,10 +61,10 @@ interface PDFDocumentProxy {
 }
 
 export class FileCloudPreview {
-  public static IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp", ".wximage", ".avif", ".heic", ".heif"];
-  public static VIDEO_EXTS = [".mp4", ".webm", ".ogg", ".mov", ".avi"];
-  public static AUDIO_EXTS = [".mp3", ".wav", ".ogg", ".m4a", ".flac"];
-  public static PDF_EXTS = [".pdf"];
+  public static IMAGE_EXTS = CLOUD_PREVIEW_IMAGE_EXTS;
+  public static VIDEO_EXTS = CLOUD_PREVIEW_VIDEO_EXTS;
+  public static AUDIO_EXTS = CLOUD_PREVIEW_AUDIO_EXTS;
+  public static PDF_EXTS = CLOUD_PREVIEW_PDF_EXTS;
 
   private plugin: FastSync;
 
@@ -71,13 +78,7 @@ export class FileCloudPreview {
    * 检查是否为受限预览类型 (图片、视频、音频、PDF)
    */
   public static isRestrictedType(ext: string): boolean {
-    const e = ext.toLowerCase();
-    return (
-      this.IMAGE_EXTS.includes(e) ||
-      this.VIDEO_EXTS.includes(e) ||
-      this.AUDIO_EXTS.includes(e) ||
-      this.PDF_EXTS.includes(e)
-    );
+    return isCloudPreviewRestrictedType(ext);
   }
 
   /**
@@ -150,6 +151,11 @@ export class FileCloudPreview {
 
     const src = embed.getAttribute("src");
     if (!src || embed.dataset.cloudProcessed === "true") return;
+
+    // 连接目标分叉阻断期：云预览 URL 会把令牌拼进查询串，绝不能向未确认目标发凭据。
+    // During a divergence block the cloud URL embeds the token in the query string:
+    // never send credentials to an unconfirmed target.
+    if (this.plugin.connectionTargetBlocked) return;
 
     const { path: filePath, subpath } = parseLinktext(src);
 
@@ -462,8 +468,22 @@ export class FileCloudPreview {
 
     // --- 4. Initialization ---
     void (async () => {
+      // 发起 PDF 直连前记下纪元：请求在途时若进入阻断（或跨过阻断后确认了新目标），
+      // 迟到的响应属于旧目标，绝不渲染——否则等于把旧目标的文件喂给新目标的用户。
+      // Record the epoch before the direct PDF fetch: if a block is raised (or crossed and a
+      // new target confirmed) while the request is pending, the late response belongs to the
+      // old target and must never be rendered.
+      const epoch = this.plugin.connectionTargetEpoch ?? 0;
+      const stale = () => this.plugin.connectionTargetBlocked || (this.plugin.connectionTargetEpoch ?? 0) !== epoch;
       try {
         const pdfjs = (await loadPdfJs()) as { getDocument(data: ArrayBuffer): { promise: Promise<PDFDocumentProxy> } };
+        // loadPdfJs 也可能耗时数秒。发请求前再核对一次，阻断或跨 epoch 后绝不再向目标发送凭据。
+        // loadPdfJs can take seconds. Re-check before the request; after a block or epoch change, never
+        // send credentials to the target again.
+        if (stale()) {
+          dumpError("PDF Load discarded before request: connection target changed while loading pdf.js");
+          return;
+        }
         const response = await requestUrl({
           url: cloudUrl,
           headers: {
@@ -472,6 +492,12 @@ export class FileCloudPreview {
             "x-client-version": this.plugin.manifest.version || ""
           }
         });
+        // 跨 epoch 迟到结果不采用：不渲染、不进缓存。
+        // Stale response crossing an epoch change: do not render, do not cache.
+        if (stale()) {
+          dumpError("PDF Load discarded: connection target changed while loading");
+          return;
+        }
         const data = response.arrayBuffer;
 
         const loadingTask = pdfjs.getDocument(data);
@@ -513,9 +539,13 @@ export class FileCloudPreview {
         });
 
       } catch (e) {
-        const errorMsg = e instanceof Error ? e.message : String(e);
-        dumpError("PDF Load Error", errorMsg);
-        loadingText.setText(`Failed to load PDF: ${errorMsg}`);
+        // 跨 epoch 的失败同样不提示：旧目标的加载失败对新目标用户是噪声。
+        // A stale failure crossing an epoch change stays silent too: noise for the new target's user.
+        if (!stale()) {
+          const errorMsg = e instanceof Error ? e.message : String(e);
+          dumpError("PDF Load Error", errorMsg);
+          loadingText.setText(`Failed to load PDF: ${errorMsg}`);
+        }
       }
     })();
 
@@ -547,6 +577,10 @@ export class FileCloudPreview {
   }
 
   private async getCloudUrl(filePath: string, sourcePath: string, subpath: string): Promise<string | null> {
+    // 双保险：processEmbed 入口已拦一次，这里再拦一次覆盖直接调用（含阻断期间已开始的异步流程）。
+    // Defense in depth: processEmbed gates once; this covers direct callers and flows that
+    // started before the block was raised.
+    if (this.plugin.connectionTargetBlocked) return null;
     const { api, vault, apiToken, cloudPreviewEnabled, cloudPreviewTypeRestricted, cloudPreviewRemoteUrl } = this.plugin.settings;
     if (!cloudPreviewEnabled || !api || !apiToken) return null;
 

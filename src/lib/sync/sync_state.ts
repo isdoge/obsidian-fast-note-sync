@@ -227,6 +227,26 @@ export class SyncState {
    * intercepted / stall-restarted rounds never set the flag.
    */
   hasSyncedThisConnection = false;
+  /**
+   * 本连接是否已完成过一轮真正参与配置同步且干净结束的轮次。
+   * 与 hasSyncedThisConnection 独立：只完成笔记轮次也必须等真实配置轮成功后才能实时
+   * 发送或补发配置修改。置 false：连接鉴权成功、断连/重连、切库（vault_name.ts）、
+   * 哈希超时；置 true：checkSyncCompletion 判定本轮真实发送并成功结束配置同步，且无
+   * 失败、未被安全熔断/离线守护拦截、无哈希超时。
+   * Whether this connection has completed a clean round that really participated in config
+   * sync. Independent of hasSyncedThisConnection: a notes-only round must not unlock live or
+   * deferred config uploads. Reset on auth success, disconnect/reconnect, vault switch and
+   * hash timeouts; set true only when the round really sent config sync and ended cleanly.
+   */
+  configSyncedThisConnection = false;
+  /**
+   * 本轮是否真正发出并参与了配置同步（handleRequestSend 实际提交 SettingSync 后置 true，
+   * resetSession 清 false）。不能拿会被预标 true 的 configSyncEnd 代替此判断。
+   * Whether this round actually sent and participated in config sync (set true in
+   * handleRequestSend when SettingSync is queued; cleared by resetSession). configSyncEnd is
+   * pre-marked true for non-participating types, so checkSyncCompletion must use this flag.
+   */
+  configSyncParticipatedThisRound = false;
   /** 当前同步类型 / Current sync type */
   currentSyncType: "full" | "incremental" = "incremental";
   /**
@@ -263,12 +283,65 @@ export class SyncState {
         if (oldest === undefined) break;
         this.retiredSyncContexts.delete(oldest);
       }
+      // 轮次退役（取消 / 停滞重启 / 新轮次顶替）：同步作废全部在途配置探测登记。
+      // 旧轮次的结论不会再被采纳，登记与其定时器一并清掉，避免悬空到新轮次。
+      // Round retired (cancel / stall restart / superseded by a new round): void every in-flight
+      // config probe registration synchronously. The old round's verdict is no longer adopted;
+      // entries and their timers go together so nothing dangles into the new round.
+      this.onSyncContextRetiredProbes?.();
       this.onSyncContextRetired?.();
     }
   }
+  /**
+   * 轮次退役时的配置探测清理钩子（与 onSyncContextRetired 分槽，避免与 websocket_manager 的
+   * 延迟重放钩子互相覆盖）。由 websocket_manager 注册为 clearNeedUploadProbes。
+   * Config-probe cleanup hook on round retirement (a separate slot from onSyncContextRetired so it
+   * never clobbers websocket_manager's deferred-replay hook). websocket_manager registers
+   * clearNeedUploadProbes here.
+   */
+  onSyncContextRetiredProbes?: () => void;
   /** 用户通过 ribbon 手动触发的待执行同步类型（断开时暂存，重连成功后执行）
    *  Pending sync type triggered manually via ribbon (stored when disconnected, executed after reconnect) */
   pendingSyncType: 'incremental' | 'full' | null = null;
+
+  /**
+   * 进行中的「全量」同步意图（仅内存，绝不落盘——scope 含令牌）。
+   * StartHandle 消费一个 full pending、或 handleSync 直接发起一轮全量时记录；
+   * 轮次干净收尾、用户取消、或切换到其它连接作用域时清除。
+   * 断线/停滞中止时，若当前作用域与记录时一致，据此把全量意图回写为 pendingSyncType='full'，
+   * 避免全量被静默降级为增量（否则会用刚清空的游标做增量，引发 no_baseline 冲突风暴）。
+   * In-memory only full-sync intent (never persisted — the scope embeds the token). Recorded when a
+   * full round starts; cleared on clean completion, user cancel, or scope switch. On disconnect/stall
+   * abort within the same scope it is written back as pendingSyncType='full' so a full is never
+   * silently downgraded to an incremental.
+   */
+  pendingFullIntent: { scope: string } | null = null;
+
+  /** 记录一轮全量同步意图及其连接作用域（仅内存）。 */
+  noteFullIntent(scope: string): void {
+    this.pendingFullIntent = { scope };
+  }
+
+  /** 干净收尾 / 用户取消 / 切换作用域时清除全量意图（不回写）。 */
+  clearFullIntent(): void {
+    this.pendingFullIntent = null;
+  }
+
+  /**
+   * 中止（断线/停滞）时调用：同作用域的全量意图回写为 pendingSyncType='full' 并清除意图；
+   * 作用域已变或无全量意图则不动 pendingSyncType（增量不会被提升，取消后也不会复活）。
+   * 返回是否回写了全量意图。
+   */
+  restoreFullIntentOnAbort(currentScope: string): boolean {
+    const intent = this.pendingFullIntent;
+    this.pendingFullIntent = null;
+    if (intent && intent.scope === currentScope) {
+      this.pendingSyncType = 'full';
+      return true;
+    }
+    return false;
+  }
+
   /**
    * C9: 本轮同步中是否有类型被离线超墓碑期保护拦截（用户点击「取消」）。
    * checkSyncCompletion 需据此判断本轮是否可信地"完成"，避免无条件刷新 lastSyncSuccessTime
@@ -279,6 +352,38 @@ export class SyncState {
    * silently reset the offline duration, defeating the guard on the very next round.
    */
   offlineGuardSkippedThisRound = false;
+  /** 本轮是否被异常批量变更熔断阻断（保护旧基线/游标，不提交扫描哈希） */
+  safetyBlockedThisRound = false;
+  /** 本轮是否由自动/静默/停滞重试触发（熔断时不得静默放行或自动弹窗） */
+  safetyAutoThisRound = false;
+  /** 是否正在等待用户确认熔断预览（等待期间不触发停滞重启） */
+  safetyAwaitingConfirm = false;
+  /**
+   * 在途熔断确认的并发路数。两路并发入站/出站确认时，先结束的一路不得把
+   * safetyAwaitingConfirm 清掉，否则看门狗会在另一路弹窗期间误判停滞并重启同步。
+   * 计数为 0 时 safetyAwaitingConfirm 才为 false。
+   * Number of in-flight breaker confirmations. With two concurrent gates, the first
+   * one to finish must not clear safetyAwaitingConfirm while the second dialog is still
+   * open, or the watchdog falsely restarts the sync. The flag is false only at depth 0.
+   */
+  safetyAwaitingConfirmDepth = 0;
+
+  /** 进入一轮熔断确认等待（并发多路各自计数，嵌套/重叠不再互相清标志） */
+  beginSafetyConfirm(): void {
+    this.safetyAwaitingConfirmDepth++;
+    this.safetyAwaitingConfirm = true;
+  }
+
+  /** 结束一轮熔断确认等待：仅当所有在途确认都结束才清除看门狗抑制标志 */
+  endSafetyConfirm(): void {
+    if (this.safetyAwaitingConfirmDepth > 0) this.safetyAwaitingConfirmDepth--;
+    this.safetyAwaitingConfirm = this.safetyAwaitingConfirmDepth > 0;
+  }
+
+  /** 轮次开始/会话重置时清理残留确认标记；仍有在途确认（并发多路）时保留，避免误清 */
+  resetSafetyConfirmIfIdle(): void {
+    if (this.safetyAwaitingConfirmDepth === 0) this.safetyAwaitingConfirm = false;
+  }
 
   /**
    * 本轮各类型同步请求所带的 lastTime（回滚基线），以及 XxxSyncEnd 下发、尚未落盘的 lastTime。
@@ -386,6 +491,14 @@ export class SyncState {
    * Pending config upload hash map, update configHashManager only after server SettingModifyAck
    */
   pendingConfigModifies = new Map<string, string>();
+  /**
+   * 本连接首轮同步完成前被推迟的实时配置修改路径；轮次正常完成后由
+   * flushDeferredConfigModifies 按当前磁盘/虚拟值补发，避免无基线冷启动抢先上行。
+   * Live config-edit paths deferred until this connection's first clean sync round;
+   * flushDeferredConfigModifies replays them afterwards so a cold start without a
+   * baseline never races the initial sync with a blind SettingModify.
+   */
+  deferredConfigModifies = new Set<string>();
 
   // ─── Pending delete path sets (cleared on SyncEnd) ───────────────────────────
   /**
@@ -444,7 +557,11 @@ export class SyncState {
     this.fileSyncEnd = false;
     this.configSyncEnd = false;
     this.folderSyncEnd = false;
+    this.configSyncParticipatedThisRound = false;
     this.offlineGuardSkippedThisRound = false;
+    this.safetyBlockedThisRound = false;
+    this.safetyAutoThisRound = false;
+    this.resetSafetyConfirmIfIdle();
     this.truncatedSyncFields.clear();
     this.hashTimeoutCounts.clear();
     this.conflictCountsThisRound.clear();

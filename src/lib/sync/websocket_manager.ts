@@ -2,9 +2,11 @@ import { moment, Platform, normalizePath } from "obsidian";
 
 import { invalidateFileDownloads, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound } from "./operator_file";
 import { clearEmptyNoteProbes, conflictBackupPaths, releaseEmptyNoteProbe, writeConflictMeta } from "./operator_note";
+import { clearNeedUploadProbes, isNeedUploadProbeReply } from "./operator_config";
 import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { receiveOperators, startupSync, startupFullSync, settleAllBatchSendSessionsOnClose, settleSyncTimes } from "./operator";
+import { RuntimeConfig } from "./runtime_config";
 import { SyncLogManager } from "./sync_log_manager";
 import * as WSAction from "./websocket_action";
 import { WebSocketClient } from "./websocket_client";
@@ -13,6 +15,7 @@ import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 import { conflictKindToSyncType, freezeConflictPath, normalizeConflict, storeSyncConflict } from "./conflict_store";
 import * as syncDiagnostics from "../utils/sync_diagnostics";
+import { isPausableInboundAction } from "../network/traffic_policy";
 
 
 // 冲突相关错误码
@@ -104,6 +107,13 @@ export class WebSocketManager {
   // ClientInfo 确认等待（基线能力协商闸门）/ ClientInfo confirmation wait (baseline gate)
   private baselineConfirmTimer: number | null = null;
   private baselineGateWaiters: { resolve: () => void; reject: (reason: Error) => void }[] = [];
+  // 当前连接是否获准上报整轮同步成功（仅由本连接 ClientInfo 应答 data.syncRoundReport === true 开启）
+  // Whether the current connection may report a successful sync round (enabled only by this
+  // connection's ClientInfo reply with data.syncRoundReport === true).
+  private syncRoundReportEnabled = false;
+  // 本连接最近一次已尝试上报的轮次标识，确保同一轮只上报一次
+  // Key of the last round attempted on this connection, so each round reports at most once.
+  private lastReportedSyncRoundContext: string | null = null;
 
   // ─── 活跃同步期间它源消息的延后队列 ───────────────────────────────────────────
   // 一轮同步进行中（activeSyncContext 非空）时，context 不匹配且不属于本机已作废 context 的
@@ -168,6 +178,10 @@ export class WebSocketManager {
     // the deferred-queue replay here; replay is scheduled async, never re-entering dispatch
     // synchronously inside the clearing call stack
     this.plugin.syncState.onSyncContextRetired = () => this.scheduleDeferredReplay();
+    // 轮次退役（取消/停滞重启/新轮次）同步作废在途配置探测登记，与断线清理同一入口
+    // Round retirement (cancel / stall restart / new round) voids in-flight config probes through
+    // the same entry as the disconnect cleanup
+    this.plugin.syncState.onSyncContextRetiredProbes = () => clearNeedUploadProbes(this.plugin);
     this.client = new WebSocketClient(this.plugin, {
       getWsUrl: (count) => {
         const client = CLIENT_TYPE;
@@ -207,6 +221,7 @@ export class WebSocketManager {
         // 每次新建连接都从零开始协商基线能力（设计稿 §2.1 第 1 条）
         // Every new connection starts baseline negotiation from scratch (design §2.1 rule 1)
         this.resetBaselineNegotiation();
+        this.resetSyncRoundReportCapability();
         client.Send(WSAction.ClientReceiveAuth, this.plugin.settings.apiToken);
         dump("Service authorization");
       },
@@ -243,16 +258,37 @@ export class WebSocketManager {
 
     // 绑定大流量下载 binary handler
     this.client.registerBinaryHandler(BINARY_PREFIX_FILE_SYNC, (data) => {
-      void handleFileChunkDownload(data, this.plugin);
+      // 性能统计：仅按数据块耗时与体积记账（分片头 40 字节不计入），不触碰下载实现
+      // Perf stats: time/volume of each chunk only (excluding the 40-byte chunk header), download logic untouched
+      const perfSpan = syncDiagnostics.syncPerf?.start?.("download");
+      const total = typeof (data as { size?: unknown } | null)?.size === "number"
+        ? (data as Blob).size
+        : (data as ArrayBuffer | Uint8Array | null)?.byteLength ?? 0;
+      const perfBytes = Math.max(0, total - 40);
+      const pending = handleFileChunkDownload(data, this.plugin);
+      if (perfSpan) {
+        void Promise.resolve(pending).then(
+          () => perfSpan.end?.(perfBytes),
+          () => perfSpan.end?.(0)
+        );
+      }
     });
   }
 
   /** 主动与被动断线共用清理，保留本地待上传改动。 / Shared disconnect cleanup preserves pending edits. */
   private cleanupDisconnectedSync(): void {
+    // 断线中止：同作用域的全量意图回写为 pendingSyncType='full'，让重连后补做全量而非降级为增量。
+    // 作用域已变或用户已取消则不写（restoreFullIntentOnAbort 内部已判 scope 并清意图）。
+    // On disconnect, restore a same-scope full intent as pendingSyncType='full' so the reconnect
+    // redoes the full instead of downgrading to incremental; a scope switch or cancel never restores.
+    this.plugin.syncState.restoreFullIntentOnAbort?.(
+      RuntimeConfig?.scopeKey?.(this.plugin.settings.api ?? "", this.plugin.settings.apiToken ?? "", this.plugin.settings.vault ?? "") ?? "",
+    );
     // 断线即失去本连接的协商结论：清零并让仍在等待的闸门失败，重连后重新协商
     // A drop voids this connection's negotiation verdict: reset it and fail pending gate
     // waiters so the next connection re-negotiates
     this.resetBaselineNegotiation();
+    this.resetSyncRoundReportCapability();
     this.sentRequests?.clear();
     this.plugin.retryQueue?.onDisconnected();
     if (this.plugin.isSyncing) {
@@ -263,9 +299,12 @@ export class WebSocketManager {
       // The round can't continue once the socket is gone: invalidate its context so an
       // in-flight scan bails out at its next yield point instead of scanning to completion
       // and sending a full round under a dead context.
+      syncDiagnostics.syncPerf?.endRound?.("failed");
       this.plugin.syncState.activeSyncContext = null;
       // 本轮未完成：已推进的同步时间回到本轮基线 / Unfinished round: sync times return to the baseline
       settleSyncTimes(this.plugin, true);
+      this.plugin.progressTracker.finish('failed');
+      this.plugin.updateStatusBar($('ui.status.failed'));
     }
     // 旧连接上的延后消息不该在新连接上处理（其 vault/会话前提可能已失效）；
     // 断线后本轮游标回基线，重连的增量同步会重新拉这些变更
@@ -278,9 +317,16 @@ export class WebSocketManager {
     // Disconnect voids the "this connection is aligned" guarantee: the per-item cursor
     // advance permission expires with the connection (service#101)
     this.plugin.syncState.hasSyncedThisConnection = false;
+    // 配置同步完成许可同样随连接失效：重连后必须等真实配置轮成功才能实时发送/补发
+    // The config-round completion permission expires with the connection too
+    this.plugin.syncState.configSyncedThisConnection = false;
     // #205：断线后空白笔记探测的结论不会再到达，作废在途/已确认标记，重连后重新探测
     // #205: no probe verdict can arrive after the drop; void the marks so reconnect re-probes
     clearEmptyNoteProbes(this.plugin);
+    // 无基线配置探测同理：旧连接的结论不会再到达，作废登记，重连后由下一次 NeedUpload 重新探测
+    // Same for baseline-less config probes: no verdict can arrive on the old connection; void the
+    // registrations so the next NeedUpload after reconnect probes afresh
+    clearNeedUploadProbes(this.plugin);
     // Downloads requested on the closed connection may no longer commit.
     invalidateFileDownloads(this.plugin);
     clearUploadQueue();
@@ -345,6 +391,15 @@ export class WebSocketManager {
   public set isRegister(val: boolean) {
     this.client.isRegister = val;
   }
+  public get userDisabledSync(): boolean {
+    return this.client.userDisabledSync;
+  }
+  public set userDisabledSync(val: boolean) {
+    this.client.userDisabledSync = val;
+  }
+  public get unregisterGenerationValue(): number {
+    return this.client.unregisterGenerationValue;
+  }
   public get count(): number {
     return this.client.count;
   }
@@ -371,12 +426,30 @@ export class WebSocketManager {
   public triggerReconnect() {
     this.client.triggerReconnect();
   }
+  public forceReconnect(reason = "force") {
+    this.client.forceReconnect(reason);
+    this.cleanupDisconnectedSync();
+  }
+  public reconnectIfStale(staleMs = 45000, reason = "stale"): boolean {
+    const reconnected = this.client.reconnectIfStale(staleMs, reason);
+    if (reconnected) {
+      this.cleanupDisconnectedSync();
+    }
+    return reconnected;
+  }
   public SendMessage(action: WSAction.WSSendAction, data: unknown, before?: () => boolean, after?: () => void, context?: string) {
     const queue = this.plugin.retryQueue;
     const guard = queue?.sendGuard(action, data as { path?: string; oldPath?: string });
     // Explicitly contextless: retry ACKs never belong to a scan round.
     const injectedData = guard ? { ...(data as object), context: "" } : this.injectContext(data, context);
-    return this.client.SendMessage(action, injectedData, () => {
+    // 性能统计：仅对携带内容的文本上传（笔记/设置/目录）记账，体积按 UTF-8 内容字节估算
+    // Perf stats: only content-carrying text uploads (note/setting/folder); volume estimated as UTF-8 content bytes
+    const perfKind = action === "NoteModify" || action === "SettingModify" || action === "FolderModify";
+    const perfSpan = perfKind ? syncDiagnostics.syncPerf?.start?.("upload") : undefined;
+    const perfBytes = perfSpan
+      ? syncDiagnostics.textByteLength?.((data as { content?: unknown } | null)?.content) ?? 0
+      : 0;
+    const pending = this.client.SendMessage(action, injectedData, () => {
       if (guard && !guard()) return true;
       return before?.() ?? false;
     }, () => {
@@ -391,15 +464,55 @@ export class WebSocketManager {
       SyncLogManager.getInstance().logSentMessage(action, injectedData as object | string, this.plugin.currentSyncType);
       after?.();
     }, guard ? () => queue.beforeSend(action, data as { path?: string; oldPath?: string }) : undefined);
+    if (perfSpan) {
+      void Promise.resolve(pending).then(
+        result => perfSpan.end?.(result === undefined ? perfBytes : 0),
+        () => perfSpan.end?.(0)
+      );
+    }
+    return pending;
   }
-  public Send(action: WSAction.WSSendAction, data: unknown, after?: () => void, context?: string) {
+  public Send(action: WSAction.WSSendAction, data: unknown, after?: () => void, context?: string): boolean {
     const injectedData = this.injectContext(data, context);
-    this.client.Send(action, injectedData, () => {
+    return this.client.Send(action, injectedData, () => {
       // Record the send event in sync logs
       // 在同步日志中记录发送事件
       SyncLogManager.getInstance().logSentMessage(action, injectedData as object | string, this.plugin.currentSyncType);
       after?.();
     });
+  }
+
+  /** 切换连接时清空整轮成功上报能力与去重记录 / Clear the round-report capability on connection switch. */
+  private resetSyncRoundReportCapability(): void {
+    this.syncRoundReportEnabled = false;
+    this.lastReportedSyncRoundContext = null;
+  }
+
+  /**
+   * 上报本连接上一轮同步已可信完成；仅当本连接 ClientInfo 应答明确
+   * data.syncRoundReport === true 时才允许发送。载荷固定文本 JSON `{}`，每轮至多一次，
+   * 不排队、不重试、不抛出异常。
+   * Reports a clean completed round on this connection only when its ClientInfo reply
+   * explicitly set data.syncRoundReport === true. Sends fixed JSON `{}` as a text frame,
+   * at most once per round, without queueing, retrying or throwing.
+   */
+  public reportSyncRoundDone(roundContext?: string): boolean {
+    if (!this.syncRoundReportEnabled || !this.client?.isOpen || !this.client?.isAuth) {
+      return false;
+    }
+    const roundKey = roundContext || this.plugin.syncState?.activeSyncContext || "__contextless__";
+    if (this.lastReportedSyncRoundContext === roundKey) {
+      return false;
+    }
+    // 先记本轮已尝试，发送失败也不重试 / Mark attempted before sending so failures are never retried
+    this.lastReportedSyncRoundContext = roundKey;
+    try {
+      if (typeof this.client.SendJsonText !== "function") return false;
+      return this.client.SendJsonText(WSAction.SyncRoundDoneReport, {});
+    } catch (error) {
+      dump("Failed to send SyncRoundDone report:", error);
+      return false;
+    }
   }
 
   /**
@@ -420,7 +533,16 @@ export class WebSocketManager {
     return data;
   }
   public SendBinary(data: ArrayBuffer | Uint8Array, prefix: string, before?: () => boolean, after?: () => void) {
-    return this.client.SendBinary(data, prefix, before, after);
+    const perfSpan = syncDiagnostics.syncPerf?.start?.("upload");
+    const perfBytes = data?.byteLength ?? 0;
+    const pending = this.client.SendBinary(data, prefix, before, after);
+    if (perfSpan) {
+      void Promise.resolve(pending).then(
+        result => perfSpan.end?.(result === "sent" ? perfBytes : 0),
+        () => perfSpan.end?.(0)
+      );
+    }
+    return pending;
   }
 
   private isStructuredMessageData(obj: unknown): obj is StructuredMessageData {
@@ -447,6 +569,8 @@ export class WebSocketManager {
         return;
       } else {
         this.client.isAuth = true;
+        this.plugin.fileHashManager?.startRepair?.();
+        void this.plugin.healthManager?.refreshIfStale();
         const paths = (data.data?.["paths"] as string[]) || [];
         this.plugin.shareIndicatorManager?.updateSharedPaths(paths);
         if (data.data) {
@@ -505,6 +629,9 @@ export class WebSocketManager {
         // advance the cursor until this connection completes one clean round
         // (service#101, see sync_state.hasSyncedThisConnection)
         this.plugin.syncState.hasSyncedThisConnection = false;
+        // 新连接尚未完成真实配置轮：实时配置上行先推迟，等本轮配置同步成功
+        // New connection has not completed a real config round yet: defer live config uploads
+        this.plugin.syncState.configSyncedThisConnection = false;
         this.client.notifyStatusChange(true);
 
         this.sendClientInfo();
@@ -523,6 +650,7 @@ export class WebSocketManager {
           // Only adopt while this connection is unconfirmed; a background broadcast updates the
           // version notice but never rewrites an established mode (design §2.1 rule 9)
           if (!this.plugin.syncState.clientInfoConfirmed) {
+            this.syncRoundReportEnabled = data.data["syncRoundReport"] === true;
             this.confirmBaseline(data.data["syncBaselineVersion"]);
             dump(`[Baseline] ClientInfo confirmed version ${this.plugin.syncState.negotiatedSyncBaselineVersion}`);
             this.openBaselineGate();
@@ -530,6 +658,7 @@ export class WebSocketManager {
         } else if (!this.plugin.syncState.clientInfoConfirmed) {
           // 应答没有 data：视为老服务端，按 0 确认，立即进入兼容模式
           // Reply without data: treat as an old server, confirm 0 and enter compatibility mode
+          this.syncRoundReportEnabled = false;
           this.confirmBaseline(0);
           this.openBaselineGate();
         }
@@ -667,7 +796,8 @@ export class WebSocketManager {
       const queueAck = !data.context && this.plugin.retryQueue?.matchesAck(msgAction, typeof data.data?.path === "string" ? data.data.path : undefined);
       const outsideRound = !!queueAck || (!!this.plugin.syncState.activeSyncContext && idleSlot && isLocalAck);
       if (this.plugin.syncState.activeSyncContext) {
-        const isControlMsg = msgAction === WSAction.ClientReceiveAuth || msgAction === WSAction.ClientReceiveInfo;
+        const isControlMsg = msgAction === WSAction.ClientReceiveAuth || msgAction === WSAction.ClientReceiveInfo
+          || msgAction === WSAction.SyncRoundDone;
         // Older servers omit context on the UpdateMtime response to NoteModify.
         // Only admit a contextless response for a pending upload in this client.
         const isPendingMtimeAck = msgAction === WSAction.NoteSyncMtime && !data.context
@@ -678,7 +808,12 @@ export class WebSocketManager {
         const isPendingFileUploadAck = msgAction === WSAction.FileUploadAck && !data.context
           && typeof data.data?.path === 'string'
           && this.plugin.syncState.pendingFilePushPageIndex.has(data.data.path);
-        if (!isControlMsg && !outsideRound && !isPendingMtimeAck && !isPendingFileUploadAck && data.context !== this.plugin.syncState.activeSyncContext) {
+        // 旧端探测回包没有 context；本轮正在等它完成，不能延迟到轮次结束。
+        // A legacy probe reply has no context. Deferring it would stall the round awaiting it.
+        const isConfigProbeReply = typeof isNeedUploadProbeReply === "function"
+          && !data.context
+          && isNeedUploadProbeReply(this.plugin, msgAction, typeof data.data?.path === "string" ? data.data.path : undefined, data.context);
+        if (!isControlMsg && !outsideRound && !isPendingMtimeAck && !isPendingFileUploadAck && !isConfigProbeReply && data.context !== this.plugin.syncState.activeSyncContext) {
           this.enqueueDeferredMessage(msgAction, data);
           return;
         }
@@ -686,7 +821,8 @@ export class WebSocketManager {
 
       // 回放中的新实时消息排到队尾，控制消息仍立即处理。
       // Queue live arrivals behind the replay backlog; control messages remain immediate.
-      const isControlMsg = msgAction === WSAction.ClientReceiveAuth || msgAction === WSAction.ClientReceiveInfo;
+      const isControlMsg = msgAction === WSAction.ClientReceiveAuth || msgAction === WSAction.ClientReceiveInfo
+        || msgAction === WSAction.SyncRoundDone;
       if (!fromReplay && !isControlMsg && !(isLocalAck && idleSlot) && !msgAction.endsWith("Ack") && !this.plugin.syncState.activeSyncContext
         && (this.replayScheduled || this.deferredMessages.length > 0)) {
         this.enqueueDeferredMessage(msgAction, data);
@@ -705,6 +841,16 @@ export class WebSocketManager {
    * the pageIndex conversion, context merge, retransmission dedup and handler invocation.
    */
   private dispatchReceiveMessage(msgAction: string, data: StructuredMessageData, outsideRound = false) {
+    // 移动网络 pause_all：空闲时暂停可可靠拦截的实时数据推送（轮次内继续完成，ack/控制/在途分片不受影响）
+    // pause_all: while idle, pause reliably interceptable live data pushes. An active round continues,
+    // and ACKs/control messages/in-flight chunks stay untouched (stated as boundaries in the UI copy).
+    if (!this.plugin.syncState.activeSyncContext
+      && this.plugin.trafficPolicy?.shouldPauseSync?.()
+      && typeof isPausableInboundAction === "function"
+      && isPausableInboundAction(msgAction)) {
+      dump(`Inbound message paused by network traffic policy: ${msgAction}`);
+      return;
+    }
     const handler = receiveOperators.get(msgAction);
     if (!handler) return;
     // WSResponse 信封 pageIndex 转换（设计稿 §4.3，唯一转换点）：线上 1-based，
@@ -744,6 +890,13 @@ export class WebSocketManager {
           ? JSON.stringify([context, pageIndex, msgAction, path]) : null;
         if (detailKey && this.receivedFileDetails.has(detailKey)) return;
         if (detailKey) this.receivedFileDetails.add(detailKey);
+        // 性能统计：仅笔记/设置文本同步消息计下载耗时与正文字节，不改变处理语义
+        // Perf stats: only note/setting text sync messages record download time/content bytes; handler semantics unchanged
+        const perfDownload = msgAction === WSAction.NoteSyncModify || msgAction === WSAction.SettingSyncModify;
+        const downloadSpan = perfDownload ? syncDiagnostics.syncPerf?.start?.("download") : undefined;
+        const downloadBytes = downloadSpan
+          ? syncDiagnostics.textByteLength?.((payload as { content?: unknown } | null)?.content) ?? 0
+          : 0;
         const processing = Promise.resolve(handler(payload, this.plugin, outsideRound)).catch(error => {
           if (detailKey) this.receivedFileDetails.delete(detailKey);
           dump('Sync handler failed', msgAction, error);
@@ -752,6 +905,12 @@ export class WebSocketManager {
           syncDiagnostics.recordDiag?.("error", msgAction || "HandlerFailed",
             error instanceof Error ? error.message : String(error), path);
         });
+        if (downloadSpan) {
+          void processing.then(
+            () => downloadSpan.end?.(downloadBytes),
+            () => downloadSpan.end?.(0)
+          );
+        }
         this.client.notifyActivity();
         return processing;
   }
@@ -809,6 +968,7 @@ export class WebSocketManager {
     if (this.deferredOverflowed) {
       this.deferredOverflowed = false;
       this.plugin.syncState.hasSyncedThisConnection = false;
+      this.plugin.syncState.configSyncedThisConnection = false;
     }
     // 回放期间新一轮同步已开始：剩余消息留队，等该轮结束的下次触发
     // A new round started mid-replay: leave the rest queued for that round's next trigger
@@ -1042,7 +1202,19 @@ export class WebSocketManager {
     this.plugin.isFirstSync = true;
 
     // 检查是否有用户手动触发的待执行同步 / Check if user manually triggered a pending sync
-    const pendingType = this.plugin.syncState.pendingSyncType;
+    const pendingType = this.plugin.mirrorRescan && !this.plugin.settings.manualSyncEnabled
+      ? 'full' : this.plugin.syncState.pendingSyncType;
+    this.plugin.mirrorRescan = false;
+    this.plugin.syncState.pendingSyncType = null;
+    // 消费一个全量 pending：记录全量意图及其连接作用域（仅内存），供断线/停滞中止时在同作用域回写，
+    // 避免全量被静默降级为增量。完成/取消/切域会清除该意图。
+    // A consumed full pending is remembered (in-memory, with its scope) so an abort within the same
+    // scope can write it back instead of silently downgrading the full to an incremental.
+    if (pendingType === 'full') {
+      this.plugin.syncState.noteFullIntent?.(
+        RuntimeConfig?.scopeKey?.(this.plugin.settings.api ?? "", this.plugin.settings.apiToken ?? "", this.plugin.settings.vault ?? "") ?? "",
+      );
+    }
 
     if (this.plugin.settings.manualSyncEnabled) {
       // 如果用户手动触发了同步，即使 manualSyncEnabled 也执行一次

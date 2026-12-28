@@ -45,6 +45,9 @@ interface VaultScopedSyncState {
   pendingFilePushPageIndex?: Map<string, number>
   pendingConfigPushPageIndex?: Map<string, number>
   completedFileUploadSessions?: Set<string>
+  deferredConfigModifies?: Set<string>
+  configSyncedThisConnection?: boolean
+  configSyncParticipatedThisRound?: boolean
 }
 
 export interface VaultNameSettingsOwner {
@@ -144,6 +147,15 @@ export async function clearVaultScopedSyncState(plugin: VaultNameSettingsOwner):
   state?.pendingFilePushPageIndex?.clear()
   state?.pendingConfigPushPageIndex?.clear()
   state?.completedFileUploadSessions?.clear()
+  // 旧库推迟的实时配置修改与配置同步完成标志都属于旧库：切库必须清空/重置，
+  // 避免新库冷启动时被旧库标志放行或把旧库路径补发到新库
+  // Deferred config edits and the config-round completion flag belong to the old vault:
+  // clear/reset on switch so the new vault cannot be unlocked or receive old paths
+  state?.deferredConfigModifies?.clear()
+  if (state) {
+    state.configSyncedThisConnection = false
+    state.configSyncParticipatedThisRound = false
+  }
 
   // 旧库遗留的冲突/待对齐备份文件
   await plugin.clearVaultConflictBackups?.()

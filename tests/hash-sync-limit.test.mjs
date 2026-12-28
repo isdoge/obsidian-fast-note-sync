@@ -96,10 +96,14 @@ function mkPlugin(fileList, hashSyncLimit = 2) {
   const syncState = new SyncState();
   const cachedNotes = new Map();
   const sentActions = [];
+  // 记录每次 bulkSetFromScanned 的调用，用于断言扫描哈希只在轮次正常推进时提交
+  // Record every bulkSetFromScanned call so tests can assert when scan hashes are committed
+  const bulkCommits = [];
   const plugin = {
     meta,
     done,
     sentActions,
+    bulkCommits,
     syncState,
     settings: {
       syncEnabled: true,
@@ -165,9 +169,19 @@ function mkPlugin(fileList, hashSyncLimit = 2) {
       savePending: noop,
     },
     fileHashManager: {
+      // 缺失检测（offlineDeleteSyncEnabled=false 的增量分支）会枚举哈希表全路径；
+      // 原夹具没有这个方法，每轮 handleSync 都在扫描后以 TypeError 中止，从未走到发送阶段。
+      // 之前只靠扫描期提前提交的副作用才让"第二轮不截断"通过，掩盖了真实异常。
+      // Missing-file detection (incremental branch when offlineDeleteSyncEnabled=false) enumerates
+      // the whole hash table. The fixture used to lack this method, so every handleSync round
+      // aborted with a TypeError right after the scan and never reached the send phase; the
+      // "no truncation on the second round" assertion only passed via the early-commit side effect.
+      getAllPaths: () => [...cachedNotes.keys()],
       getPathHash: () => null,
+      getSyncedMtime: () => undefined,
       getValidHash: (p) => cachedNotes.get(p) ?? null,
       bulkSetFromScanned: (m) => {
+        bulkCommits.push([...m.keys()].sort());
         for (const [k, v] of m.entries()) cachedNotes.set(k, v.hash);
       },
     },
@@ -206,6 +220,14 @@ function mkPlugin(fileList, hashSyncLimit = 2) {
   ];
   const p = mkPlugin(files, 2);
   await op.handleSync(p, true);
+  // 夹具完整性：本轮必须真正走到发送阶段（之前 getAllPaths 缺桩会让每轮在扫描后以 TypeError 中止）
+  // Fixture integrity: the round must actually reach the send phase (a missing getAllPaths stub used to
+  // abort every round with a TypeError right after the scan)
+  assert.ok(p.sentActions.length > 0, 'round reaches the send phase instead of aborting after the scan');
+  // 截断轮也会提交已算出的 2 个哈希（无门禁路径，会话仍归属本轮）；第 3 篇未算出、不在提交内
+  // The truncated round still commits the 2 hashes it computed (gate-less path, session still owned);
+  // the third note was never hashed and is not part of the commit
+  assert.deepEqual(p.bulkCommits, [['a.md', 'b.md']], 'truncated round commits exactly the hashes it computed');
 
   const limitNotices = notices.filter(m => m.includes('ui.notice.hash_limit_exceeded'));
   assert.equal(limitNotices.length, 1, 'truncated scan must show one hash-limit notice');
@@ -227,8 +249,12 @@ function mkPlugin(fileList, hashSyncLimit = 2) {
   logs.length = 0;
   p.done.note = false;
   p.isSyncing = false;
+  p.bulkCommits.length = 0;
   await op.handleSync(p, true);
   assert.equal(notices.filter(m => m.includes('ui.notice.hash_limit_exceeded')).length, 0, 'no truncation on second round');
+  // 第二轮只新算 c.md：a/b 已命中缓存不再提交，提交恰好只含 c.md
+  // Only c.md is hashed on the second round: a/b hit the cache and are not committed again
+  assert.deepEqual(p.bulkCommits, [['c.md']], 'second round commits only the newly hashed note');
   p.syncState.pendingSyncEndTime.set('lastNoteSyncTime', 1200);
   p.done.note = true;
   op.settleSyncTimes(p);
@@ -245,6 +271,8 @@ function mkPlugin(fileList, hashSyncLimit = 2) {
   ];
   const p = mkPlugin(files, 1);
   await op.handleSync(p, true);
+  assert.ok(p.sentActions.length > 0, 'attachment round reaches the send phase');
+  assert.deepEqual(p.bulkCommits, [['img1.png']], 'truncated attachment round commits only the hashed attachment');
   const limitNotices = notices.filter(m => m.includes('ui.notice.hash_limit_exceeded'));
   assert.equal(limitNotices.length, 1, 'truncated attachment scan must show notice');
   p.syncState.pendingSyncEndTime.set('lastNoteSyncTime', 950);
@@ -264,10 +292,25 @@ function mkPlugin(fileList, hashSyncLimit = 2) {
   const p = mkPlugin(files, 0);
   await op.handleSync(p, true);
   assert.equal(notices.filter(m => m.includes('ui.notice.hash_limit_exceeded')).length, 0, 'limit 0 means unlimited: no notice');
+  assert.deepEqual(p.bulkCommits, [['x.md', 'y.md', 'z.md']], 'unlimited round commits all three hashed notes');
   p.syncState.pendingSyncEndTime.set('lastNoteSyncTime', 800);
   p.done.note = true;
   op.settleSyncTimes(p);
   assert.equal(p.meta.get('lastNoteSyncTime'), 800, 'limit 0 does not block lastNoteSyncTime');
+}
+
+// 1d. 扫描之后异常中止的轮次：零发送，且不得提交任何扫描哈希。
+//     修复前扫描期提前提交，异常轮次仍会把已算出的哈希写入缓存（这正是旧夹具隐藏的行为）。
+// 1d. A round that fails after the scan: nothing is sent and no scan hash may be committed.
+//     Before the fix the early scan-time commit let a failing round still write its hashes
+//     into the cache — exactly the behaviour the old fixture hid.
+{
+  const files = [new TFile('a.md', 'md'), new TFile('b.md', 'md')];
+  const p = mkPlugin(files, 2);
+  p.fileHashManager.getAllPaths = () => { throw new Error('injected post-scan failure'); };
+  await op.handleSync(p, true);
+  assert.equal(p.sentActions.length, 0, 'a round failing after the scan sends nothing');
+  assert.deepEqual(p.bulkCommits, [], 'a round failing after the scan commits no scan hashes');
 }
 
 // 2. 设置页与所有语言文案中的默认值必须与 DEFAULT_SETTINGS.hashSyncLimit (50000) 一致

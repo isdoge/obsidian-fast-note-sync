@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
+const types = {};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/lib/utils/cloud_preview_types.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+}).outputText, { exports: types });
 const module = { exports: {} };
 const code = ts.transpileModule(fs.readFileSync('src/lib/storage/file_cloud_preview.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
@@ -9,7 +13,7 @@ const code = ts.transpileModule(fs.readFileSync('src/lib/storage/file_cloud_prev
 vm.runInNewContext(code, { module, exports: module.exports, console, URLSearchParams,
   createEl: () => ({}),
   require: id => id === '@codemirror/view' ? { ViewPlugin: { fromClass: cls => cls } } : id.includes('helpers') ? { hashContent: p => `hash:${p}` }
-    : id.includes('types') ? { CLIENT_TYPE: 'test' } : {} });
+    : id.endsWith('/cloud_preview_types') ? types : id.includes('types') ? { CLIENT_TYPE: 'test' } : {} });
 const preview = Object.create(module.exports.FileCloudPreview.prototype);
 const settings = { cloudPreviewEnabled: true, api: 'https://example.invalid', apiToken: 'test', vault: 'test', cloudPreviewTypeRestricted: true };
 preview.plugin = { settings, app: { vault: { getConfig: () => '_attachments' } } };

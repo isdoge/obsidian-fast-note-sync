@@ -38,7 +38,7 @@ function formatErrorCodeMessage(code: number): string {
 
 
 export type LogType = 'send' | 'receive' | 'info' | 'error';
-export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled';
+export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled' | 'failed';
 
 export type LogCategory = 'note' | 'attachment' | 'config' | 'folder' | 'summary' | 'other';
 
@@ -278,6 +278,11 @@ export class SyncLogManager {
         return this.unreadFailedCount;
     }
 
+    /** 当前保留的失败记录总数（区别于未读数），供同步健康中心展示。 */
+    public getFailedCount(): number {
+        return this.failedCount;
+    }
+
     public markFailedSeen(): void {
         if (this.unreadFailedCount === 0) return;
         this.unreadFailedCount = 0;
@@ -307,6 +312,21 @@ export class SyncLogManager {
         const value = this.pendingOnlyFailedFilter;
         this.pendingOnlyFailedFilter = false;
         return value;
+    }
+
+    public replaceLogPath(oldPath: string, newPath: string): boolean {
+        if (!oldPath || !newPath || oldPath === newPath) return false;
+        let changed = false;
+        for (const [id, log] of this.logs.entries()) {
+            if (log.path === oldPath) {
+                this.logs.set(id, { ...log, path: newPath });
+                changed = true;
+            }
+        }
+        if (changed) {
+            this.notify();
+        }
+        return changed;
     }
 
     public addLog(type: LogType, action: string, message?: string, status: LogStatus = 'success', path?: string, vault?: string, opts?: { skipPersist?: boolean }) {

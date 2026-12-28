@@ -536,15 +536,11 @@ export class LocalStorageManager {
         }
     }
 
-    /**
-    * 获取需要同步的键列表
-    */
+    private readonly pdfHistoryKey = "pdfjs.history";
+
+    /** 获取需要同步的键列表 */
     getKeys(): string[] {
-        const keys: string[] = [];
-        if (this.plugin.settings.pdfSyncEnabled) {
-            keys.push("pdfjs.history");
-        }
-        return keys;
+        return this.plugin.settings.pdfSyncEnabled ? [this.pdfHistoryKey] : [];
     }
 
     /**
@@ -584,6 +580,30 @@ export class LocalStorageManager {
      */
     setItemValue(key: string, value: string): void {
         this.write(key, value);
+    }
+
+    /**
+     * 只读枚举同步项的虚拟配置：不补写 mtime/hash，也不持久化状态。
+     * 供确认门禁等只读场景使用；缺失的 mtime 保持 0，避免读取改变后续同步语义。
+     */
+    async peekStorageConfigs(): Promise<{ path: string; pathHash: string; contentHash: string; mtime: number; ctime: number; size: number; isLocalStorage: boolean }[]> {
+        const configs = [];
+        for (const key of this.getKeys()) {
+            const value = this.getItemValue(key);
+            if (value === null) continue;
+            const contentHash = hashContent(value);
+            const mtime = this.lastMtimes.get(key) ?? 0;
+            configs.push({
+                path: this.keyToPath(key),
+                pathHash: hashContent(this.keyToPath(key)),
+                contentHash,
+                mtime,
+                ctime: mtime,
+                size: value.length,
+                isLocalStorage: true,
+            });
+        }
+        return configs;
     }
 
     /**
@@ -649,7 +669,8 @@ export class LocalStorageManager {
      */
     async handleReceivedUpdate(path: string, content: string): Promise<boolean> {
         const key = this.pathToKey(path);
-        if (key) {
+        // 同步开关限制自动收发，已打开的历史冲突仍可由用户明确合并。
+        if (key === this.pdfHistoryKey) {
             dump(`[LocalStorageManager] Received remote update for key: ${key}`);
             const contentHash = hashContent(content);
             this.setItemValue(key, content);

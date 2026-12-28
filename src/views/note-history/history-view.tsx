@@ -2,6 +2,7 @@
 import * as React from "react";
 
 import { NoteHistoryItem, HttpApiService, NoteHistoryDetail as NoteHistoryDetailData } from "../../lib/api/http_api_service";
+import { HistoryCompare, readCurrentVersionContent, readHistoryVersionContent } from "./history-compare";
 import { HistoryDetail } from "./history-detail";
 import { LucideIcon } from "./lucide-icon";
 import type FastSync from "../../main";
@@ -13,9 +14,10 @@ import { ConfirmModal } from "../confirm-modal";
 interface HistoryViewProps {
     plugin: FastSync;
     filePath: string;
+    mode?: "note" | "setting";
 }
 
-export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) => {
+export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, mode = "note" }) => {
     const [historyList, setHistoryList] = React.useState<NoteHistoryItem[]>([]);
     const [selectedHistory, setSelectedHistory] = React.useState<NoteHistoryDetailData | null>(null);
     const [loading, setLoading] = React.useState(true);
@@ -24,10 +26,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
     const [showOriginal, setShowOriginal] = React.useState(false);
     const [page, setPage] = React.useState(1);
     const [totalRows, setTotalRows] = React.useState(0);
+    const [base, setBase] = React.useState<NoteHistoryItem | null>(null);
+    const [comparing, setComparing] = React.useState(false);
     const pageSize = 5;
     const service = React.useMemo(() => new HttpApiService(plugin), [plugin]);
 
     React.useEffect(() => {
+        setBase(null);
         void loadHistory(1);
     }, [filePath]);
 
@@ -38,7 +43,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
         try {
             setLoading(true);
             setError(null);
-            const data = await service.getNoteHistoryList(filePath, targetPage, pageSize);
+            const data = mode === "setting"
+                ? await service.getSettingHistoryList(filePath, targetPage, pageSize)
+                : await service.getNoteHistoryList(filePath, targetPage, pageSize);
             setHistoryList(data?.list || []);
             setTotalRows(data?.totalRows || 0);
             setPage(targetPage);
@@ -53,12 +60,47 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
 
     const totalPages = Math.ceil(totalRows / pageSize) || 1;
 
+    const detailFor = (id: number) => mode === "setting"
+        ? service.getSettingHistoryDetail(id)
+        : service.getNoteHistoryDetail(id);
+
     const handleView = async (id: number) => {
         try {
-            const detail = await service.getNoteHistoryDetail(id);
+            const detail = await detailFor(id);
             setSelectedHistory(detail);
         } catch (e) {
             dumpError(e);
+        }
+    };
+
+    const handleCompare = async (other?: NoteHistoryItem) => {
+        if (!base || comparing) return;
+        setComparing(true);
+        try {
+            // 历史详情以差异形式保存，对比前需还原出该版本修改后的内容（与批量恢复预览一致）。
+            // History detail is stored as diffs; reconstruct each version's own content before comparing.
+            const [first, second] = await Promise.all([
+                readHistoryVersionContent(() => detailFor(base.id)),
+                other
+                    ? readHistoryVersionContent(() => detailFor(other.id))
+                    : readCurrentVersionContent(plugin, filePath, mode),
+            ]);
+            if (typeof first !== "string" || typeof second !== "string") {
+                throw new Error("history content unavailable");
+            }
+            new HistoryCompare(
+                plugin.app,
+                filePath,
+                `v${base.version}`,
+                other ? `v${other.version}` : $("ui.history.current"),
+                first,
+                second,
+            ).open();
+        } catch (e) {
+            dumpError("compare history error:", e);
+            showSyncNotice($("ui.history.load_failed"), 4000);
+        } finally {
+            setComparing(false);
         }
     };
 
@@ -67,7 +109,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
             void (async () => {
                 try {
                     setLoading(true);
-                    const success = await service.restoreNoteVersion(id);
+                    const success = mode === "setting"
+                        ? await service.restoreSettingVersion(id)
+                        : await service.restoreNoteVersion(id);
                     if (success) {
                         showSyncNotice($("ui.history.restore_success"));
                         void loadHistory(page);
@@ -93,6 +137,22 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
 
     return (
         <div className={`note-history-view ${selectedHistory ? "has-selection" : "no-selection"}`}>
+            {base && (
+                <div className="fns-compare-tools">
+                    <div className="fns-compare-tools-info">
+                        <strong className="fns-compare-badge">v{base.version}</strong>
+                        <span className="fns-compare-hint">{$("ui.history.choose")}</span>
+                    </div>
+                    <div className="fns-compare-tools-actions">
+                        <button className="fns-compare-current-btn" disabled={comparing} onClick={() => { void handleCompare(); }}>
+                            {$("ui.history.current")}
+                        </button>
+                        <button className="fns-compare-cancel-btn" disabled={comparing} onClick={() => setBase(null)}>
+                            {$("ui.button.cancel")}
+                        </button>
+                    </div>
+                </div>
+            )}
             <div className="history-list-section">
                 <div className="history-table-container">
                     <table className="history-table">
@@ -145,6 +205,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath }) =>
                                                 <button className="view-btn" onClick={() => { void handleView(item.id); }}>
                                                     <LucideIcon icon="eye" size={14} />
                                                     {$("ui.history.view")}
+                                                </button>
+                                                <button
+                                                    className="view-btn"
+                                                    disabled={comparing || base?.id === item.id}
+                                                    onClick={() => { if (base) { void handleCompare(item); } else { setBase(item); } }}
+                                                >
+                                                    <LucideIcon icon="git-compare" size={14} />
+                                                    {$("ui.history.compare")}
                                                 </button>
                                                 <button className="restore-btn" onClick={() => { void handleRestore(item.id); }}>
                                                     <LucideIcon icon="rotate-ccw" size={14} />

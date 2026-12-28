@@ -85,6 +85,10 @@ const requireStub = id => {
       return new Proxy({ BINARY_PREFIX_FILE_SYNC: "fs" }, { get: (target, name) => target[name] ?? noop });
     case "./operator_note":
       return { clearEmptyNoteProbes: noop, releaseEmptyNoteProbe: noop };
+    case "./operator_config":
+      return { clearNeedUploadProbes: noop };
+    case "./runtime_config":
+      return { RuntimeConfig: { scopeKey: (a, b, c) => JSON.stringify([a, b, c]) } };
     case "./operator":
       return new Proxy({}, { get: () => noop });
     case "./websocket_action":
@@ -95,6 +99,7 @@ const requireStub = id => {
       if (id.includes("baseline_scope")) return { buildBaselineFields: (plugin, kind, path) => { if (kind === "folder" || !plugin) return {}; const m = kind === "setting" ? plugin.configHashManager : plugin.fileHashManager; const b = m && typeof m.getPathHash === "function" ? m.getPathHash(path) : null; return b !== null && b !== undefined ? { baseHash: b } : { baseHashMissing: true }; }, buildDeleteBaselineFields: () => ({}), baselineFieldsFromDeleteRecord: () => ({}), computeRemoteScope: () => "scope", parseScopedState: () => ({ state: { scope: "scope", revisions: {}, pendingDeletes: {} }, scopeChanged: false }), serializeScopedState: (state) => JSON.stringify(state) };
     if (id.includes("conflict_store")) return { storeSyncConflict: async () => false, normalizeConflict: () => null, conflictKindToSyncType: () => "note", conflictReasonLabel: () => "", conflictKindLabel: () => "" };
     if (id === "../utils/sync_diagnostics") return { recordDiagBufferOnly: (...args) => diagBuffer.push(args) };
+    if (id === "../network/traffic_policy") return {};
     throw new Error(`Unexpected require: ${id}`);
   }
 };
@@ -280,6 +285,7 @@ function assertSingleFallback(plugin, manager, client, noticeStart, logStart) {
     TextEncoder,
     TextDecoder,
     JSON,
+    window: { setTimeout: () => 1, clearTimeout: noop },
     require: id => {
       if (id === "obsidian") return { moment: () => ({ format: () => "" }) };
       if (id.includes("helpers")) return { dump: noop, dumpError: noop, isWsUrl: () => true, showSyncNotice: noop };

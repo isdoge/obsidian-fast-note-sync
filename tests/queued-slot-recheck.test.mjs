@@ -14,6 +14,7 @@ const helpers = new Proxy({
   isPathExcluded: () => false,
   isLargeBinarySyncRisk: () => false,
   hashFileAsync: async () => state.hash,
+  hashFileWithSizeAsync: async () => ({ hash: state.hash, size: 10 }),
   hashContent: p => `ph:${p}`,
   getSafeCtime: s => s.ctime,
   logMemorySnapshot: noop,
@@ -23,7 +24,7 @@ class TFile { constructor(p) { this.path = p; this.stat = { size: 10, mtime: 200
 function load(file, extra = {}) {
   const module = { exports: {} };
   const code = ts.transpileModule(fs.readFileSync(file, "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
-  vm.runInNewContext(code, { module, exports: module.exports, console, Map, Set, JSON, Promise, Object, Array, Date, Math, TextEncoder, Uint8Array, ArrayBuffer, DataView,
+  vm.runInNewContext(code, { module, exports: module.exports, console, Map, Set, JSON, Promise, Object, Array, Date, Math, AbortController, TextEncoder, Uint8Array, ArrayBuffer, DataView,
     window: { setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: h => { cleared.push(h); } },
     require: id => id === "obsidian" ? { TFile, normalizePath: p => p, Platform: { isMobile: false } }
       : id.includes("helpers") ? helpers

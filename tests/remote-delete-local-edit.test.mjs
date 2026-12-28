@@ -18,6 +18,7 @@ const helpers = new Proxy({
   hashContent: s => `p${s.length}`,
   hashContentAsync: async s => s,
   hashFileAsync: async () => "edited",
+  hashFileWithSizeAsync: async () => ({ hash: "edited", size: 1 }),
 }, { get: (target, name) => target[name] ?? (() => undefined) });
 function load(name) {
   const source = fs.readFileSync(path.join(root, `src/lib/sync/${name}.ts`), "utf8");

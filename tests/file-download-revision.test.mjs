@@ -31,6 +31,7 @@ class TFile {
   }
 }
 
+const notices = [];
 const helpers = {
   dump: noop,
   dumpError: noop,
@@ -44,6 +45,7 @@ const helpers = {
   hashContent: (s) => `h${s.length}`,
   hashFileAsync: async () => "0",
   sleep: async () => undefined,
+  showSyncNotice: (msg) => notices.push(msg),
 };
 
 const moduleObj = { exports: {} };
@@ -61,6 +63,7 @@ vm.runInNewContext(transpiled, {
     if (id === "obsidian") return { TFile, normalizePath: (p) => p, Platform: { isMobile: true } };
     if (id === "../utils/helpers") return helpers;
     if (id.includes("sync_log_manager")) return { SyncLogManager: { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop }) } };
+    if (id.includes("i18n")) return { $: (key) => key };
     if (id.includes("remote_path_guard")) return { blockAliasedRemoteMutation: () => false };
     if (id.includes("remote_delete_guard")) return { firstKeepWithoutBaseline: () => false };
     if (id.includes("sync_state")) return { advanceLiveSyncTime: noop };
@@ -74,22 +77,27 @@ const ops = moduleObj.exports;
 
 const PATH = "att/photo.png";
 
-function fixture() {
+function fixture(overrides = {}) {
   const file = new TFile(PATH);
   const confirmed = [];
   const plain = [];
   const completed = [];
+  const kept = new Set();
+  const sent = [];
+  let localExists = true;
   const plugin = {
     settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v" },
     app: {
       vault: {
-        getFileByPath: (p) => (p === PATH ? file : null),
+        getFileByPath: (p) => (p === PATH && localExists ? file : null),
+        getAbstractFileByPath: (p) => (p === PATH && localExists ? file : null),
         getFolderByPath: () => ({}),
         createFolder: async () => undefined,
         modifyBinary: async (f, bytes, options) => {
           Object.assign(f.stat, options, { size: bytes.byteLength });
         },
-        createBinary: async () => undefined,
+        createBinary: async () => { localExists = true; },
+        adapter: { exists: async () => false, mkdir: async () => undefined, rmdir: async () => undefined },
       },
     },
     lockManager: { withLock: async (_path, fn) => fn() },
@@ -97,11 +105,19 @@ function fixture() {
     pendingUploadHashes: new Map(),
     pendingDeleteFilePaths: new Set(),
     concurrencyLimiter: { waitForSlot: async () => true, releaseSlot: noop },
-    websocket: { SendMessage: async () => undefined },
+    websocket: { SendMessage: async (...args) => { sent.push(args); } },
     fileDownloadSessions: new Map(),
     lastSyncMtime: new Map(),
     fileHashManager: {
       getPathHash: () => null,
+      getConfirmedBaseline: () => plugin.keepBaseline ? { hash: "old", revision: "rev-fsu" } : null,
+      keepReadonlyMissing: (path, revision) => {
+        if (!plugin.keepBaseline || (revision !== undefined && revision !== "rev-fsu")) return false;
+        kept.add(path);
+        return true;
+      },
+      clearReadonlyMissing: (path) => kept.delete(path),
+      isReadonlyMissing: (path) => kept.has(path),
       setConfirmedBaseline: (...args) => confirmed.push(args),
       setFileHash: (...args) => plain.push(args),
     },
@@ -114,8 +130,11 @@ function fixture() {
     isSyncing: false,
     totalFilesToDownload: 0,
     totalChunksToDownload: 0,
+    keepBaseline: false,
+    syncRoundReadonly: false,
+    ...overrides,
   };
-  return { file, plugin, confirmed, plain, completed };
+  return { file, plugin, confirmed, plain, completed, kept, sent, setLocalExists: (value) => { localExists = value; } };
 }
 
 const updateMessage = (overrides = {}) => ({
@@ -183,6 +202,104 @@ async function download(plugin, update, ready) {
   assert.equal(session.revision, undefined, "no revision from either message");
   assert.equal(f.confirmed.length, 0, "no confirmed baseline without a token");
   assert.deepEqual(f.plain, [[PATH, "hash-a", 1700000000000, 1]], "legacy behavior: plain hash is still recorded");
+}
+
+// 4. Read-only defaults restore missing attachments. Opt-in skips only confirmed missing paths.
+{
+  const f = fixture({ settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v", readonlySyncEnabled: true }, keepBaseline: true });
+  f.setLocalExists(false);
+  await ops.receiveFileSyncUpdate(updateMessage(), f.plugin);
+  assert.ok(f.plugin.fileDownloadSessions.has(`temp_${PATH}`), "default read-only still restores");
+  assert.equal(f.kept.size, 0);
+
+  const opted = fixture({ settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v", readonlySyncEnabled: true, readonlyKeepMissingAttachmentsEnabled: true }, keepBaseline: true });
+  opted.setLocalExists(false);
+  await ops.receiveFileSyncUpdate(updateMessage(), opted.plugin);
+  assert.equal(opted.sent.length, 0, "confirmed missing attachment is not downloaded");
+  assert.deepEqual(opted.completed, [["file", 1]]);
+  assert.ok(opted.kept.has(PATH));
+
+  const first = fixture({ settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v", readonlySyncEnabled: true, readonlyKeepMissingAttachmentsEnabled: true } });
+  first.setLocalExists(false);
+  await ops.receiveFileSyncUpdate(updateMessage(), first.plugin);
+  assert.ok(first.plugin.fileDownloadSessions.has(`temp_${PATH}`), "first download without a baseline is never skipped");
+  assert.equal(first.kept.size, 0);
+
+  const present = fixture({ settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v", readonlySyncEnabled: true, readonlyKeepMissingAttachmentsEnabled: true }, keepBaseline: true });
+  await ops.receiveFileSyncUpdate(updateMessage(), present.plugin);
+  assert.ok(present.plugin.fileDownloadSessions.has(`temp_${PATH}`), "an existing local file is not treated as missing");
+
+  const changed = fixture({ settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v", readonlySyncEnabled: true, readonlyKeepMissingAttachmentsEnabled: true }, keepBaseline: true });
+  changed.setLocalExists(false);
+  await ops.receiveFileSyncUpdate(updateMessage({ revision: "rev-new" }), changed.plugin);
+  assert.ok(changed.plugin.fileDownloadSessions.has(`temp_${PATH}`), "a changed remote revision is restored, not frozen to an old baseline");
+}
+
+// 5. A queued download re-checks the live option. Turning it on while queued stops the download;
+//    turning it off and receiving the normal chunk restores the file and clears the keep marker.
+{
+  let release;
+  const f = fixture({
+    settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v", readonlySyncEnabled: true, readonlyKeepMissingAttachmentsEnabled: false },
+    keepBaseline: true,
+    concurrencyLimiter: { waitForSlot: () => new Promise(resolve => { release = resolve; }), releaseSlot: noop },
+  });
+  f.setLocalExists(false);
+  const pending = ops.receiveFileSyncUpdate(updateMessage(), f.plugin);
+  while (!release) await Promise.resolve();
+  f.plugin.settings.readonlyKeepMissingAttachmentsEnabled = true;
+  release(true);
+  await pending;
+  assert.equal(f.sent.length, 0, "enabling the option while queued stops the download");
+  assert.ok(f.kept.has(PATH));
+  assert.deepEqual(f.completed, [["file", 1]]);
+
+  f.plugin.settings.readonlyKeepMissingAttachmentsEnabled = false;
+  f.plugin.concurrencyLimiter.waitForSlot = async () => true;
+  await ops.receiveFileSyncUpdate(updateMessage(), f.plugin);
+  assert.ok(f.plugin.fileDownloadSessions.has(`temp_${PATH}`), "turning the option off allows restoration");
+  await ops.receiveFileSyncChunkDownload(readyMessage(), f.plugin);
+  const session = f.plugin.fileDownloadSessions.get("session-1");
+  assert.ok(session, "the restored path uses the normal chunk session lifecycle");
+  session.chunks = new Map([[0, Uint8Array.from([7]).buffer]]);
+  delete session.tempDir;
+  await ops.testComplete(session, f.plugin);
+  assert.equal(f.kept.has(PATH), false, "successful restoration clears the keep marker");
+  assert.equal(f.sent.some(([action]) => action === "FileDelete"), false, "restoration never sends a deletion");
+}
+
+// 6. Keep-notice dedup: a newly kept path notifies once per round; an already kept marker does not
+//    notify again even after the round flag is reset, and an already-notified round suppresses it.
+{
+  const settings = { syncEnabled: true, cloudPreviewEnabled: false, vault: "v", readonlySyncEnabled: true, readonlyKeepMissingAttachmentsEnabled: true };
+  const f = fixture({ settings, keepBaseline: true });
+  f.setLocalExists(false);
+  notices.length = 0;
+  await ops.receiveFileSyncUpdate(updateMessage(), f.plugin);
+  assert.ok(f.kept.has(PATH));
+  assert.deepEqual(notices, ["ui.notice.readonly_missing_kept"], "first keep notifies once");
+  assert.equal(f.plugin.readonlyMissingNoticeShown, true);
+
+  // Same round, same path repeated: no second notice.
+  await ops.receiveFileSyncUpdate(updateMessage(), f.plugin);
+  assert.equal(notices.length, 1, "repeated push in the same round does not re-notify");
+  assert.deepEqual(f.completed, [["file", 1], ["file", 1]]);
+
+  // Next round: operator resets the flag, but the path is already marked kept.
+  f.plugin.readonlyMissingNoticeShown = false;
+  await ops.receiveFileSyncUpdate(updateMessage(), f.plugin);
+  assert.equal(notices.length, 1, "already marked keep does not notify again on a new round");
+  assert.equal(f.plugin.readonlyMissingNoticeShown, false);
+
+  // A round that already showed the notice (e.g. during scan) suppresses the file-phase notice.
+  const notified = fixture({ settings, keepBaseline: true });
+  notified.setLocalExists(false);
+  notified.plugin.readonlyMissingNoticeShown = true;
+  notices.length = 0;
+  await ops.receiveFileSyncUpdate(updateMessage(), notified.plugin);
+  assert.ok(notified.kept.has(PATH));
+  assert.equal(notices.length, 0, "scan notice flag suppresses duplicate file notice");
+  assert.deepEqual(notified.completed, [["file", 1]]);
 }
 
 console.log("file download revision tests passed");

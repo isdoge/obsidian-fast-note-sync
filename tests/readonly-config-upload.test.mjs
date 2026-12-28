@@ -31,6 +31,8 @@ for (const readonly of [false, true]) {
     pendingConfigModifies: new Map(), syncState: { pendingConfigPushPageIndex: new Map() },
     concurrencyLimiter: { waitForSlot: async () => true },
     websocket: { SendMessage: async action => sent.push(action) },
+    // 可信基线：本测试只验证"非只读端响应上传请求"，不是"无哈希管理器时盲传"（后者已失败关闭）
+    configHashManager: { isReady: () => true, getPathHash: () => "h:base", getVerifiedPathHash: () => "h:base", setFileHash() {} },
     configSyncTasks: { failed: 0 }, recordSyncCompleted: (...a) => completed.push(a),
   };
   await receiveConfigUpload({ path: ".obsidian/app.json", pageIndex: 4 }, plugin);

@@ -160,6 +160,7 @@ const configOps = loadModule("src/lib/sync/operator_config.ts", (id) => {
   if (id === "../../i18n/lang") return { $: (k) => k };
   if (id === "../../main") return {};
   if (id === "../utils/sync_diagnostics") return {};
+  if (id === "./conflict_store") return store;
   throw new Error(`Unexpected require in operator_config: ${id}`);
 });
 

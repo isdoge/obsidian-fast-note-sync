@@ -163,7 +163,7 @@ const scenarios = [
       },
       localStorageManager: { syncPathPrefix: "__ls__/", savePending: noop },
       pendingConfigModifies: new Map(), pendingConfigDeleteAcks: new Set(),
-      configHashManager: { getPathHash: () => null }, lastSyncMtime: new Map(),
+      configHashManager: { getPathHash: () => "h:base", getVerifiedPathHash: () => "h:base" }, lastSyncMtime: new Map(),
       syncState: { pendingConfigPushPageIndex: new Map(), conflictedPaths: new Set() },
       addIgnoredConfigFile: noop, removeIgnoredConfigFile: noop,
       concurrencyLimiter: { waitForSlot: async () => true },

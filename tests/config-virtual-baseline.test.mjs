@@ -66,6 +66,11 @@ const operatorConfig = loadModule("src/lib/sync/operator_config.ts", (id) => {
   };
   if (id === "../../main") return {};
   if (id === "../utils/sync_diagnostics") return {};
+  if (id === "./conflict_store") return {
+    storeSyncConflict: async () => false,
+    CONFLICT_REASON_NO_BASELINE: "no_baseline",
+    CONFLICT_REASON_BOTH_MODIFIED: "both_modified",
+  };
   throw new Error(`Unexpected require in operator_config: ${id}`);
 });
 
@@ -80,6 +85,7 @@ const operatorConfig = loadModule("src/lib/sync/operator_config.ts", (id) => {
   };
   const manager = new LocalStorageManager(plugin);
   manager.read = (key) => (key === "pdfjs.history" ? "confirmed" : null);
+  assert.equal(await manager.handleReceivedUpdate('_localStorage/fns-hash-schema', 'foreign'), false);
   const configs = await manager.getStorageConfigs();
   const entry = configs.find((c) => c.path === "_localStorage/pdfjs.history");
   assert.ok(entry, "the virtual config is listed");
@@ -111,7 +117,7 @@ const operatorConfig = loadModule("src/lib/sync/operator_config.ts", (id) => {
     concurrencyLimiter: { waitForSlot: async () => true },
     websocket: { SendMessage: async (action, data) => { sent.push([action, data]); } },
     configSyncTasks: { failed: 0 }, recordSyncCompleted: (t, p) => completed.push([t, p]),
-    configHashManager: { isReady: () => true, getPathHash: () => null, setFileHash: noop },
+    configHashManager: { isReady: () => true, getPathHash: (p) => (p === "_localStorage/pdfjs.history" ? "h:base" : null), getVerifiedPathHash: (p) => (p === "_localStorage/pdfjs.history" ? "h:base" : null), setFileHash: noop },
     lastSyncMtime: new Map(), configManager: null,
     ignoredConfigFiles: new Set(), addIgnoredConfigFile(p) { this.ignoredConfigFiles.add(p); }, removeIgnoredConfigFile(p) { this.ignoredConfigFiles.delete(p); },
     advanced,

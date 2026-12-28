@@ -22,7 +22,7 @@ function load(file, extra = {}) {
   const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
   }).outputText;
-  vm.runInNewContext(code, { module, exports: module.exports, console, Map, Set, JSON, TextEncoder, Uint8Array, ArrayBuffer, DataView,
+  vm.runInNewContext(code, { module, exports: module.exports, console, Map, Set, JSON, AbortController, TextEncoder, Uint8Array, ArrayBuffer, DataView,
     window: { setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: noop },
     require: id => id === 'obsidian' ? { moment: Object.assign(() => ({ format: () => '' }), { locale: () => 'zh-cn' }), Platform: {}, normalizePath: x => x }
       : id.includes('helpers') ? helpers

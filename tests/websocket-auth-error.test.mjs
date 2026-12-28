@@ -40,8 +40,12 @@ const requireStub = (id) => {
       };
     case "./operator_note":
       return { clearEmptyNoteProbes: () => undefined, releaseEmptyNoteProbe: () => undefined };
+    case "./operator_config":
+      return { clearNeedUploadProbes: () => undefined };
     case "../../pb/protobuf_mapper":
       return { enSendDTOToProtobuf: () => undefined, deReceivePacket: () => undefined };
+    case "./runtime_config":
+      return { RuntimeConfig: { scopeKey: (a, b, c) => JSON.stringify([a, b, c]) } };
     case "./operator":
       return {
         receiveOperators: {},
@@ -63,6 +67,7 @@ const requireStub = (id) => {
       if (id.includes("baseline_scope")) return { buildBaselineFields: (plugin, kind, path) => { if (kind === "folder" || !plugin) return {}; const m = kind === "setting" ? plugin.configHashManager : plugin.fileHashManager; const b = m && typeof m.getPathHash === "function" ? m.getPathHash(path) : null; return b !== null && b !== undefined ? { baseHash: b } : { baseHashMissing: true }; }, buildDeleteBaselineFields: () => ({}), baselineFieldsFromDeleteRecord: () => ({}), computeRemoteScope: () => "scope", parseScopedState: () => ({ state: { scope: "scope", revisions: {}, pendingDeletes: {} }, scopeChanged: false }), serializeScopedState: (state) => JSON.stringify(state) };
     if (id.includes("conflict_store")) return { storeSyncConflict: async () => false, normalizeConflict: () => null, conflictKindToSyncType: () => "note", conflictReasonLabel: () => "", conflictKindLabel: () => "" };
     if (id === "../utils/sync_diagnostics") return {};
+    if (id === "../network/traffic_policy") return {};
     throw new Error(`Unexpected require: ${id}`);
   }
 };

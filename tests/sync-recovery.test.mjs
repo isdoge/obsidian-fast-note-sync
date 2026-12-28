@@ -187,7 +187,7 @@ console.log('PASS: queue recovery, mtime ACK release/page attribution/context ro
   const fileOps = load('src/lib/sync/operator_file.ts', {
     '../api/http_api_service': { HttpApiService: class { async getFileInfo() { return { contentHash: 'hash' }; } } }
   }, {
-    TextEncoder, window: { setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
+    AbortController, TextEncoder, window: { setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
       clearTimeout: id => timers.delete(id) }
   });
   const file = Object.assign(new MockFile(), { path: 'file.png', stat: { size: 3, mtime: 2, ctime: 1 } });
@@ -248,7 +248,7 @@ console.log('PASS: queue recovery, mtime ACK release/page attribution/context ro
   const fileOps = load('src/lib/sync/operator_file.ts', {
     '../api/http_api_service': { HttpApiService: class { async getFileInfo() { return { contentHash: 'hash' }; } } }
   }, {
-    TextEncoder, window: { setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
+    AbortController, TextEncoder, window: { setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
       clearTimeout: id => timers.delete(id) }
   });
   const file = Object.assign(new MockFile(), { path: 'deleted.png', stat: { size: 3, mtime: 2, ctime: 1 } });

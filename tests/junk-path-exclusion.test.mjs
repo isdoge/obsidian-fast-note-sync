@@ -113,6 +113,43 @@ function makePlugin(overrides = {}) {
   };
 }
 
+// 冷启动时尚未注册镜像，显式白名单也不能同步本机状态。
+const privateDir = '.custom/plugins/fast-note-sync';
+const self = { ...makePlugin({ syncExcludeWhitelist: '.custom/' }),
+  manifest: { id: 'fast-note-sync' }, app: { vault: { configDir: '.custom' } } };
+for (const name of [...Array.from({ length: 64 }, (_, i) => `hash-part-${i}.json`),
+  'fileBaselineState.json', 'folderBaselineState.json', 'configBaselineState.json']) {
+  assert.equal(helpers.configIsPathExcluded(`${privateDir}/${name}`, self), true, name);
+  assert.equal(helpers.configIsPathExcluded(`.custom/plugins/other/${name}`, self), false, name);
+}
+
+for (const name of ['download-center/a.part', 'history-restore-backups/vault/backup.md']) {
+  assert.equal(isPathExcluded(`${privateDir}/${name}`, self), true, name);
+  assert.equal(helpers.configIsPathExcluded(`${privateDir}/${name}`, self), true, name);
+}
+const configOps = loadModule('src/lib/sync/operator_config.ts', id =>
+  id === 'obsidian' ? { normalizePath: p => p } : id.includes('helpers') ? helpers : {});
+const scanned = await configOps.configAllPaths(['.custom'], {
+  ...self, app: { vault: { configDir: '.custom', adapter: {
+    exists: async path => ['.custom/plugins', privateDir].includes(path),
+    list: async path => ({
+      folders: path === '.custom/plugins' ? [privateDir] : [],
+      files: path === privateDir ? ['data.json', 'hash-part-0.json', 'fileBaselineState.json'].map(n => `${privateDir}/${n}`) : [],
+    }),
+  } } },
+});
+assert.deepEqual([...scanned], [`${privateDir}/data.json`]);
+let settled = 0;
+const privatePath = `${privateDir}/hash-part-17.json`;
+const device = { ...self, settings: { ...self.settings, configSyncEnabled: true },
+  localStorageManager: { syncPathPrefix: '_localStorage/', getKeys: () => ['pdfjs.history'] }, recordSyncCompleted: () => settled++ };
+assert.equal(helpers.configIsPathExcluded('_localStorage/fns-hash-schema', device), true);
+assert.equal(helpers.configIsPathExcluded('_localStorage/pdfjs.history', device), false);
+for (const handler of ['receiveConfigSyncModify', 'receiveConfigSyncMtime', 'receiveConfigSyncDelete', 'receiveConfigUpload']) {
+  await configOps[handler]({ path: privatePath, content: 'other device' }, device);
+}
+assert.equal(settled, 4, '异机缓存不得读写，仍须完成分页计数');
+
 for (const p of shouldExclude) {
   assert.equal(isPathExcluded(p, makePlugin()), true, `isPathExcluded must drop ${p}`);
 }

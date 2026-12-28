@@ -32,6 +32,11 @@ export const folderModify = async function (folder: TFolder, plugin: FastSync, e
         dump(`Folder modify paused, unresolved conflict: ${folder.path}`)
         return
     }
+    // 移动网络 pause_all：不发实时目录修改，解除暂停后由扫描补齐
+    if (!options?.isConflictResolved && plugin.trafficPolicy?.shouldPauseSync()) {
+        dump(`Folder modify paused by network traffic policy: ${folder.path}`)
+        return
+    }
 
     await plugin.lockManager.withLock(folder.path, async () => {
         plugin.addIgnoredFile(folder.path)
@@ -73,6 +78,12 @@ export const folderDelete = async function (folder: TFolder, plugin: FastSync, e
         dump(`Folder delete paused, unresolved conflict: ${folder.path}`)
         return
     }
+    // 移动网络 pause_all：不发删除消息，保留本地删除意图，解除暂停后由队列重放
+    if (plugin.trafficPolicy?.shouldPauseSync()) {
+        dump(`Folder delete paused by network traffic policy: ${folder.path}`)
+        plugin.retryQueue?.observe("folder", "delete", folder.path)
+        return
+    }
 
     await plugin.lockManager.withLock(folder.path, async () => {
         plugin.addIgnoredFile(folder.path)
@@ -105,6 +116,11 @@ export const folderDeleteByPath = async function (folderPath: string, plugin: Fa
     if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
     if (isFolderSyncPathExcluded(folderPath, plugin)) return
     if (plugin.lastSyncPathDeleted.has(folderPath)) return
+    if (plugin.trafficPolicy?.shouldPauseSync()) {
+        dump(`Folder delete paused by network traffic policy: ${folderPath}`)
+        if (!retryGuard) plugin.retryQueue?.observe("folder", "delete", folderPath)
+        return
+    }
 
     await plugin.lockManager.withLock(folderPath, async () => {
         if (retryGuard && !retryGuard()) return
@@ -144,6 +160,11 @@ export const folderDeleteByPath = async function (folderPath: string, plugin: Fa
 export const folderRename = async function (folder: TFolder, oldPath: string, plugin: FastSync, eventEnter: boolean = false, retryGuard?: () => boolean, retryBaselineRevision?: string) {
     if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
     if (eventEnter && plugin.isIgnoredFile(folder.path)) return
+    if (plugin.trafficPolicy?.shouldPauseSync()) {
+        dump(`Folder rename paused by network traffic policy: ${folder.path}`)
+        if (!retryGuard) plugin.retryQueue?.observe("folder", "rename", folder.path, oldPath)
+        return
+    }
     const newExcluded = isFolderSyncPathExcluded(folder.path, plugin)
     const oldExcluded = isFolderSyncPathExcluded(oldPath, plugin)
 

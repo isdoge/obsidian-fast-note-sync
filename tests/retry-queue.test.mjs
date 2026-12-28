@@ -110,6 +110,19 @@ function ack(p, action, path) { assert.equal(p.retryQueue.acknowledge(action, pa
   assert.equal(p.retryQueue.acknowledge('NoteDeleteAck', 'other.md'), false);
   ack(p, 'NoteDeleteAck', 'a.md'); await settle(); assert.equal(p.retryQueue.entries.length, 0);
 }
+// 受损桶待核实时保留删除意图，核实后才能重新发送。
+{
+  const p = make(); await init(p); seed(p);
+  p.fileHashManager.awaitingRepair = path => path === 'a.md';
+  p.retryQueue.observe('note', 'delete', 'a.md'); await auth(p);
+  await p.retryQueue.drainBeforeSync();
+  assert.equal(sends.length, 0);
+  assert.equal(p.retryQueue.entries.length, 1);
+  p.fileHashManager.awaitingRepair = () => false;
+  p.retryQueue.resume(); await settle();
+  assert.equal(sends.length, 1);
+  ack(p, 'NoteDeleteAck', 'a.md'); p.retryQueue.stop();
+}
 // 非 OPEN 不丢；磁盘恢复后核对服务端基线再回放。
 {
   const p = make(); await init(p); seed(p); p.websocket.isAuth = true;
@@ -394,3 +407,14 @@ const legacyScope = 'digest:https://s\0v\0t';
   p.retryQueue.stop();
 }
 console.log('retry-queue.test.mjs: all scenarios passed');
+
+{
+  const p = make(); await init(p); seed(p, "dir/a.md");
+  p.fileHashManager.awaitingRepair = path => path === "dir/a.md";
+  p.retryQueue.observe("note", "delete", "dir/a.md");
+  p.retryQueue.observe("folder", "delete", "dir");
+  await auth(p); await p.retryQueue.drainBeforeSync();
+  assert.equal(p.retryQueue.entries.length, 2);
+  assert.equal(sends.length, 0, "不能越过隔离中的子文件删除父目录");
+  p.retryQueue.stop();
+}

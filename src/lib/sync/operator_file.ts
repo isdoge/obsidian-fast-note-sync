@@ -3,7 +3,7 @@ import { firstKeepWithoutBaseline } from "./remote_delete_guard";
 import { TFile, TAbstractFile, normalizePath, Platform, type Vault } from "obsidian";
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, normalizeServerTimestamp, sha256Hex } from "../utils/helpers";
+import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithSizeAsync, normalizeServerTimestamp, sha256Hex } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { advanceLiveSyncTime } from "./sync_state";
@@ -11,7 +11,87 @@ import { HttpApiService } from "../api/http_api_service";
 import type FastSync from "../../main";
 import { BaselineDeleteRecord, baselineFieldsFromDeleteRecord, buildBaselineFields, buildDeleteBaselineFields } from "../storage/baseline_scope";
 import * as syncDiagnostics from "../utils/sync_diagnostics";
+import { $ } from "../../i18n/lang";
+import type { DeferReason } from "../network/traffic_policy";
+import { RANGE_CHUNK_SIZE, RANGE_REQUEST_TIMEOUT_MS, runRangeWindow, validateRangeResponse, isRangeRevision, expectedRangeETag, resumeKey, RangeResumeCache, newRangeSessionId } from "./download_range";
 
+const LARGE_TRANSFER = 8 * 1024 * 1024;
+
+interface DownloadSessionRuntime {
+  lastActivityAt: number;
+  completing: boolean;
+  revoked?: boolean;
+  /** 仅 Range 下载：进行中的 HTTP 传输的取消句柄，删除 / 断线 / 卸载时中止 */
+  /** Range downloads only: abort handle for the in-flight HTTP transfer, cancelled on delete / disconnect / unload */
+  rangeAbort?: AbortController;
+}
+const sessionRuntimeMap = new WeakMap<FileDownloadSession, DownloadSessionRuntime>();
+// A delete can arrive before a queued download has a session ID.
+const waitingDownloads = new WeakMap<FastSync, Set<{ path: string; deleted: boolean }>>();
+export function hasWaitingDownload(plugin: FastSync, path: string): boolean {
+  return Array.from(waitingDownloads.get(plugin) ?? []).some(request => request.path === path && !request.deleted);
+}
+// Late packets already in the socket when a transfer is revoked are expected.
+const revokedDownloads = new WeakMap<FastSync, Set<string>>();
+function forgetDownload(plugin: FastSync, id: string): void {
+  if (!id) return;
+  let ids = revokedDownloads.get(plugin);
+  if (!ids) revokedDownloads.set(plugin, ids = new Set<string>());
+  ids.add(id);
+  if (ids.size > 256) {
+    const first = ids.values().next();
+    if (!first.done && typeof first.value === "string") ids.delete(first.value);
+  }
+}
+const chunkProcessingChains = new Map<string, Promise<void>>();
+let assemblyTail = Promise.resolve();
+const assemblies = new WeakMap<FileDownloadSession, Promise<void>>();
+
+const normalizeDownloadTimestamp = (ts: number): number =>
+  typeof normalizeServerTimestamp === "function" ? normalizeServerTimestamp(ts) : ts;
+
+const describeDownloadLimit = (plugin: FastSync): string =>
+  typeof describeBinarySyncLimit === "function" ? describeBinarySyncLimit(plugin) : "";
+
+const isConnectedDownload = (plugin: FastSync): boolean =>
+  typeof plugin.websocket?.isConnected === "function" ? !!plugin.websocket.isConnected() : true;
+
+const shouldKeepReadonlyMissing = (path: string, revision: string, plugin: FastSync): { keep: boolean; newlyKept: boolean } => {
+  if (plugin.settings.readonlyKeepMissingAttachmentsEnabled !== true ||
+      !(plugin.syncRoundReadonly || plugin.settings.readonlySyncEnabled)) return { keep: false, newlyKept: false };
+  // 已存在的本地副本不能套用“缺失附件”规则；无可信基线的首次下载也照常恢复。
+  if (plugin.app.vault.getFileByPath(path) || plugin.app.vault.getAbstractFileByPath?.(path)) return { keep: false, newlyKept: false };
+  const alreadyKept = plugin.fileHashManager.isReadonlyMissing?.(path) === true;
+  if (plugin.fileHashManager.keepReadonlyMissing?.(path, revision) !== true) return { keep: false, newlyKept: false };
+  return { keep: true, newlyKept: !alreadyKept };
+};
+
+const skipReadonlyMissing = (path: string, pageIndex: number | undefined, plugin: FastSync, newlyKept: boolean): void => {
+  dump(`Read-only: kept confirmed local attachment deletion: ${path}`);
+  plugin.recordSyncCompleted('file', pageIndex);
+  if (newlyKept && !plugin.readonlyMissingNoticeShown) {
+    plugin.readonlyMissingNoticeShown = true;
+    showSyncNotice($("ui.notice.readonly_missing_kept"), 12000);
+  }
+};
+
+const shouldSkipForCloudPreview = (path: string, plugin: FastSync): boolean => {
+  if (!plugin.settings.cloudPreviewEnabled) return false;
+  if (!plugin.settings.cloudPreviewTypeRestricted) return true;
+  const ext = path.substring(path.lastIndexOf(".")).toLowerCase();
+  return typeof FileCloudPreview?.isRestrictedType === "function" && FileCloudPreview.isRestrictedType(ext);
+};
+
+const touchProgressActivity = (plugin: FastSync): void => {
+  (plugin.progressTracker as unknown as { touchActivity?: () => void } | undefined)?.touchActivity?.();
+};
+
+async function removeChunks(plugin: FastSync, session: FileDownloadSession): Promise<void> {
+  const path = session.tempDir;
+  if (!path) return;
+  const adapter = plugin.app.vault.adapter;
+  if (await adapter.exists(path)) await adapter.rmdir(path, true);
+}
 
 // Download commit guard. A download may only overwrite the local path if, at commit time, it is
 // still the newest request for that path in the current connection and the local file has not
@@ -27,14 +107,24 @@ export function invalidateFileDownloads(plugin: FastSync): void {
   // Sessions of the closed connection never receive chunks again: drop them without page or failure
   // accounting, otherwise the watchdog would book them onto the next round's pages after reconnect
   for (const session of plugin.fileDownloadSessions.values()) {
+    const rt = sessionRuntimeMap.get(session)
+    const rangeActive = !!rt?.rangeAbort
+    if (rt) { rt.revoked = true; rt.completing = true; rt.rangeAbort?.abort() }
+    const id = session.sessionId || session.tempDir?.split("/").pop() || ""
+    if (id) forgetDownload(plugin, id)
     releaseSessionMemory(session)
-    session.chunks?.clear()
-    const id = session.sessionId || session.tempDir?.split("/").pop()
-    if (session.tempDir && id) {
-      void clearTempChunksDir(plugin, id).catch(e => dumpError(`Temp chunk cleanup failed for session ${id}`, e))
+    // 进行中的 Range 下载不在此时删分片目录：其中止后的收尾会把已验分片挂入续传缓存（断线后下一轮复用），
+    // 或在被删除 / 轮次中止时自行清理；这里抢先删掉会让续传永远拿不到分片
+    // An in-flight Range download keeps its chunk directory here: its post-abort handling parks the
+    // validated chunks in the resume cache (reused by the next round after reconnect) or clears them
+    // itself on delete / round abort; deleting first would leave resume with nothing to reuse
+    if (session.tempDir && !rangeActive) {
+      void removeChunks(plugin, session).catch(e => dumpError(`Temp chunk cleanup failed for session ${id}`, e))
     }
   }
   plugin.fileDownloadSessions.clear()
+  currentDownloadBufferBytes = 0
+  chunkProcessingChains.clear()
 }
 
 // 会话属于已断开的连接（epoch 已过期）：其迟到的完成/失败不能记到当前一轮
@@ -60,14 +150,14 @@ function releaseDownloadOwner(plugin: FastSync, session: FileDownloadSession): v
 function assertDownloadCommittable(plugin: FastSync, session: FileDownloadSession): void {
   const guard = session.commitGuard
   if (!guard) return
-  if (isPluginUnloading || plugin.settings.syncEnabled === false ||
+  if (isPluginUnloading || plugin.settings?.syncEnabled === false ||
     plugin.fileDownloadSessions.get(session.sessionId) !== session ||
     downloadOwners.get(plugin)?.get(session.path) !== guard.owner ||
     (downloadEpochs.get(plugin) || 0) !== guard.epoch) {
     throw new Error("Download superseded by a newer request, cancellation or reconnect")
   }
-  if (plugin.pendingUploadHashes.has(session.path) || plugin.pendingDeleteFilePaths.has(session.path) ||
-    plugin.pendingFileDeleteAcks.has(session.path)) {
+  if (plugin.pendingUploadHashes?.has?.(session.path) || plugin.pendingDeleteFilePaths?.has?.(session.path) ||
+    plugin.pendingFileDeleteAcks?.has?.(session.path)) {
     throw new Error("Download skipped: local change pending upload or deletion")
   }
   const current = plugin.app.vault.getFileByPath(normalizePath(session.path))
@@ -80,8 +170,9 @@ function assertDownloadCommittable(plugin: FastSync, session: FileDownloadSessio
 let currentDownloadBufferBytes = 0
 const MAX_DOWNLOAD_BUFFER_BYTES = 20 * 1024 * 1024
 
-// 上传中的文件追踪，用于删除时取消上传
-const activeUploadsMap = new Map<string, { cancelled: boolean; checkpointKey?: string }>()
+// 上传中的文件追踪，用于删除时取消上传；abort 用于在限速等待中立即唤醒取消
+// Active upload tracking for cancel-on-delete; abort wakes a pending rate-limit wait immediately
+const activeUploadsMap = new Map<string, { cancelled: boolean; abort: AbortController; checkpointKey?: string }>()
 
 /** 该路径是否仍在分片上传中（只读，供并发名额清扫把它判为忙）。 / Read-only busy check for the slot sweep. */
 export function isAttachmentUploadActive(path: string): boolean {
@@ -107,7 +198,7 @@ function clearUploadTracking(path: string): void {
   if (timer !== undefined) window.clearTimeout(timer)
   uploadAckTimers.delete(path)
   const active = activeUploadsMap.get(path)
-  if (active) active.cancelled = true
+  if (active) { active.cancelled = true; active.abort.abort() }
   activeUploadsMap.delete(path)
   const id = pathToSessionIdMap.get(path)
   if (id) sessionIdToPathMap.delete(id)
@@ -119,7 +210,7 @@ function cancelActiveUpload(path: string, plugin: FastSync): boolean {
   const active = activeUploadsMap.get(path)
   if (!active && !pathToSessionIdMap.has(path)) return false
 
-  if (active) active.cancelled = true
+  if (active) { active.cancelled = true; active.abort.abort() }
   plugin.concurrencyLimiter.cancelQueued?.(path)
   sentUploadContent.delete(path)
   ambiguousUploadAcks.add(path)
@@ -192,6 +283,40 @@ function notifyLargeFileSkipped(plugin: FastSync, path: string, size: number, me
 }
 
 /**
+ * 网络流量策略延迟记录：只登记延迟路径、写一条 pending 日志并去重提示。
+ * 不写 hash/同步基线、不推进同步时间、不删除本地或服务端文件。
+ * 轮次内计一次失败并结算当前页（驱动分页 ACK），使本轮同步时间回退到基线，下一轮会重试。
+ */
+function noteTrafficDeferred(
+  plugin: FastSync,
+  path: string,
+  direction: "upload" | "download",
+  size: number,
+  reason: DeferReason,
+  options: { pageIndex?: number; outsideRound?: boolean } = {},
+): void {
+  const traffic = plugin.trafficPolicy
+  if (!traffic) return
+  traffic.noteDeferred(path, direction, size, reason)
+  const isUpload = direction === "upload"
+  SyncLogManager.getInstance().addOrUpdateLog({
+    id: `traffic-deferred-${isUpload ? "upload" : "download"}-${path}`,
+    type: isUpload ? 'send' : 'receive',
+    action: isUpload ? 'FileUpload' : 'FileDownload',
+    path,
+    status: 'pending',
+    progress: 0,
+    message: isUpload ? $("ui.traffic.deferred_upload_log") : $("ui.traffic.deferred_download_log"),
+  })
+  if (traffic.notifyOnce(isUpload ? "deferred-upload" : "deferred-download")) {
+    showSyncNotice(isUpload ? $("ui.traffic.deferred_upload_notice") : $("ui.traffic.deferred_download_notice"), 5000)
+  }
+  if (options.outsideRound) return
+  if (plugin.syncState.activeSyncContext !== null) plugin.fileSyncTasks.failed++
+  plugin.recordSyncCompleted('file', options.pageIndex)
+}
+
+/**
  * 获取临时分片目录路径
  */
 export const getTempChunksDir = (plugin: FastSync, sessionId?: string) => {
@@ -235,6 +360,7 @@ const releaseSessionMemory = (session: FileDownloadSession) => {
   if (sessionSize > 0) {
     currentDownloadBufferBytes = Math.max(0, currentDownloadBufferBytes - sessionSize)
   }
+  session.chunks?.clear()
 }
 
 const formatDownloadError = (e: unknown) => {
@@ -249,27 +375,31 @@ const formatDownloadError = (e: unknown) => {
 const cleanupFileDownloadSession = async (plugin: FastSync, session: FileDownloadSession, failed = false) => {
   releaseSessionMemory(session)
   releaseDownloadOwner(plugin, session)
-  plugin.fileDownloadSessions.delete(session.sessionId)
+  // A redirected temp request remains keyed by the original path until metadata arrives.
+  for (const [key, pending] of Array.from(plugin.fileDownloadSessions?.entries() ?? [])) {
+    if (pending === session) plugin.fileDownloadSessions.delete(key)
+  }
   // 清理临时目录失败不能中断记账：否则会话已移除，但失败计数、页完成与名额释放都会丢失
   // A temp-dir cleanup failure must not abort bookkeeping; otherwise the session is gone but
   // the failure count, page completion and slot release are all lost
   if (session.tempDir) {
     try {
-      await clearTempChunksDir(plugin, session.sessionId)
+      await removeChunks(plugin, session)
     } catch (e) {
-      dumpError(`Temp chunk cleanup failed for session ${session.sessionId}`, e)
+      dumpError(`Temp chunk cleanup failed for session ${session.sessionId || session.path}`, e)
     }
   }
   if (isStaleDownload(plugin, session)) return
-  if (failed) plugin.fileSyncTasks.failed++
+  if (failed && typeof plugin.fileSyncTasks?.failed === "number") plugin.fileSyncTasks.failed++
   plugin.recordSyncCompleted('file', session.pageIndex)
 }
 
 const failFileDownloadSession = async (plugin: FastSync, session: FileDownloadSession, message: string, releaseSlot = true) => {
+  if (sessionRuntimeMap.get(session)?.revoked) return
   dumpError(`File download failed: ${session.path} (${session.sessionId}) - ${message}`)
   const completedCount = getCompletedDownloadChunks(session)
   SyncLogManager.getInstance().addOrUpdateLog({
-    id: session.sessionId,
+    id: session.sessionId || `download_${session.path}`,
     type: 'receive',
     action: 'FileDownload',
     path: session.path,
@@ -279,7 +409,7 @@ const failFileDownloadSession = async (plugin: FastSync, session: FileDownloadSe
   });
   await cleanupFileDownloadSession(plugin, session, true)
   if (releaseSlot && !isStaleDownload(plugin, session)) {
-    plugin.concurrencyLimiter.releaseSlot(`download_${session.path}`)
+    plugin.concurrencyLimiter?.releaseSlot?.(session.initialSlotKey || `download_${session.path}`)
   }
 }
 
@@ -297,14 +427,18 @@ export const sweepStalledDownloadSessions = async (plugin: FastSync, idleMs = DO
   const stalled: Array<[string, FileDownloadSession]> = []
   for (const [key, session] of plugin.fileDownloadSessions) {
     // 已进入提交阶段的会话由提交流程自行记账 / Sessions already committing do their own accounting
-    if (session.committing) continue
-    if (session.lastActivityAt !== undefined && now - session.lastActivityAt > idleMs) stalled.push([key, session])
+    const rt = sessionRuntimeMap.get(session)
+    if (session.committing || rt?.completing) continue
+    const lastActivityAt = session.lastActivityAt ?? rt?.lastActivityAt
+    if (lastActivityAt !== undefined && now - lastActivityAt > idleMs) stalled.push([key, session])
   }
   for (const [key, session] of stalled) {
     plugin.fileDownloadSessions.delete(key)
     // 临时会话 sessionId 为空：用其自身临时目录名清理，绝不能以空 id 删除整个 temp-chunks 目录
     // Temp sessions have an empty sessionId: clean up by their own temp dir name, never the whole temp-chunks base
     const sessionId = session.sessionId || session.tempDir?.split("/").pop() || key
+    const rt = sessionRuntimeMap.get(session)
+    if (rt) rt.completing = true
     await failFileDownloadSession(plugin, { ...session, sessionId }, `No download data received for ${Math.round(idleMs / 1000)}s`)
   }
   return stalled.length
@@ -325,22 +459,34 @@ const storeMemoryChunk = (session: FileDownloadSession, chunkIndex: number, chun
 const fallbackFileDownloadSessionToMemory = async (plugin: FastSync, session: FileDownloadSession, chunkIndex: number, chunkData: ArrayBuffer) => {
   const oldTempDir = session.tempDir
   const downloadedChunks = Array.from(session.downloadedChunks || [])
-  session.chunks = new Map<number, ArrayBuffer>()
+  const staged = new Map<number, ArrayBuffer>()
 
   if (oldTempDir) {
     for (const index of downloadedChunks) {
       const chunkPath = normalizePath(`${oldTempDir}/${index}.bin`)
       if (await plugin.app.vault.adapter.exists(chunkPath)) {
         const chunk = await plugin.app.vault.adapter.readBinary(chunkPath)
-        storeMemoryChunk(session, index, chunk)
+        staged.set(index, chunk)
       }
     }
   }
 
+  // Commit accounting atomically only once every disk read succeeded.
+  if (sessionRuntimeMap.get(session)?.revoked || session.tempDir !== oldTempDir ||
+      plugin.fileDownloadSessions?.get(session.sessionId) !== session) return false
+  session.chunks = staged
+  for (const bytes of staged.values()) currentDownloadBufferBytes += bytes.byteLength
   const wasNewChunk = storeMemoryChunk(session, chunkIndex, chunkData)
   session.tempDir = undefined
   session.downloadedChunks = undefined
-  if (oldTempDir) await clearTempChunksDir(plugin, session.sessionId)
+  if (oldTempDir) {
+    try {
+      const adapter = plugin.app.vault.adapter
+      if (await adapter.exists(oldTempDir)) await adapter.rmdir(oldTempDir, true)
+    } catch (e) {
+      dumpError(`Temp chunk cleanup failed for session ${session.sessionId || session.path}`, e)
+    }
+  }
   return wasNewChunk
 }
 
@@ -348,6 +494,11 @@ const fallbackFileDownloadSessionToMemory = async (plugin: FastSync, session: Fi
  * 清理所有残留的临时目录
  */
 export const clearAllTempChunks = async (plugin: FastSync) => {
+  // 整个 temp-chunks 目录将被清空：续传缓存里的条目随之失去磁盘分片，先整体作废并中止在途 Range，
+  // 避免晚到的断线收尾在清空后又把分片挂回缓存
+  // The whole temp-chunks dir is about to be wiped: resume entries lose their chunks, drop them all and
+  // abort in-flight Range downloads first, so a late disconnect cleanup cannot park chunks back after the wipe
+  clearRangeResume(plugin)
   const adapter = plugin.app.vault.adapter
   const path = getTempChunksDir(plugin)
 
@@ -408,7 +559,7 @@ export const clearAllTempChunks = async (plugin: FastSync) => {
  */
 export const clearUploadTrackingForConflict = (path: string): void => {
   const active = activeUploadsMap.get(path)
-  if (active) active.cancelled = true
+  if (active) { active.cancelled = true; active.abort.abort() }
   clearUploadTracking(path)
   uploadRetries.delete(path)
   uploadContexts.delete(path)
@@ -418,7 +569,7 @@ export const clearUploadTrackingForConflict = (path: string): void => {
 
 export const clearUploadQueue = () => {
   for (const timer of uploadAckTimers.values()) window.clearTimeout(timer)
-  for (const state of activeUploadsMap.values()) state.cancelled = true
+  for (const state of activeUploadsMap.values()) { state.cancelled = true; state.abort.abort() }
   uploadAckTimers.clear()
   uploadContexts.clear()
   uploadRetries.clear()
@@ -437,6 +588,7 @@ export const abortAllFileOperations = () => {
   clearUploadQueue();
   for (const upload of activeUploadsMap.values()) {
     upload.cancelled = true;
+    upload.abort.abort();
   }
   dump("All file operations aborted.");
 }
@@ -453,7 +605,8 @@ export const BINARY_PREFIX_FILE_SYNC = "00"
 /**
  * 文件（非笔记）修改事件处理
  */
-export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, forceCheck = false, options?: { isConflictResolved?: boolean; baseRevision?: string }) {
+export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, forceCheck = false, options?: { isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord }) {
+  if (!options?.isConflictResolved && plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (!(file instanceof TFile)) return
   if (file.path.endsWith(".md")) return
@@ -481,23 +634,55 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     return
   }
 
+  // 网络流量策略：移动网络限制下暂缓附件上传（冲突解决是用户明确操作，不拦）
+  if (!options?.isConflictResolved) {
+    const uploadDeferral = plugin.trafficPolicy?.evaluateUploadDeferral(file.path)
+    if (uploadDeferral?.defer) {
+      dump(`Traffic policy deferred upload (${uploadDeferral.reason}): ${file.path}`, file.stat.size)
+      noteTrafficDeferred(plugin, file.path, "upload", file.stat.size, uploadDeferral.reason!, { outsideRound: true })
+      return
+    }
+  }
+
   await plugin.lockManager.withLock(file.path, async () => {
     plugin.addIgnoredFile(file.path)
     try {
       const baseHash = plugin.fileHashManager.getPathHash(file.path)
       const lastSyncMtime = plugin.lastSyncMtime.get(file.path)
 
-      // --- 优化：先尝试从缓存获取有效哈希 ---
-      let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
-
-      if (contentHash !== null) {
+      // --- 优化：非实时事件可先尝试从缓存获取有效哈希；实时 modify 事件直接重算，避免同大小/同粒度 mtime 覆写被缓存吞掉 ---
+      let contentHash: string | null = eventEnter
+        ? null
+        : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+      let effectiveSize = file.stat.size;
+      if (contentHash === null) {
+        if (typeof hashFileWithSizeAsync === "function") {
+          const hashed = await hashFileWithSizeAsync(plugin.app, file.path);
+          contentHash = hashed.hash;
+          if (effectiveSize === 0 && hashed.size > 0) {
+            effectiveSize = hashed.size;
+          }
+        } else {
+          contentHash = await hashFileAsync(plugin.app, file.path);
+        }
+        logMemorySnapshot(`after modify hash ${file.path}`)
+      } else {
+        if (effectiveSize === 0) {
+          const cachedEntry = plugin.fileHashManager.getValidHashEntry?.(file.path, file.stat.mtime, file.stat.size);
+          if (cachedEntry && cachedEntry.size > 0) {
+            effectiveSize = cachedEntry.size;
+          }
+        }
         if (!forceCheck && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
           dump(`File modify intercepted (cache match): ${file.path}`)
           return
         }
-      } else {
-        contentHash = await hashFileAsync(plugin.app, file.path);
-        logMemorySnapshot(`after modify hash ${file.path}`)
+      }
+
+      if (effectiveSize !== file.stat.size && isLargeBinarySyncRisk(effectiveSize, plugin)) {
+        dump(`Skip file modify for large attachment after actual size check (${describeBinarySyncLimit(plugin)} limit): ${file.path}`, effectiveSize)
+        notifyLargeFileSkipped(plugin, file.path, effectiveSize, `Fast Note Sync skipped large file: ${file.path}`)
+        return
       }
 
       // 内容与上次同步一致、只有 mtime 变了（如打开 canvas 时 Obsidian 原样写回）：没有可上传的改动。
@@ -517,8 +702,15 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         contentHash: contentHash,
         mtime: file.stat.mtime,
         ctime: getSafeCtime(file.stat),
-        size: file.stat.size,
-        ...buildBaselineFields(plugin, "file", file.path, contentHash),
+        size: effectiveSize,
+        // 冲突解决提交使用用户在冲突窗口核对过的远端基线。本地旧记录此时不可信：无共同基线时并不存在，
+        // 远端已删时已随墓碑失效，双方都改时指向冲突前的旧内容，都不能代替用户刚确认的那一份。
+        // A resolved submit uses the remote baseline the user verified in the conflict window. The
+        // local record is not trusted here: absent with no common baseline, dead with the tombstone
+        // when the remote was deleted, and pre-conflict when both sides changed.
+        ...(options?.isConflictResolved && options.baseline
+          ? baselineFieldsFromDeleteRecord(options.baseline)
+          : buildBaselineFields(plugin, "file", file.path, contentHash)),
         ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
         ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),
       }
@@ -566,6 +758,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
  * 文件删除事件处理
  */
 export const fileDelete = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (!(file instanceof TFile)) return
   if (file.path.endsWith(".md")) return
@@ -581,6 +774,12 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
   // 冲突冻结的附件不自动上传删除 / A frozen conflicted attachment never auto-uploads a deletion
   if (plugin.syncState?.conflictedPaths?.has(file.path)) {
     dump(`File delete paused, unresolved conflict: ${file.path}`)
+    return
+  }
+  // 移动网络 pause_all：不发删除消息，保留本地删除意图，解除暂停后由队列重放
+  if (plugin.trafficPolicy?.shouldPauseSync()) {
+    dump(`File delete paused by network traffic policy: ${file.path}`)
+    plugin.retryQueue?.observe("file", "delete", file.path)
     return
   }
 
@@ -631,11 +830,17 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
  * Send file delete message by path string (for scenarios where TFile object is unavailable, e.g., old path after rename)
  */
 export const fileDeleteByPath = async function (filePath: string, plugin: FastSync, retryGuard?: () => boolean, explicitBaseline?: BaselineDeleteRecord) {
+  if (plugin.fileHashManager?.awaitingRepair?.(filePath)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (filePath.endsWith(".md")) return
   if (isPathExcluded(filePath, plugin)) return
 
   if (plugin.lastSyncPathDeleted.has(filePath) || plugin.cloudAttachmentEviction?.isEvicted(filePath)) return
+  if (plugin.trafficPolicy?.shouldPauseSync()) {
+    dump(`File delete paused by network traffic policy: ${filePath}`)
+    if (!retryGuard) plugin.retryQueue?.observe("file", "delete", filePath)
+    return
+  }
 
   await plugin.lockManager.withLock(filePath, async () => {
     if (plugin.cloudAttachmentEviction?.isEvicted(filePath)) return
@@ -682,9 +887,15 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
  * 文件重命名事件处理
  */
 export const fileRename = async function (file: TAbstractFile, oldfile: string, plugin: FastSync, eventEnter: boolean = false, retryGuard?: () => boolean, retryBaselineHash?: string, retryBaselineRevision?: string) {
+  if (plugin.fileHashManager?.awaitingRepair?.(oldfile) || plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (file.path.endsWith(".md")) return
   if (plugin.isIgnoredFile(file.path) && eventEnter) return
+  if (plugin.trafficPolicy?.shouldPauseSync()) {
+    dump(`File rename paused by network traffic policy: ${file.path}`)
+    if (!retryGuard) plugin.retryQueue?.observe("file", "rename", file.path, oldfile)
+    return
+  }
   const newExcluded = isPathExcluded(file.path, plugin)
   const oldExcluded = isPathExcluded(oldfile, plugin)
 
@@ -977,7 +1188,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     if (!outsideRound) plugin.recordSyncCompleted('file', data.pageIndex)
     return
   }
-  if (isPathExcluded(data.path, plugin)) {
+  if (plugin.fileHashManager?.awaitingRepair?.(data.path) || isPathExcluded(data.path, plugin)) {
     if (!outsideRound) plugin.recordSyncCompleted('file', data.pageIndex)
     return
   }
@@ -1021,6 +1232,15 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     return
   }
 
+  // 网络流量策略：移动网络限制下暂缓附件上传，不建上传会话、不写 pending hash
+  const uploadDeferral = plugin.trafficPolicy?.evaluateUploadDeferral(data.path)
+  if (uploadDeferral?.defer) {
+    clearUploadTracking(data.path)
+    dump(`Traffic policy deferred upload (${uploadDeferral.reason}): ${data.path}`, file.stat.size)
+    noteTrafficDeferred(plugin, data.path, "upload", file.stat.size, uploadDeferral.reason!, { pageIndex: data.pageIndex, outsideRound })
+    return
+  }
+
   // NeedPush(FileUpload) 驱动的上传-回执往返：FileUploadAck 本身不带 pageIndex，按 path 记下所属页
   // 供 Ack 到达时查表归账（见 sync_state.ts pendingFilePushPageIndex 注释）
   // NeedPush(FileUpload)-driven upload/ack round trip: FileUploadAck carries no pageIndex; record
@@ -1048,7 +1268,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     const previousTimer = uploadAckTimers.get(data.path)
     if (previousTimer !== undefined) window.clearTimeout(previousTimer)
     uploadAckTimers.delete(data.path)
-    const uploadState = { cancelled: false, checkpointKey };
+    const uploadState = { cancelled: false, abort: new AbortController(), checkpointKey };
     activeUploadsMap.set(data.path, uploadState);
     uploadContexts.set(data.path, outsideRound ? null : plugin.syncState.activeSyncContext);
 
@@ -1126,6 +1346,60 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
       const sleepTime = Platform.isMobile ? 10 : 2;
 
+      const captureUploadSnapshot = () => {
+        const socket = plugin.websocket?.client?.ws ?? plugin.websocket?.ws;
+        return {
+          socket,
+          hasSocket: !!socket,
+          syncContext: plugin.syncState.activeSyncContext,
+          uploadContext: uploadContexts.get(data.path),
+          policyScope: plugin.trafficPolicy?.scopeKey?.() ?? null,
+        };
+      };
+      const uploadScopeUnchanged = (snapshot: ReturnType<typeof captureUploadSnapshot>) => {
+        const ws = plugin.websocket;
+        if (!ws || ws.isOpen === false || ws.isAuth === false) return false;
+        const currentSocket = ws.client?.ws ?? ws.ws;
+        if (snapshot.hasSocket) {
+          if (currentSocket !== snapshot.socket) return false;
+          if (currentSocket && currentSocket.readyState !== 1) return false;
+        }
+        if (plugin.syncState.activeSyncContext !== snapshot.syncContext) return false;
+        if (uploadContexts.get(data.path) !== snapshot.uploadContext) return false;
+        if ((plugin.trafficPolicy?.scopeKey?.() ?? null) !== snapshot.policyScope) return false;
+        if (pathToSessionIdMap.get(data.path) !== data.sessionId) return false;
+        if (sessionIdToPathMap.get(data.sessionId) !== data.path) return false;
+        if (activeUploadsMap.get(data.path) !== uploadState) return false;
+        return true;
+      };
+      const abortStaleUpload = (reason: string, chunkIndex: number) => {
+        if (uploadState.cancelled) {
+          // 取消/替换旧任务已由发起方清理；迟到回调只清理无主 checkpoint
+          const currentSessionId = pathToSessionIdMap.get(data.path);
+          if (!currentSessionId || currentSessionId === data.sessionId) {
+            try { plugin.app.saveLocalStorage(checkpointKey, null) } catch { /* ignore */ }
+          }
+          return;
+        }
+        const ownsPath = pathToSessionIdMap.get(data.path) === data.sessionId
+          && sessionIdToPathMap.get(data.sessionId) === data.path;
+        if (!ownsPath || activeUploadsMap.get(data.path) !== uploadState) {
+          dump(`Upload aborted for ${data.path} (${reason}); session or active owner changed`);
+          return;
+        }
+        clearUploadTracking(data.path);
+        dump(`Upload interrupted for ${data.path} at chunk ${chunkIndex}/${actualTotalChunks} (${reason}), keeping checkpoint for resume`);
+        SyncLogManager.getInstance().addOrUpdateLog({
+          id: data.sessionId,
+          type: 'send',
+          action: 'FileUpload',
+          path: data.path,
+          status: 'pending',
+          message: '连接或同步范围已变化，等待后续续传'
+        });
+        plugin.concurrencyLimiter.releaseSlot(data.path);
+      };
+
       for (let i = startChunkIndex; i < actualTotalChunks; i++) {
         const start = i * chunkSize
         const end = Math.min(start + chunkSize, content.byteLength)
@@ -1144,7 +1418,22 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         frame.set(chunkIndexBytes, 36)
         frame.set(chunk, 40)
 
+        // 网络流量策略：上传限速（分片发送前等待预约时间；不限速时立即返回）
+        // 等待前后复核会话、连接与作用域；等待期间重连/切换范围/被新会话替换时不得继续发送
+        // 传入 abort：取消/删除/卸载时立即唤醒等待，不必睡到预约时间
+        const uploadSnapshot = captureUploadSnapshot();
+        await plugin.trafficPolicy?.throttle?.("upload", length, uploadState.abort.signal)
+        if (uploadState.cancelled) {
+          abortStaleUpload("cancelled during throttle", i);
+          return;
+        }
+        if (!uploadScopeUnchanged(uploadSnapshot)) {
+          abortStaleUpload("connection or scope changed during throttle", i);
+          return;
+        }
+
         // 在 before 回调中检查是否已被取消,这样可以在数据真正进入 WebSocket 缓冲区之前拦截
+        let staleBeforeSend = false;
         const sendResult = await plugin.websocket.SendBinary(
           frame,
           BINARY_PREFIX_FILE_SYNC,
@@ -1153,6 +1442,11 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
             if (isPluginUnloading || uploadState.cancelled) {
               dump(`Upload aborted for ${data.path} (cancelled before send)`);
               return true; // 返回 true 表示应该取消发送
+            }
+            if (!uploadScopeUnchanged(uploadSnapshot)) {
+              staleBeforeSend = true;
+              dump(`Upload aborted for ${data.path} (connection or scope changed before send)`);
+              return true;
             }
             return false;
           },
@@ -1188,6 +1482,12 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
             });
           }
         )
+
+        // before 回调因连接/范围/会话失效拦截发送：同样保留 checkpoint 供后续续传
+        if (staleBeforeSend) {
+          abortStaleUpload("connection or scope changed before send", i);
+          return;
+        }
 
         // 连接不可用：分片未真正发出，立即中断循环，保留断点续传 checkpoint（不清除、不标记完成任务数），
         // 等重连后由后续同步轮次从 checkpoint 处续传，避免"分片假成功"（空转跑完循环但数据未真正传完）
@@ -1273,67 +1573,111 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
  */
 export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdateMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return
+  const normalizedPath = normalizePath(data.path)
 
   // 服务端推送说明该路径已有新内容，清除可能残留的 deleteAck pending 防止 Ack 删除新 hash
   // Server push means path has new content; clear stale deleteAck pending to protect newly-written hash
-  plugin.pendingFileDeleteAcks.delete(data.path)
-  if (isPathExcluded(data.path, plugin)) {
+  plugin.pendingFileDeleteAcks?.delete?.(data.path)
+  if (isPathExcluded(normalizedPath, plugin)) {
     plugin.recordSyncCompleted('file', data.pageIndex);
     return
   }
   if (isLargeBinarySyncRisk(data.size, plugin)) {
-    dump(`Skip file download for large attachment (${describeBinarySyncLimit(plugin)} limit): ${data.path}`, data.size)
-    notifyLargeFileSkipped(plugin, data.path, data.size, `Fast Note Sync skipped large file download: ${data.path}`)
+    dump(`Skip file download for large attachment (${describeDownloadLimit(plugin)} limit): ${normalizedPath}`, data.size)
+    notifyLargeFileSkipped(plugin, normalizedPath, data.size, `Fast Note Sync skipped large file download: ${normalizedPath}`)
     plugin.recordSyncCompleted('file', data.pageIndex);
     return
   }
 
   // 按需预览从首次同步起生效，不能依赖首次同步已经成功完成。
-  if (plugin.settings.cloudPreviewEnabled) {
-    if (plugin.settings.cloudPreviewTypeRestricted) {
-      // 开启了类型限制：仅跳过受限类型 (图片、视频、音频、PDF)
-      const ext = data.path.substring(data.path.lastIndexOf(".")).toLowerCase();
-      if (FileCloudPreview.isRestrictedType(ext)) {
-        dump(`Cloud Preview: Skipping restricted file download: ${data.path}`);
-        plugin.recordSyncCompleted('file', data.pageIndex);
-        return;
-      }
-    } else {
-      // 未开启类型限制：由于启用了云预览，跳过所有附件下载
-      dump(`Cloud Preview: Skipping all file downloads: ${data.path}`);
-      plugin.recordSyncCompleted('file', data.pageIndex);
-      return;
-    }
+  if (shouldSkipForCloudPreview(normalizedPath, plugin)) {
+    dump(`Cloud Preview: Skipping file download: ${normalizedPath}`);
+    plugin.recordSyncCompleted('file', data.pageIndex);
+    return;
   }
 
-  // 等待并发槽位，防止大量并发下载导致内存耗尽
-  const slotKey = `download_${data.path}`
-  if (!await plugin.concurrencyLimiter.waitForSlot(slotKey, false, -10)) return;
+  // 网络流量策略：暂缓下载时不建下载会话、不写 hash/基线、不推进同步时间、不删除任何文件
+  const readonlyKeep = shouldKeepReadonlyMissing(normalizedPath, data.revision || "", plugin);
+  if (readonlyKeep.keep) {
+    skipReadonlyMissing(normalizedPath, data.pageIndex, plugin, readonlyKeep.newlyKept);
+    return;
+  }
+  const downloadDeferral = plugin.trafficPolicy?.evaluateDownloadDeferral(data.path, data.size)
+  if (downloadDeferral?.defer) {
+    dump(`Traffic policy deferred download (${downloadDeferral.reason}): ${data.path}`, data.size)
+    noteTrafficDeferred(plugin, data.path, "download", data.size, downloadDeferral.reason!, { pageIndex: data.pageIndex })
+    return
+  }
+
+  const slotKey = `download_${normalizedPath}`
+  const waiting = waitingDownloads.get(plugin) ?? new Set<{ path: string; deleted: boolean }>()
+  waitingDownloads.set(plugin, waiting)
+  const request = { path: normalizedPath, deleted: false }
+  waiting.add(request)
+  const limiter = plugin.concurrencyLimiter
+  const large = data.size >= LARGE_TRANSFER
+  let acquired: boolean
+  if (typeof limiter?.waitForDownload === "function") {
+    acquired = await limiter.waitForDownload(slotKey, large)
+  } else if (typeof limiter?.waitForSlot === "function") {
+    acquired = await limiter.waitForSlot(slotKey, false, large ? -20 : -10)
+  } else {
+    acquired = true
+  }
+  if (!acquired) {
+    waiting.delete(request)
+    dump(`File download aborted (concurrency slot cancelled): ${normalizedPath}`)
+    return
+  }
 
   try {
-    // 等待并发槽位时用户可能开启云预览，旧排队任务也必须遵守当前设置。
-    if (plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted ||
-      FileCloudPreview.isRestrictedType(data.path.substring(data.path.lastIndexOf(".")).toLowerCase()))) {
-      plugin.concurrencyLimiter.releaseSlot(slotKey);
+    // 等待并发槽位时设置或本地文件可能变化，旧排队任务也必须重新判断。
+    const readonlyKeepAfterSlot = shouldKeepReadonlyMissing(normalizedPath, data.revision || "", plugin);
+    if (readonlyKeepAfterSlot.keep) {
+      skipReadonlyMissing(normalizedPath, data.pageIndex, plugin, readonlyKeepAfterSlot.newlyKept);
+      plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+      return;
+    }
+    if (shouldSkipForCloudPreview(normalizedPath, plugin)) {
+      dump(`Cloud Preview: Skipping file download (re-check after slot): ${normalizedPath}`);
+      plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
       plugin.recordSyncCompleted('file', data.pageIndex);
       return;
     }
-    // 下载内存缓冲控制：如果当前内存中待写盘的分块过多，由于下载是异步触发的，此处等待
-    while (currentDownloadBufferBytes > MAX_DOWNLOAD_BUFFER_BYTES) {
+    if (request.deleted || !plugin.settings.syncEnabled || isPathExcluded(normalizedPath, plugin)) {
+      plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+      plugin.recordSyncCompleted('file', data.pageIndex);
+      return;
+    }
+    // 下载内存缓冲控制：等待期间若连接断开或插件卸载立即退出，避免无限空等
+    while (!request.deleted && currentDownloadBufferBytes > MAX_DOWNLOAD_BUFFER_BYTES) {
+      if (!isConnectedDownload(plugin) || isPluginUnloading) {
+        plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+        return;
+      }
       await sleep(200);
     }
+    if (!isConnectedDownload(plugin)) {
+      plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+      return;
+    }
+    if (request.deleted || !plugin.settings.syncEnabled || isPathExcluded(normalizedPath, plugin)) {
+      plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+      plugin.recordSyncCompleted('file', data.pageIndex);
+      return;
+    }
 
-    dump(`Receive file sync update(download): `, data.path)
-    const tempKey = `temp_${data.path}`
+    dump(`Receive file sync update(download): `, normalizedPath)
+    const tempKey = `temp_${normalizedPath}`
     // 服务端历史数据可能存秒级 mtime/ctime（#461），落盘/比较前先归一化为毫秒
     // Legacy server rows may hold second-scale mtime/ctime (#461); normalize to milliseconds
     const tempSession: FileDownloadSession = {
-      commitGuard: captureDownloadGuard(plugin, data.path),
-      path: data.path,
+      commitGuard: captureDownloadGuard(plugin, normalizedPath),
+      path: normalizedPath,
       contentHash: data.contentHash,
       revision: data.revision,
-      ctime: normalizeServerTimestamp(data.ctime),
-      mtime: normalizeServerTimestamp(data.mtime),
+      ctime: normalizeDownloadTimestamp(data.ctime),
+      mtime: normalizeDownloadTimestamp(data.mtime),
       lastTime: data.lastTime,
       sessionId: "",
       totalChunks: 0,
@@ -1343,19 +1687,408 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       lastActivityAt: Date.now(),
       ...createDownloadStorage(plugin, `init_${data.pathHash}`, data.size),
     }
+    sessionRuntimeMap.set(tempSession, {
+      lastActivityAt: Date.now(),
+      completing: false,
+    })
     plugin.fileDownloadSessions.set(tempKey, tempSession)
+    touchProgressActivity(plugin)
 
     const requestData = {
       vault: plugin.settings.vault,
-      path: data.path,
+      path: normalizedPath,
       pathHash: data.pathHash,
     }
-    void plugin.websocket.SendMessage("FileChunkDownload", requestData)
-    plugin.totalFilesToDownload++
+    if (typeof plugin.totalFilesToDownload === "number") plugin.totalFilesToDownload++
+    // 大附件优先走 HTTP Range 断点续传。前置条件：fetch 网络库（requestUrl 读不到响应头，无法校验 206 /
+    // Content-Range / ETag）且服务端下发了 revision（Range 请求原样携带 FileDTO.Revision 作为 rangeRevision，让服务端按当前版本校验，
+    // 并要求返回精确的强 ETag "fns-rev-<revision>"；旧端缺 revision 或不认该参数时安全回退到 WebSocket 分片）。
+    // 同一进程内断线后，下一轮按（账号、库、路径、revision、大小）找到已验分片，只补拉缺失的分片。
+    // Large attachments try HTTP Range resumable download first. Preconditions: the fetch network
+    // library (requestUrl cannot read response headers to verify 206 / Content-Range / ETag) and a
+    // revision string from the server (the Range request carries the raw FileDTO.Revision as rangeRevision so the server validates
+    // against the current revision and must return the exact strong ETag "fns-rev-<revision>"; an older
+    // server without a revision or without the parameter falls back safely to WebSocket chunks).
+    // After a disconnect within one process, the next round looks up validated chunks by (account, vault,
+    // path, revision, size) and fetches only the missing ones.
+    if (large && plugin.settings.networkLibrary !== "requestUrl" && isRangeRevision(data.revision)) {
+      const outcome = await startRangeDownload(tempSession, plugin)
+      if (outcome !== "done" && sessionRuntimeMap.get(tempSession)?.revoked) return
+      if (outcome === "done") return
+      if (request.deleted || !isConnectedDownload(plugin)) {
+        for (const [key, pending] of Array.from(plugin.fileDownloadSessions.entries())) {
+          if (pending === tempSession) plugin.fileDownloadSessions.delete(key)
+        }
+        plugin.concurrencyLimiter?.releaseSlot?.(slotKey)
+        return
+      }
+      dump(`Range download unsupported (${outcome}), falling back to chunked download: ${normalizedPath}`)
+    }
+    const sent = typeof plugin.websocket?.SendMessage === "function"
+      ? await plugin.websocket.SendMessage("FileChunkDownload", requestData)
+      : undefined
+    if (sessionRuntimeMap.get(tempSession)?.revoked) return
+    if (sent === false) {
+      for (const [key, pending] of Array.from(plugin.fileDownloadSessions.entries())) {
+        if (pending === tempSession) plugin.fileDownloadSessions.delete(key)
+      }
+      if (typeof plugin.totalFilesToDownload === "number") plugin.totalFilesToDownload = Math.max(0, plugin.totalFilesToDownload - 1)
+      plugin.concurrencyLimiter?.releaseSlot?.(slotKey)
+      if (typeof plugin.fileSyncTasks?.failed === "number") plugin.fileSyncTasks.failed++
+      plugin.recordSyncCompleted('file', data.pageIndex)
+      return
+    }
     // lastFileSyncTime advances when the download commits, so a failed download stays eligible.
   } catch (e) {
-    plugin.concurrencyLimiter.releaseSlot(slotKey)
+    if (request.deleted) return
+    const pending = plugin.fileDownloadSessions.get(`temp_${normalizedPath}`)
+    if (pending && sessionRuntimeMap.get(pending)?.revoked) return
+    for (const [key, session] of Array.from(plugin.fileDownloadSessions?.entries?.() ?? [])) {
+      if (session.path === normalizedPath && !session.sessionId) plugin.fileDownloadSessions.delete(key)
+    }
+    plugin.concurrencyLimiter?.releaseSlot?.(slotKey)
     throw e;
+  } finally {
+    waiting.delete(request)
+  }
+}
+
+/**
+ * 用 HTTP Range 分片下载一个大附件会话。成功时把会话就地升级为带 sessionId / totalChunks / 存储
+ * 的正式会话并经既有的 processDownloadedChunk 管道落盘、计数、完成，组装与提交路径完全复用。
+ * 返回 "fallback" 表示服务端不支持 Range（200 / 416 / 无 ETag / 网络库不符），已清掉本会话写过的
+ * 分片并把会话恢复成 temp_ 状态，由调用方按原 WebSocket 分片下载继续；"done" 表示已进入完成或失败
+ * 流程（含删除、断线、版本变化），调用方不再做任何事。
+ *
+ * Downloads one large-attachment session over HTTP Range chunks. On success the session is promoted
+ * in place to a full session (sessionId / totalChunks / storage) and every chunk goes through the
+ * existing processDownloadedChunk pipeline for disk writes, counters and completion, so assembly and
+ * commit are reused unchanged. Returns "fallback" when the server does not support Range (200 / 416 /
+ * no ETag / wrong network library): any chunks written here are removed and the session is restored to
+ * its temp_ state so the caller continues with the WebSocket chunk download. "done" means the session
+ * already entered its completion or failure path (delete, disconnect, version change) and the caller
+ * must do nothing more.
+ */
+/** 续传缓存按插件实例隔离；淘汰 / 作废时同步删除磁盘分片目录 */
+// The resume cache is per plugin instance; eviction / expiry also removes the chunk directory on disk
+const rangeResumeCaches = new WeakMap<FastSync, RangeResumeCache>()
+/**
+ * 续传作用域世代：账号 / 库 / 实际端点切换时递增。会话开始时记录世代，断线 / 失败收尾只有仍是
+ * 当前世代才允许把分片重新挂入续传缓存；切换后的晚到收尾因世代已变而直接作废清理。
+ * Resume scope generation: incremented on account / vault / actual-endpoint switch. A session records the
+ * generation when it starts; disconnect / failure cleanup only parks chunks when it is still the current
+ * generation, so a late cleanup after a switch discards them instead of re-registering.
+ */
+const rangeResumeGenerations = new WeakMap<FastSync, number>()
+function rangeResumeGeneration(plugin: FastSync): number {
+  return rangeResumeGenerations.get(plugin) || 0
+}
+function rangeResumeCache(plugin: FastSync): RangeResumeCache {
+  let cache = rangeResumeCaches.get(plugin)
+  if (!cache) {
+    cache = new RangeResumeCache()
+    cache.onEvict((entry) => {
+      void removeChunks(plugin, { path: "", sessionId: entry.sessionId, ctime: 0, mtime: 0, lastTime: 0, totalChunks: entry.totalChunks, size: entry.size, tempDir: getTempChunksDir(plugin, entry.sessionId) })
+        .catch(e => dumpError(`Resume entry chunk cleanup failed for ${entry.sessionId}`, e))
+    })
+    rangeResumeCaches.set(plugin, cache)
+  }
+  return cache
+}
+
+/** 账号或库切换：所有已验分片都不再属于当前上下文，整体作废 */
+// Account or vault switch: no validated chunk belongs to the current context any more, drop them all
+export function clearRangeResume(plugin: FastSync): void {
+  // 递增作用域世代：晚到的断线 / 失败收尾即使发生在清缓存之后，也会因世代已变而直接作废，不再重新挂起
+  // Bump the scope generation: late disconnect / failure cleanup that runs after this clear sees a newer
+  // generation and discards instead of parking the chunks back
+  rangeResumeGenerations.set(plugin, rangeResumeGeneration(plugin) + 1)
+  // 已挂入续传缓存的条目：淘汰钩子按各自 entry.sessionId 删除自有临时分片目录，绝不清空整个 temp-chunks 基础目录
+  // Entries already parked in the resume cache: the eviction hook removes each entry's own chunk directory by
+  // entry.sessionId, never the whole temp-chunks base directory
+  rangeResumeCaches.get(plugin)?.clear()
+  // 进行中的 Range 会话立即中止：世代已变，其收尾不会再挂回续传缓存，只负责清理自有分片目录
+  // Abort in-flight Range sessions immediately: the generation has changed, so their cleanup will not park
+  // them back and will only remove their own chunk directory
+  for (const session of plugin.fileDownloadSessions?.values() ?? []) {
+    const rt = sessionRuntimeMap.get(session)
+    if (rt?.rangeAbort) {
+      rt.completing = true
+      rt.rangeAbort.abort()
+    }
+  }
+}
+
+class RangeUnsupportedError extends Error {}
+class RangeVersionChangedError extends Error {}
+
+/**
+ * 用 HTTP Range 分片下载一个大附件会话，支持同一进程内断线后续传。
+ * 会话以进程内唯一 ID 登记，分片写入经既有的 processDownloadedChunk 串行管道落盘、计数、完成，
+ * 组装与提交路径完全复用。断线 / 网络中断时不计失败、不丢已验分片：会话转入续传缓存并释放名额，
+ * 下一轮同（账号、库、路径、revision、大小）再到达时只补拉缺失分片。
+ * 返回非 "done" 的字符串表示服务端不支持 Range（200 / 416 / ETag 不是 "fns-rev-<revision>" / 网络库不符），
+ * 字符串即原因，已清掉本会话写过的分片并把会话恢复成 temp_ 状态，由调用方按原 WebSocket 分片下载继续；
+ * "done" 表示已进入完成、续传挂起或失败流程，调用方不再做任何事。
+ *
+ * Downloads one large-attachment session over HTTP Range chunks with cross-reconnect resume within
+ * the process. The session is registered under a process-unique id; chunk writes go through the
+ * existing serial processDownloadedChunk pipeline for disk, counters and completion, so assembly and
+ * commit are reused unchanged. A disconnect / network error is neither a failure nor a loss of
+ * validated chunks: the session moves to the resume cache, its slot is released, and the next round
+ * with the same (account, vault, path, revision, size) fetches only the missing chunks.
+ * Returns a reason string when the server does not support Range (200 / 416 / an ETag other than
+ * "fns-rev-<revision>" / wrong network library): chunks written here are removed and the session is
+ * restored to its temp_ state so the caller continues with the WebSocket chunk download.
+ * "done" means the session already entered completion, resume-park or failure and the caller must do
+ * nothing more.
+ */
+const startRangeDownload = async function (tempSession: FileDownloadSession, plugin: FastSync): Promise<string> {
+  const rt = sessionRuntimeMap.get(tempSession)
+  const tempKey = `temp_${tempSession.path}`
+  const size = tempSession.size
+  const revision = tempSession.revision ?? ""
+  if (!rt || rt.revoked || rt.completing || !Number.isSafeInteger(size) || size < LARGE_TRANSFER || !isRangeRevision(revision)) return "preconditions not met"
+  const totalChunks = Math.ceil(size / RANGE_CHUNK_SIZE)
+  const cache = rangeResumeCache(plugin)
+  // 记录本次会话开始时的作用域世代：切换清缓存后，晚到的断线 / 失败收尾不得把分片重新挂入缓存
+  // Record the scope generation when this session starts: after a switch clear, late disconnect / failure
+  // cleanup must not park the chunks back into the cache
+  const resumeGeneration = rangeResumeGeneration(plugin)
+  // 续传键含实际服务端端点（runApi 优先，与 Range 请求同源）：同 token 同名库但切到另一端点时不复用旧端点的分片。
+  // 键只在内存中使用，含 token，不写日志、不落盘
+  // The resume key includes the actual server endpoint (runApi first, same base the Range requests use):
+  // the same token and vault name on another endpoint never reuses the old endpoint's chunks.
+  // The key stays in memory only; it contains the token and is never logged or written to disk
+  const key = resumeKey({
+    token: plugin.settings.apiToken ?? "",
+    endpoint: (plugin.runApi || plugin.settings.api || "").replace(/\/+$/, ""),
+    vault: plugin.settings.vault ?? "",
+    path: tempSession.path,
+    revision,
+    size,
+  })
+  const reused = cache.get(key)
+  // 活跃会话接管目录，避免缓存淘汰误删在用分片。
+  if (reused) cache.forget(key)
+  // 同一（账号、端点、库、路径）下 revision 或大小已变化的挂起分片永远无法再续传（文件已变），立即作废清理，
+  // 不等 LRU / 过期；端点、库不同的条目不属本上下文，由 LRU / 过期处理
+  // Parked chunks for the same (account, endpoint, vault, path) whose revision or size no longer match
+  // can never be resumed (the file changed): invalidate and clean them now instead of waiting for LRU /
+  // expiry; entries for another endpoint or vault are not this context's business and wait for LRU / expiry
+  const [curToken, curEndpoint, curVault] = JSON.parse(key) as [string, string, string, string]
+  cache.deleteWhere((k, entry) => {
+    if (k === key) return false
+    const [token, endpoint, vault] = JSON.parse(k) as [string, string, string, string]
+    return token === curToken && endpoint === curEndpoint && vault === curVault && entry.path === tempSession.path
+  })
+  const sessionId = reused?.sessionId ?? newRangeSessionId()
+  const verified = reused?.verified ?? new Set<number>()
+  const abort = new AbortController()
+  rt.rangeAbort = abort
+
+  // 就地升级为正式会话：以唯一 sessionId 为键登记并指定分片目录，撤掉 temp_ 键
+  // Promote in place: register under the unique sessionId with its chunk directory, drop the temp_ key
+  Object.assign(tempSession, { sessionId, totalChunks, downloadedChunks: new Set<number>(verified), tempDir: getTempChunksDir(plugin, sessionId), chunks: undefined })
+  plugin.fileDownloadSessions.delete(tempKey)
+  plugin.fileDownloadSessions.set(sessionId, tempSession)
+  if (!plugin.isSyncing && typeof plugin.totalChunksToDownload === "number") {
+    plugin.totalChunksToDownload += totalChunks
+  }
+  if (verified.size > 0) {
+    if (typeof plugin.downloadedChunksCount === "number") plugin.downloadedChunksCount += verified.size
+    touchProgressActivity(plugin)
+  }
+  SyncLogManager.getInstance().addOrUpdateLog({
+    id: sessionId, type: 'receive', action: 'FileDownload', path: tempSession.path, status: 'pending',
+    progress: totalChunks === 0 ? 100 : Math.floor((verified.size / totalChunks) * 100),
+    message: reused ? `Range download resumed: ${verified.size}/${totalChunks} chunks reused` : `Range download ${totalChunks} x ${RANGE_CHUNK_SIZE >> 10} KB`
+  });
+
+  const api = new HttpApiService(plugin)
+  const expectedETag = expectedRangeETag(revision)
+
+  const sameScope = () => curToken === (plugin.settings.apiToken ?? "") && curVault === (plugin.settings.vault ?? "") &&
+    curEndpoint === (plugin.runApi || plugin.settings.api || "").replace(/\/+$/, "")
+  const shouldStop = () => {
+    const live = sessionRuntimeMap.get(tempSession)
+    return !live || live.revoked || live.completing || plugin.fileDownloadSessions.get(sessionId) !== tempSession
+  }
+
+  /** 断线 / 网络中断：把已验分片挂入续传缓存，释放名额，不计失败、不记页（下一轮重试） */
+  // Disconnect / network error: park validated chunks in the resume cache, release the slot, count no
+  // failure and no page (the next round retries)
+  const parkForResume = async () => {
+    abort.abort()
+    const kept = new Set(tempSession.downloadedChunks ?? [])
+    plugin.fileDownloadSessions.delete(sessionId)
+    releaseSessionMemory(tempSession)
+    releaseDownloadOwner(plugin, tempSession)
+    if (!plugin.isSyncing && typeof plugin.totalChunksToDownload === "number") {
+      plugin.totalChunksToDownload = Math.max(0, plugin.totalChunksToDownload - totalChunks)
+      plugin.downloadedChunksCount = Math.max(0, plugin.downloadedChunksCount - kept.size)
+    }
+    if (typeof plugin.totalFilesToDownload === "number") plugin.totalFilesToDownload = Math.max(0, plugin.totalFilesToDownload - 1)
+    if (kept.size === 0 || resumeGeneration !== rangeResumeGeneration(plugin)) {
+      if (tempSession.tempDir) {
+        try { await removeChunks(plugin, tempSession) } catch (e) { dumpError(`Resume park chunk cleanup failed for ${sessionId}`, e) }
+      }
+      cache.delete(key)
+    } else {
+      cache.put(key, { sessionId, totalChunks, size, revision, path: tempSession.path, verified: kept, createdAt: reused?.createdAt ?? Date.now(), lastUsedAt: Date.now() })
+      dump(`Range download parked for resume: ${tempSession.path} ${kept.size}/${totalChunks} chunks kept`)
+    }
+    plugin.concurrencyLimiter?.releaseSlot?.(tempSession.initialSlotKey || `download_${tempSession.path}`)
+  }
+
+  /** 服务端不支持：清掉本会话写过的分片（含续传缓存里的），恢复 temp_ 状态交给 WebSocket 分片 */
+  // Unsupported server: remove every chunk written for this session (and the resume entry), restore the
+  // temp_ state and hand over to the WebSocket chunk download
+  const restoreForFallback = async () => {
+    abort.abort()
+    plugin.fileDownloadSessions.delete(sessionId)
+    cache.delete(key)
+    if (!plugin.isSyncing && typeof plugin.totalChunksToDownload === "number") {
+      plugin.totalChunksToDownload = Math.max(0, plugin.totalChunksToDownload - totalChunks)
+    }
+    if (typeof plugin.downloadedChunksCount === "number") plugin.downloadedChunksCount = Math.max(0, plugin.downloadedChunksCount - (tempSession.downloadedChunks?.size ?? 0))
+    if (tempSession.tempDir) {
+      try { await removeChunks(plugin, tempSession) } catch (e) { dumpError(`Range fallback chunk cleanup failed for ${sessionId}`, e) }
+    }
+    Object.assign(tempSession, createDownloadStorage(plugin, `init_${sessionId.slice(6)}`, size), { sessionId: "", totalChunks: 0 })
+    plugin.fileDownloadSessions.set(tempKey, tempSession)
+  }
+
+  const writeChunk = (index: number, bytes: ArrayBuffer) => new Promise<void>((resolve, reject) => {
+    // 与 WebSocket 分片同一条按会话串行的链：分片写入严格串行，完成判定不会被并发打乱
+    // The same per-session serial chain the WebSocket chunks use: chunk writes are strictly serial and
+    // completion detection cannot be scrambled by concurrency
+    const prev = chunkProcessingChains.get(sessionId) ?? Promise.resolve()
+    const next = prev.then(async () => {
+      if (!shouldStop()) await processDownloadedChunk(sessionId, index, bytes, plugin)
+    }).catch(reject).finally(() => {
+      if (chunkProcessingChains.get(sessionId) === next) chunkProcessingChains.delete(sessionId)
+    })
+    chunkProcessingChains.set(sessionId, next)
+    next.then(resolve, reject)
+  })
+
+  try {
+    await runRangeWindow({
+      totalChunks,
+      signal: abort.signal,
+      shouldStop,
+      skip: verified,
+      fetchChunk: async (index) => {
+        const start = index * RANGE_CHUNK_SIZE
+        const end = Math.min(size, start + RANGE_CHUNK_SIZE) - 1
+        await plugin.trafficPolicy?.throttle?.("download", end - start + 1, abort.signal)
+        if (shouldStop() || abort.signal.aborted || !isConnectedDownload(plugin) || !sameScope()) throw new Error("Range interrupted")
+        const span = syncDiagnostics.syncPerf?.start?.("download")
+        let received = 0
+        const timeout = new AbortController()
+        const timer = window.setTimeout(() => timeout.abort(), RANGE_REQUEST_TIMEOUT_MS)
+        const onAbort = () => timeout.abort()
+        abort.signal.addEventListener("abort", onAbort, { once: true })
+        let res: Awaited<ReturnType<HttpApiService["readAttachmentRange"]>>
+        try {
+          res = await api.readAttachmentRange(tempSession.path, start, end, revision, expectedETag, timeout.signal)
+          received = res.bytes?.byteLength ?? 0
+        } catch (error) {
+          // 旧端预检可能直接拒绝首次请求；已有断点或会话中断时不能降级。
+          if ((error as Error)?.name === "TypeError" && start === 0 && !reused && !shouldStop()
+            && !timeout.signal.aborted && isConnectedDownload(plugin) && sameScope()) {
+            throw new RangeUnsupportedError("initial fetch unavailable")
+          }
+          throw error
+        } finally {
+          span?.end?.(received)
+          window.clearTimeout(timer)
+          abort.signal.removeEventListener("abort", onAbort)
+        }
+        if (shouldStop()) return
+        if (!sameScope()) throw new Error("Range scope changed")
+        if (res.bytes === null) {
+          // 非 206：响应体已取消；200 / 416 是不支持，412 是版本变化
+          // Non-206: body already cancelled; 200 / 416 mean unsupported, 412 means version change
+          const verdict = validateRangeResponse({ status: res.status, contentRange: null, etag: null, byteLength: 0, start, end, size, revision })
+          if (verdict.kind === "version-changed") throw new RangeVersionChangedError(`Remote file changed during range download: ${tempSession.path} (${verdict.reason})`)
+          if (verdict.kind === "fallback") throw new RangeUnsupportedError(verdict.reason)
+          throw new RangeUnsupportedError(`unexpected non-206 status ${res.status}`)
+        }
+        const verdict = validateRangeResponse({
+          status: res.status, contentRange: res.contentRange, etag: res.etag,
+          byteLength: res.bytes.byteLength, start, end, size, revision,
+        })
+        if (verdict.kind === "chunk") {
+          await writeChunk(index, res.bytes)
+          return
+        }
+        if (verdict.kind === "version-changed") {
+          throw new RangeVersionChangedError(`Remote file changed during range download: ${tempSession.path} (${verdict.reason})`)
+        }
+        throw new RangeUnsupportedError(verdict.reason)
+      },
+    })
+    if (rt.revoked || abort.signal.aborted) throw new Error("Range interrupted")
+    // 全部分片已落盘：组装流程接管分片目录并在完成后清理，续传条目不再需要（只解除登记，不删目录）
+    // Every chunk is on disk: assembly now owns the chunk directory and cleans up when done, so the
+    // resume entry is dropped (unregister only, the directory is left for assembly)
+    cache.forget(key)
+    return "done"
+  } catch (e) {
+    if (e instanceof RangeUnsupportedError && !shouldStop()) {
+      await restoreForFallback()
+      return e.message
+    }
+    // 版本变化：绝不拼接，连同续传分片一起作废，按失败归账
+    // Version change: never stitch; discard the resumed chunks too and book as a failure
+    if (e instanceof RangeVersionChangedError) {
+      cache.delete(key)
+      if (shouldStop()) return "done"
+      rt.completing = true
+      await failFileDownloadSession(plugin, tempSession, `Range download failed: ${formatDownloadError(e)}`)
+      return "done"
+    }
+    // 断线 / 取消 / 删除 / 卸载 / 网络错误：不计失败
+    // Disconnect / cancel / delete / unload / network error: not a failure
+    // 被远端删除或轮次中止撤销（撤销时连接仍在）：这份分片不再有效，连同续传条目一起作废
+    // Revoked by a remote delete or a round abort (the connection is still up): these chunks are no
+    // longer valid; discard them together with the resume entry
+    if (rt.revoked && isConnectedDownload(plugin)) {
+      plugin.fileDownloadSessions.delete(sessionId)
+      cache.delete(key)
+      if (tempSession.tempDir) {
+        try { await removeChunks(plugin, tempSession) } catch (err) { dumpError(`Revoked range chunk cleanup failed for ${sessionId}`, err) }
+      }
+      return "done"
+    }
+    // 断线 / 卸载 / 取消（连接已不在）：已验分片挂入续传缓存，下一轮同键续传
+    // Disconnect / unload / cancel (the connection is gone): park validated chunks for the next round
+    if (!isConnectedDownload(plugin) || isPluginUnloading || rt.revoked) {
+      await parkForResume()
+      return "done"
+    }
+    // 连接仍在但请求本身失败（HTTP 5xx / DNS / 超时）：按既有失败路径归账以便状态栏如实显示；
+    // 已验分片仍留在续传缓存里，下一轮只补拉缺失部分。账号 / 库 / 端点切换后世代已变的会话除外：
+    // 其分片不再挂回缓存，直接留给失败清理删除。失败清理会删 tempDir，先解除引用让目录留在磁盘上。
+    // Still connected but the request itself failed (HTTP 5xx / DNS / timeout): book through the existing
+    // failure path so the status bar reflects it; validated chunks stay in the resume cache and the next
+    // round fetches only what is missing — unless the account / vault / endpoint switch bumped the scope
+    // generation, in which case the chunks are not parked back and the failure cleanup removes them. The
+    // failure cleanup removes tempDir, so detach it first to leave the directory on disk for the resume entry.
+    const kept = new Set(tempSession.downloadedChunks ?? [])
+    if (kept.size > 0 && resumeGeneration === rangeResumeGeneration(plugin)) {
+      cache.put(key, { sessionId, totalChunks, size, revision, path: tempSession.path, verified: kept, createdAt: reused?.createdAt ?? Date.now(), lastUsedAt: Date.now() })
+      tempSession.tempDir = undefined
+      tempSession.downloadedChunks = undefined
+    }
+    rt.completing = true
+    await failFileDownloadSession(plugin, tempSession, `Range download failed: ${formatDownloadError(e)}`)
+    return "done"
+  } finally {
+    rt.rangeAbort = undefined
+    chunkProcessingChains.delete(sessionId)
   }
 }
 
@@ -1364,8 +2097,11 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
  */
 export const receiveFileSyncDelete = async function (data: ReceivePathMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return
+  const normalizedPath = normalizePath(data.path)
+  // 服务端删除到达：路径不再需要保留流量策略的延迟/放行记录
+  plugin.trafficPolicy?.clearPath?.(data.path)
 
-  if (isPathExcluded(data.path, plugin)) {
+  if (isPathExcluded(normalizedPath, plugin)) {
     plugin.recordSyncCompleted('file', data.pageIndex);
     return
   }
@@ -1373,8 +2109,33 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
   // Cloud preview only avoids downloading attachments. A server deletion must still remove a
   // local copy; skipping it left deleted attachments on the device to be uploaded again.
 
-  dump(`Receive file delete: `, data.path)
-  const normalizedPath = normalizePath(data.path)
+  dump(`Receive file delete: `, normalizedPath)
+  if (plugin.fileHashManager.isReadonlyMissing?.(normalizedPath)) {
+    plugin.fileHashManager.removeFileHash(normalizedPath);
+    plugin.fileHashManager.clearReadonlyMissing?.(normalizedPath);
+  }
+  for (const request of waitingDownloads.get(plugin) ?? []) {
+    if (request.path === normalizedPath) request.deleted = true
+  }
+  // Revoke synchronously, before waiting on disk or the path lock. Never sweep a later recreation.
+  const cancelled: Promise<void>[] = []
+  for (const [key, session] of Array.from(plugin.fileDownloadSessions?.entries?.() ?? [])) {
+    if (normalizePath(session.path) !== normalizedPath) continue
+    plugin.fileDownloadSessions.delete(key)
+    const rt = sessionRuntimeMap.get(session)
+    forgetDownload(plugin, session.sessionId)
+    if (rt?.revoked) continue
+    if (rt) { rt.revoked = true; rt.completing = true; rt.rangeAbort?.abort() }
+    const slotKey = session.initialSlotKey || `download_${normalizedPath}`
+    cancelled.push(cleanupFileDownloadSession(plugin, session).finally(() => {
+      plugin.concurrencyLimiter?.releaseSlot?.(slotKey)
+    }))
+  }
+  // 远端已删除该路径：之前断线时挂起的续传分片也不再有效，一并作废
+  // The remote deleted this path: chunks parked for resume by an earlier disconnect are no longer
+  // valid either; drop them too
+  rangeResumeCaches.get(plugin)?.deleteWhere((_key, entry) => entry.path === normalizedPath)
+
   let keptLocal: TFile | null = null
 
   await plugin.lockManager.withLock(normalizedPath, async () => {
@@ -1390,7 +2151,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
       // false and the live setting decides
       if (!(plugin.syncRoundReadonly || plugin.settings.readonlySyncEnabled)) {
         const baseHash = plugin.fileHashManager.getPathHash(normalizedPath)
-        let changed = plugin.pendingUploadHashes.has(normalizedPath)
+        let changed = plugin.pendingUploadHashes?.has?.(normalizedPath) ?? false
         if (!changed && baseHash !== null) {
           let localHash = plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size)
           if (localHash === null && !isLargeBinarySyncRisk(file.stat.size, plugin)) localHash = await hashFileAsync(plugin.app, normalizedPath)
@@ -1415,19 +2176,19 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
       }
       plugin.addIgnoredFile(normalizedPath)
       // 记录待删除路径
-      plugin.lastSyncPathDeleted.add(normalizedPath)
+      plugin.lastSyncPathDeleted?.add(normalizedPath)
       try {
         await plugin.app.fileManager.trashFile(file)
         // 服务端推送删除,从哈希表中移除
         plugin.fileHashManager.removeFileHash(normalizedPath)
         plugin.lastSyncMtime.delete(normalizedPath)
         // 更新同步时间
-        advanceLiveSyncTime(plugin, "lastFileSyncTime", data.lastTime)
+        if (typeof advanceLiveSyncTime === "function") advanceLiveSyncTime(plugin, "lastFileSyncTime", data.lastTime)
       } finally {
         // 延时 500ms 清理
         window.setTimeout(() => {
-          plugin.removeIgnoredFile(normalizedPath)
-          plugin.lastSyncPathDeleted.delete(normalizedPath)
+          plugin.removeIgnoredFile?.(normalizedPath)
+          plugin.lastSyncPathDeleted?.delete(normalizedPath)
         }, 500);
       }
     }
@@ -1441,6 +2202,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
     plugin.fileSyncTasks.failed++
   });
 
+  await Promise.all(cancelled)
   plugin.recordSyncCompleted('file', data.pageIndex)
   if (keptLocal) void fileModify(keptLocal, plugin)
 }
@@ -1536,14 +2298,26 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
  */
 export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkDownloadMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return
+  if (plugin.fileDownloadSessions.has(data.sessionId) || revokedDownloads.get(plugin)?.has(data.sessionId)) return
+  const normalizedPath = normalizePath(data.path)
+  // 防御性校验：即使服务端直接下发分片下载，也绝不接收已排除路径
+  if (isPathExcluded(normalizedPath, plugin)) {
+    const pending = plugin.fileDownloadSessions.get(`temp_${normalizedPath}`)
+    if (pending) {
+      await cleanupFileDownloadSession(plugin, pending)
+      plugin.concurrencyLimiter?.releaseSlot?.(pending.initialSlotKey || `download_${normalizedPath}`)
+    }
+    dump(`File chunk download ignored (excluded): ${normalizedPath}`)
+    return
+  }
 
-  dump(`Receive file chunk download: `, data.path, data.sessionId, `totalChunks: ${data.totalChunks}`)
+  dump(`Receive file chunk download: `, normalizedPath, data.sessionId, `totalChunks: ${data.totalChunks}`)
 
   // 打印下载信息 (Print download info)
   dump(
     "文件下载",
     {
-      路径: data.path,
+      路径: normalizedPath,
       文件大小: `${(data.size / 1024 / 1024).toFixed(2)} MB`,
       分片大小: `${(data.chunkSize / 1024).toFixed(0)} KB`,
       分片数量: data.totalChunks,
@@ -1551,20 +2325,24 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
     }
   )
 
-  const tempKey = `temp_${data.path}`
-  const tempSession = plugin.fileDownloadSessions.get(tempKey)
-  // A reply without a pending request (e.g. one sent before a reconnect) must not write to disk.
-  // The reply's metadata describes the server's current version and is used as is.
+  const tempKey = `temp_${normalizedPath}`
+  const tempSession = plugin.fileDownloadSessions.get(tempKey) ?? plugin.fileDownloadSessions.get(`temp_${data.path}`) ??
+    Array.from(plugin.fileDownloadSessions.values()).find(s => !s.sessionId && s.path === normalizedPath)
+  // A reply without a pending request (e.g. one sent before a reconnect, or after the
+  // request was cancelled by a delete) must not create a session or write to disk.
   if (!tempSession) {
-    dump(`Ignore unsolicited file chunk download reply: ${data.path}`)
+    forgetDownload(plugin, data.sessionId)
+    dump(`Ignore unsolicited file chunk download reply: ${normalizedPath}`)
     return
   }
+  // 保留已被 receiveFileSyncRename 重定向后的 tempSession.path，避免被旧 path 覆写
+  const targetPath = tempSession.path || normalizedPath
   // 服务端历史数据可能存秒级 mtime/ctime（#461），落盘/比较前先归一化为毫秒
   // Legacy server rows may hold second-scale mtime/ctime (#461); normalize to milliseconds
   const session: FileDownloadSession = {
     commitGuard: tempSession.commitGuard,
-    path: data.path,
-    contentHash: data.contentHash,
+    path: targetPath,
+    contentHash: data.contentHash ?? tempSession.contentHash,
     // 就绪消息可能不带 revision（旧服务端/服务端未下发就绪字段）；Protobuf 映射在字段缺省时
     // 会给出空串而不是 undefined，所以这里按空值回退，沿用 FileSyncUpdate 建临时会话时拿到的
     // 令牌，否则下载完成后会退化成只写哈希、建不起已确认基线。
@@ -1573,8 +2351,8 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
     // absent and keep the token captured from FileSyncUpdate; otherwise the commit degrades to a
     // plain hash with no confirmed baseline.
     revision: data.revision || tempSession.revision,
-    ctime: normalizeServerTimestamp(data.ctime),
-    mtime: normalizeServerTimestamp(data.mtime),
+    ctime: normalizeDownloadTimestamp(data.ctime),
+    mtime: normalizeDownloadTimestamp(data.mtime),
     lastTime: tempSession.lastTime,
     sessionId: data.sessionId,
     totalChunks: data.totalChunks,
@@ -1585,7 +2363,17 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
     ...createDownloadStorage(plugin, data.sessionId, data.size),
   }
   plugin.fileDownloadSessions.set(data.sessionId, session)
-  plugin.fileDownloadSessions.delete(tempKey)
+  for (const [key, pending] of Array.from(plugin.fileDownloadSessions.entries())) {
+    if (pending === tempSession) plugin.fileDownloadSessions.delete(key)
+  }
+
+  sessionRuntimeMap.set(session, {
+    lastActivityAt: Date.now(),
+    completing: false,
+  })
+  touchProgressActivity(plugin)
+
+  if (plugin.fileDownloadSessions.get(data.sessionId) !== session) return
 
   // 确保临时目录存在 (Ensure temp directory exists)
   // 并发下多个下载会话可能同时 mkdir 同一目录而抛错：catch 后复验是否已存在（并发创建属正常，吞掉）；
@@ -1605,9 +2393,10 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
       }
     }
   }
+  if (plugin.fileDownloadSessions.get(data.sessionId) !== session) return
 
   // 仅在非同步期间(实时监听时)手动增加分片计数。同步期间由 SyncEnd 包装器统一预估
-  if (!plugin.isSyncing) {
+  if (!plugin.isSyncing && typeof plugin.totalChunksToDownload === "number") {
     plugin.totalChunksToDownload += data.totalChunks
   }
 
@@ -1617,8 +2406,8 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
     id: data.sessionId,
     type: 'receive',
     action: 'FileDownload',
-    path: data.path,
-    status: isTotalChunksZero ? 'success' : 'pending',
+    path: normalizedPath,
+    status: 'pending',
     progress: isTotalChunksZero ? 100 : 0
   });
 
@@ -1626,7 +2415,13 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
   if (data.totalChunks === 0) {
     const finalSession = plugin.fileDownloadSessions.get(data.sessionId);
     if (finalSession) {
-      await handleFileChunkDownloadComplete(finalSession, plugin);
+      const finalRt = sessionRuntimeMap.get(finalSession)
+      if (finalRt && !finalRt.completing) {
+        finalRt.completing = true
+        await handleFileChunkDownloadComplete(finalSession, plugin);
+      } else if (!finalRt) {
+        await handleFileChunkDownloadComplete(finalSession, plugin);
+      }
     }
   }
 }
@@ -1714,7 +2509,7 @@ export const checkAndUploadAttachments = async function (plugin: FastSync) {
 export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false || isPluginUnloading) return
 
-  const binaryData = buf instanceof Blob ? await buf.arrayBuffer() : buf
+  const binaryData = typeof Blob !== "undefined" && buf instanceof Blob ? await buf.arrayBuffer() : buf as ArrayBuffer
   if (binaryData.byteLength < 40 || isPluginUnloading) {
     dump(`File chunk download dropped: invalid payload length ${binaryData.byteLength}`)
     return
@@ -1722,13 +2517,32 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
 
   const sessionIdBytes = new Uint8Array(binaryData, 0, 36)
   const sessionId = new TextDecoder().decode(sessionIdBytes)
+  if (revokedDownloads.get(plugin)?.has(sessionId)) return
   const chunkIndexBytes = new Uint8Array(binaryData, 36, 4)
   const view = new DataView(chunkIndexBytes.buffer, chunkIndexBytes.byteOffset, 4)
   const chunkIndex = view.getUint32(0, false)
   const chunkData = binaryData.slice(40)
 
+  const prev = chunkProcessingChains.get(sessionId) ?? Promise.resolve()
+  const next = prev.then(async () => {
+    await processDownloadedChunk(sessionId, chunkIndex, chunkData, plugin)
+  }).catch((e) => {
+    dumpError(`Unexpected error in chunk chain for session ${sessionId}:`, e)
+  }).finally(() => {
+    if (chunkProcessingChains.get(sessionId) === next) {
+      chunkProcessingChains.delete(sessionId)
+    }
+  })
+  chunkProcessingChains.set(sessionId, next)
+  await next
+}
+
+async function processDownloadedChunk(sessionId: string, chunkIndex: number, chunkData: ArrayBuffer, plugin: FastSync): Promise<void> {
+  if (plugin.settings.syncEnabled == false || isPluginUnloading) return
+
   const session = plugin.fileDownloadSessions.get(sessionId)
   if (!session) {
+    if (revokedDownloads.get(plugin)?.has(sessionId)) return
     const message = `File download chunk dropped: session not found (${sessionId}), chunk ${chunkIndex}`
     dumpError(message)
     SyncLogManager.getInstance().addOrUpdateLog({
@@ -1741,13 +2555,23 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
     });
     return
   }
-  session.lastActivityAt = Date.now()
-  // 每收到一个分片就为下载名额续期（下载会话本身也由 isBusy 排除，双保险）
-  // Refresh the download slot on every received chunk (download sessions are also kept busy)
-  plugin.concurrencyLimiter.touch(session.initialSlotKey || `download_${session.path}`)
+
+  const rt = sessionRuntimeMap.get(session)
+  if (rt?.completing || session.committing) {
+    dump(`File chunk ${chunkIndex} ignored for completing session ${sessionId}`)
+    return
+  }
+  // 重发分片不得覆盖已提交的数据或延长停滞时间。
+  // A replay must neither overwrite a committed chunk nor renew the stall deadline.
+  if (session.downloadedChunks?.has(chunkIndex) || session.chunks?.has(chunkIndex)) return
+
+  // 网络流量策略：下载限速（分片落盘前等待）；等待期间会话可能已因取消/断线失效
+  if (!rt?.rangeAbort) await plugin.trafficPolicy?.throttle?.("download", chunkData.byteLength)
+  if (plugin.fileDownloadSessions.get(sessionId) !== session || isPluginUnloading) return
 
   try {
     if (chunkIndex >= session.totalChunks) {
+      if (rt) rt.completing = true
       await failFileDownloadSession(plugin, session, `Invalid chunk index ${chunkIndex}, total chunks ${session.totalChunks}`)
       return
     }
@@ -1773,6 +2597,7 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
         }
         const chunkPath = normalizePath(`${session.tempDir}/${chunkIndex}.bin`)
         isNewChunk = !session.downloadedChunks?.has(chunkIndex)
+        if (plugin.fileDownloadSessions.get(sessionId) !== session) return
         await plugin.app.vault.adapter.writeBinary(chunkPath, chunkData)
         session.downloadedChunks?.add(chunkIndex)
       } catch (e) {
@@ -1780,6 +2605,7 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
           dumpError(`File chunk temp write failed, fallback to memory: ${session.path} chunk ${chunkIndex}`, e)
           isNewChunk = await fallbackFileDownloadSessionToMemory(plugin, session, chunkIndex, chunkData)
         } else {
+          if (rt) rt.completing = true
           await failFileDownloadSession(plugin, session, `Failed to write temp chunk ${chunkIndex}: ${formatDownloadError(e)}`)
           return
         }
@@ -1788,8 +2614,16 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
       isNewChunk = storeMemoryChunk(session, chunkIndex, chunkData)
     }
 
+    if (plugin.fileDownloadSessions.get(sessionId) !== session) return
     if (isNewChunk) {
-      plugin.downloadedChunksCount++
+      const now = Date.now()
+      if (rt) rt.lastActivityAt = now
+      session.lastActivityAt = now
+      // 每收到一个分片就为下载名额续期（下载会话本身也由 isBusy 排除，双保险）
+      // Refresh the download slot on every received chunk (download sessions are also kept busy)
+      plugin.concurrencyLimiter?.touch?.(session.initialSlotKey || `download_${session.path}`)
+      touchProgressActivity(plugin)
+      if (typeof plugin.downloadedChunksCount === "number") plugin.downloadedChunksCount++
     }
 
     // 更新日志进度
@@ -1799,15 +2633,21 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
       type: 'receive',
       action: 'FileDownload',
       path: session.path,
-      status: completedCount === session.totalChunks ? 'success' : 'pending',
+      status: 'pending',
       progress: session.totalChunks === 0 ? 100 : Math.floor((completedCount / session.totalChunks) * 100)
     });
 
 
-    if (completedCount === session.totalChunks && !session.committing) {
+    if (completedCount === session.totalChunks) {
+      if (rt) {
+        if (rt.completing) return
+        rt.completing = true
+      }
       await handleFileChunkDownloadComplete(session, plugin)
     }
   } catch (e) {
+    if (rt?.revoked) return
+    if (rt) rt.completing = true
     await failFileDownloadSession(plugin, session, `Failed to receive chunk ${chunkIndex}: ${formatDownloadError(e)}`)
   }
 }
@@ -1817,37 +2657,63 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
  */
 export const receiveFileSyncRename = async function (data: { oldPath: string; path: string; mtime?: number; ctime?: number; contentHash?: string; lastTime?: number; size?: number; pathHash?: string; pageIndex?: number; revision?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return
+  const normalizedOldPath = normalizePath(data.oldPath)
+  const normalizedNewPath = normalizePath(data.path)
+  // 服务端改名到达：旧路径的流量策略延迟/放行记录不再适用
+  plugin.trafficPolicy?.clearPath?.(data.oldPath)
+  plugin.trafficPolicy?.clearPath?.(data.path)
 
-    if (isPathExcluded(data.path, plugin) || isPathExcluded(data.oldPath, plugin)) {
+  if (isPathExcluded(normalizedNewPath, plugin) || isPathExcluded(normalizedOldPath, plugin)) {
     plugin.recordSyncCompleted('file', data.pageIndex);
     return
   }
 
-  dump(`Receive file rename:`, data.oldPath, "->", data.path)
+  dump(`Receive file rename:`, normalizedOldPath, "->", normalizedNewPath)
 
   // 服务端历史数据可能存秒级 mtime/ctime（#461），落盘/比较前先归一化为毫秒
   // Legacy server rows may hold second-scale mtime/ctime (#461); normalize to milliseconds
   const mtime = normalizeServerTimestamp(data.mtime)
   const ctime = normalizeServerTimestamp(data.ctime)
 
-  const normalizedOldPath = normalizePath(data.oldPath)
-  const normalizedNewPath = normalizePath(data.path)
-
   // Check if there is an active file download session for this old path
   // 检查本地是否存在该旧路径的活跃下载会话
   let downloadingSession: FileDownloadSession | undefined
-  for (const sess of plugin.fileDownloadSessions.values()) {
+  for (const sess of plugin.fileDownloadSessions?.values?.() ?? []) {
     if (normalizePath(sess.path) === normalizedOldPath) {
       downloadingSession = sess
       break
     }
   }
+  if (downloadingSession && assemblies.has(downloadingSession)) {
+    await assemblies.get(downloadingSession)
+    downloadingSession = undefined
+    for (const sess of plugin.fileDownloadSessions?.values?.() ?? []) {
+      if (normalizePath(sess.path) === normalizedOldPath) {
+        downloadingSession = sess
+        break
+      }
+    }
+  }
 
   if (downloadingSession) {
-    dump(`Redirecting active file download session: ${downloadingSession.path} -> ${data.path}`)
-    downloadingSession.path = data.path
+    dump(`Redirecting active file download session: ${downloadingSession.path} -> ${normalizedNewPath}`)
+    downloadingSession.path = normalizedNewPath
     if (data.contentHash) {
       downloadingSession.contentHash = data.contentHash
+    }
+    // 迁移提交守卫到新路径：新路径的本地快照成为后续落盘前比对基准
+    // Move the commit guard to the new path: its local snapshot becomes the commit baseline.
+    const guard = downloadingSession.commitGuard
+    if (guard) {
+      const owners = downloadOwners.get(plugin)
+      if (owners?.get(normalizedOldPath) === guard.owner) {
+        owners.delete(normalizedOldPath)
+        owners.set(normalizedNewPath, guard.owner)
+      }
+      const current = plugin.app.vault.getFileByPath(normalizedNewPath)
+      guard.file = current ?? null
+      guard.mtime = current?.stat.mtime
+      guard.size = current?.stat.size
     }
     // Session redirected, bypass the rename execution and skip RePush
     // 会话已成功重定向，直接跳过重命名执行和 RePush
@@ -1969,150 +2835,173 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
 /**
  * 完成文件下载
  */
-const handleFileChunkDownloadComplete = async function (session: FileDownloadSession, plugin: FastSync) {
+function handleFileChunkDownloadComplete(session: FileDownloadSession, plugin: FastSync) {
+  const pending = assembleInOrder(session, plugin);
+  assemblies.set(session, pending);
+  return pending;
+}
+
+const assembleInOrder = async function (session: FileDownloadSession, plugin: FastSync) {
+  if (session.size < LARGE_TRANSFER) return assembleDownload(session, plugin);
+  const task = assemblyTail.then(() => {
+    if (plugin.fileDownloadSessions.get(session.sessionId) === session) return assembleDownload(session, plugin);
+  });
+  assemblyTail = task.catch(() => {});
+  return task;
+};
+
+const assembleDownload = async function (session: FileDownloadSession, plugin: FastSync) {
   const slotKey = session.initialSlotKey || `download_${session.path}`;
-  session.committing = true
+  session.committing = true;
+  const rt = sessionRuntimeMap.get(session);
+  let slotReleased = false;
   try {
+    // 落盘前再次校验排除规则（规则可能在下载过程中被修改）
+    if (isPathExcluded(normalizePath(session.path), plugin)) {
+      dump(`Skip assembling downloaded attachment (excluded): ${session.path}`);
+      await cleanupFileDownloadSession(plugin, session);
+      return;
+    }
     if (isLargeBinarySyncRisk(session.size, plugin)) {
-      dump(`Skip assembling large downloaded attachment (${describeBinarySyncLimit(plugin)} limit): ${session.path}`, session.size)
-      await cleanupFileDownloadSession(plugin, session)
-      return
+      dump(`Skip assembling large downloaded attachment (${describeDownloadLimit(plugin)} limit): ${session.path}`, session.size);
+      await cleanupFileDownloadSession(plugin, session);
+      return;
     }
     // 逐片读入后立即写入目标缓冲区并释放分片引用，避免 chunks 数组与整份 buffer 同时驻留内存 (2x 峰值)
-    // Write each chunk into the target buffer as it is read, then drop the reference immediately,
-    // instead of accumulating a chunks array alongside the full assembled buffer (avoids the 2x peak).
-    // let 而非 const：服务端元数据陈旧时会把它替换为按实际字节数截断后的缓冲区（见下方 size mismatch 分支）
-    // let instead of const: replaced with a truncated-to-actual-bytes buffer when the server metadata
-    // is stale (see the size mismatch branch below).
-    let completeFile = new Uint8Array(session.size)
-    let offset = 0
+    let completeFile = new Uint8Array(Math.max(0, session.size));
+    let offset = 0;
     for (let i = 0; i < session.totalChunks; i++) {
+      if (rt?.revoked) return;
       let chunk: ArrayBuffer | undefined;
       if (session.tempDir) {
-        const chunkPath = normalizePath(`${session.tempDir}/${i}.bin`)
+        const chunkPath = normalizePath(`${session.tempDir}/${i}.bin`);
         if (await plugin.app.vault.adapter.exists(chunkPath)) {
-          chunk = await plugin.app.vault.adapter.readBinary(chunkPath)
+          chunk = await plugin.app.vault.adapter.readBinary(chunkPath);
         }
-      } else {
-        chunk = session.chunks?.get(i)
+      } else if (session.chunks) {
+        chunk = session.chunks.get(i);
+        if (chunk) {
+          session.chunks.delete(i);
+          currentDownloadBufferBytes = Math.max(0, currentDownloadBufferBytes - chunk.byteLength);
+        }
       }
-
       if (!chunk) {
-        await failFileDownloadSession(plugin, session, `Missing downloaded chunk ${i}`, false)
-        return
+        await failFileDownloadSession(plugin, session, `Missing downloaded chunk ${i}`, false);
+        return;
       }
+      // 服务端元信息中的 size 可能过期：按实际字节动态扩容，随后用内容哈希校验完整性
       if (offset + chunk.byteLength > completeFile.byteLength) {
-        await failFileDownloadSession(plugin, session, `Downloaded file size mismatch: exceeds expected ${session.size}`, false)
-        return
+        const grown = new Uint8Array(offset + chunk.byteLength);
+        grown.set(completeFile.subarray(0, offset), 0);
+        completeFile = grown;
       }
-      completeFile.set(new Uint8Array(chunk), offset)
-      offset += chunk.byteLength
+      completeFile.set(new Uint8Array(chunk), offset);
+      offset += chunk.byteLength;
     }
 
+    const finalBytes = offset === completeFile.byteLength ? completeFile : completeFile.slice(0, offset);
+    // 完整性校验只在长度与服务端声明不符时介入：用哈希区分「传输截断」与「服务端 size /
+    // contentHash 元数据陈旧」。长度一致时不比对哈希——服务端附件哈希是三分段采样值，
+    // 旧版或第三方客户端写入的行可能口径不同（服务端 realignLegacyLargeFileHash 即为此设），
+    // 强制比对会让这些附件永远下载失败；截断本身已由长度校验拦住。
+    // Integrity check runs only when the byte count disagrees with the server's declared size: the
+    // hash tells a truncated transfer apart from stale server metadata. A matching length is not
+    // re-hashed — the server's attachment hash is a three-segment sample and rows written by legacy
+    // or third-party clients may use a different scheme (the server's realignLegacyLargeFileHash
+    // exists for exactly that), so forcing a comparison would make those downloads fail forever,
+    // while truncation is already caught by the length check.
     if (offset !== session.size) {
-      // 服务端 size 元数据可能陈旧：此时服务端下发的字节就是真实内容，而 session.size /
-      // session.contentHash 仍是旧值（实测两个字段同时陈旧）。若无条件按截断失败，
-      // 客户端会在每一轮完整同步重复同一次下载，pending 永远无法收敛。
-      //
-      // 判据：把已组装的字节与本地已有文件用同一种哈希比较 —— 相等说明不是传输截断，
-      // 而是服务端元数据陈旧，此时接受实际字节；不相等仍走原有失败分支，
-      // 因此真正的传输截断不会被掩盖。
-      //
-      // The server's size metadata can be stale: the bytes it just sent are the real content,
-      // while session.size / session.contentHash still hold the old values (observed together).
-      // Failing unconditionally makes the client retry the same download on every full sync
-      // round, so pending never converges.
-      //
-      // Criterion: hash the assembled bytes and the local existing file with the same function.
-      // Equal means this is not a truncated transfer but stale server metadata, so the actual
-      // bytes are accepted; otherwise the original failure branch runs, so genuine truncation
-      // is still caught.
-      let staleServerMetadata = false
-      try {
-        const localHash = await hashFileAsync(plugin.app, normalizePath(session.path))
-        const receivedHash = await hashArrayBuffer(completeFile.buffer.slice(0, offset))
-        staleServerMetadata = !!localHash && localHash !== "0" && localHash === receivedHash
-      } catch {
-        staleServerMetadata = false
+      const expected = session.contentHash || "";
+      const actualHash = await hashArrayBuffer(finalBytes.buffer);
+      let staleServerMetadata = false;
+      if (expected && actualHash === expected) {
+        staleServerMetadata = true;
+      } else {
+        // 与本地已有文件字节相同也说明不是截断，而是元数据陈旧
+        // Bytes identical to the local file also rule out truncation: the metadata is stale.
+        try {
+          const localHash = await hashFileAsync(plugin.app, normalizePath(session.path));
+          staleServerMetadata = !!localHash && localHash !== "0" && localHash === actualHash;
+        } catch {
+          staleServerMetadata = false;
+        }
       }
       if (!staleServerMetadata) {
-        await failFileDownloadSession(plugin, session, `Downloaded file size mismatch: got ${offset}, expected ${session.size}`, false)
-        return
+        await failFileDownloadSession(plugin, session, `Downloaded file size mismatch: got ${offset}, expected ${session.size}`, false);
+        return;
       }
-      dump(`Stale server metadata, accepting actual bytes: ${session.path} declared=${session.size} actual=${offset}`)
-      // 缓冲区按实际字节数截断，避免写文件时把声明长度带来的尾部补零一起写进去
-      // Truncate the buffer to the actual byte count so trailing zero-fill implied by the
-      // declared size is never written out.
-      completeFile = new Uint8Array(completeFile.buffer.slice(0, offset))
-      session.size = offset
+      dump(`[FastSync] Accepting downloaded file with stale server size metadata (got ${offset}, expected ${session.size}): ${session.path}`);
+      session.size = offset;
     }
 
-    const normalizedPath = normalizePath(session.path)
+    const normalizedPath = normalizePath(session.path);
+    let contentHash = session.contentHash;
+    if (!contentHash) {
+      contentHash = await hashArrayBuffer(finalBytes.buffer);
+      dump(`Download complete: server missing hash, local calculated: ${session.path}`, contentHash);
+    } else {
+      dump(`Download complete: using server provided hash: ${session.path}`, contentHash);
+    }
     const committed = await plugin.lockManager.withLock(normalizedPath, async () => {
-      assertDownloadCommittable(plugin, session)
-      plugin.addIgnoredFile(normalizedPath)
+      assertDownloadCommittable(plugin, session);
+      plugin.addIgnoredFile(normalizedPath);
       try {
-        const file = plugin.app.vault.getFileByPath(normalizedPath)
+        const file = plugin.app.vault.getFileByPath(normalizedPath);
+        const options = { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) };
         if (file) {
-          await plugin.app.vault.modifyBinary(file, completeFile.buffer, { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) })
+          await plugin.app.vault.modifyBinary(file, finalBytes.buffer, options);
         } else {
-          const folder = normalizedPath.split("/").slice(0, -1).join("/")
-          if (folder != "") {
-            const dirExists = plugin.app.vault.getFolderByPath(folder)
+          const folder = normalizedPath.split("/").slice(0, -1).join("/");
+          if (folder !== "" && typeof plugin.app.vault.getFolderByPath === "function") {
+            const dirExists = plugin.app.vault.getFolderByPath(folder);
             if (dirExists == null) {
               try {
-                await plugin.app.vault.createFolder(folder)
+                await plugin.app.vault.createFolder(folder);
               } catch (e) {
                 // 并发竞争时只有一个调用成功，另一方忽略"已存在"错误
-                // In concurrent race only one call succeeds; ignore "already exists" error
-                if (!plugin.app.vault.getFolderByPath(folder)) throw e
+                if (!plugin.app.vault.getFolderByPath(folder)) throw e;
               }
             }
           }
-          // Folder creation yields; a local create or cancellation may have won meanwhile.
-          assertDownloadCommittable(plugin, session)
-          await plugin.app.vault.createBinary(normalizedPath, completeFile.buffer, { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) })
+          // 目录创建会让出事件循环，期间可能有本地创建或取消胜出
+          assertDownloadCommittable(plugin, session);
+          await plugin.app.vault.createBinary(normalizedPath, finalBytes.buffer, options);
         }
       } finally {
         window.setTimeout(() => {
-          plugin.removeIgnoredFile(normalizedPath)
+          plugin.removeIgnoredFile?.(normalizedPath);
         }, 500);
       }
 
-      advanceLiveSyncTime(plugin, "lastFileSyncTime", session.lastTime)
-
-      // 下载完成后自动计算哈希并更新缓存 (如果服务器传了内容哈希就直接使用，否则重新计算以兼容旧版本)
-      let contentHash = session.contentHash
-      if (!contentHash) {
-        contentHash = await hashArrayBuffer(completeFile.buffer)
-        dump(`Download complete: server missing hash, local calculated: ${session.path}`, contentHash)
-      } else {
-        dump(`Download complete: using server provided hash: ${session.path}`, contentHash)
-      }
+      if (typeof advanceLiveSyncTime === "function") advanceLiveSyncTime(plugin, "lastFileSyncTime", session.lastTime);
+      // 下载完成后更新哈希缓存（服务端给了内容哈希就直接使用，否则使用本地计算结果以兼容旧版本）
       if (session.revision && plugin.fileHashManager.setConfirmedBaseline) {
-        plugin.fileHashManager.setConfirmedBaseline(session.path, contentHash, session.revision, session.mtime, session.size)
+        plugin.fileHashManager.setConfirmedBaseline(normalizedPath, contentHash, session.revision, session.mtime, session.size);
       } else {
-        plugin.fileHashManager.setFileHash(session.path, contentHash, session.mtime, session.size)
+        plugin.fileHashManager.setFileHash(normalizedPath, contentHash, session.mtime, session.size);
       }
       // 记录同步后的 mtime
-      plugin.lastSyncMtime.set(session.path, session.mtime)
-      dump(`Download complete and hash updated for: ${session.path}`, contentHash)
-      return true
+      plugin.lastSyncMtime.set(normalizedPath, session.mtime);
+      plugin.fileHashManager.clearReadonlyMissing?.(normalizedPath);
+      dump(`Download complete and hash updated for: ${normalizedPath}`, contentHash);
+      return true;
     }, { maxRetries: 5, retryInterval: 100 });
     // 抢锁失败时任务未执行，文件未写入：按失败处理，不能计为完成
-    // Lock not acquired means nothing was written: treat as a failure, never as completed
-    if (!committed) throw new Error("Download not committed: path lock busy")
+    if (!committed) throw new Error("Download not committed: path lock busy");
+    if (rt?.revoked) return;
+    plugin.trafficPolicy?.clearPath?.(session.path)
 
-    // 释放内存计数
-    releaseSessionMemory(session)
-
-    plugin.fileDownloadSessions.delete(session.sessionId)
-    if (session.tempDir) await clearTempChunksDir(plugin, session.sessionId)
-    releaseDownloadOwner(plugin, session)
-    plugin.downloadedFilesCount++
-    plugin.recordSyncCompleted('file', session.pageIndex)
+    releaseSessionMemory(session);
+    plugin.fileDownloadSessions.delete(session.sessionId);
+    if (session.tempDir) {
+      await removeChunks(plugin, session).catch(e => dumpError("Temp chunk cleanup failed", e));
+    }
+    releaseDownloadOwner(plugin, session);
+    if (typeof plugin.downloadedFilesCount === "number") plugin.downloadedFilesCount++;
+    plugin.recordSyncCompleted('file', session.pageIndex);
   } catch (e) {
-    dumpError(`Error completing file download for ${session.path}`, e)
+    if (rt?.revoked) return;
+    dumpError(`Error completing file download for ${session.path}`, e);
     if (!checkAndNotifyCaseConflict(e, session.path, plugin, 'FileDownload')) {
       SyncLogManager.getInstance().addOrUpdateLog({
         id: session.sessionId,
@@ -2124,11 +3013,11 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
         message: `Failed to complete download: ${formatDownloadError(e)}`
       });
     }
-    await cleanupFileDownloadSession(plugin, session, true)
+    await cleanupFileDownloadSession(plugin, session, true);
   } finally {
-    if (!isStaleDownload(plugin, session)) plugin.concurrencyLimiter.releaseSlot(slotKey)
+    if (!rt?.revoked && !isStaleDownload(plugin, session) && !slotReleased) plugin.concurrencyLimiter.releaseSlot(slotKey);
   }
-}
+};
 
 // 收到 FileRenameAck，按 data.path（服务端下发的新路径）精确匹配待确认条目并更新 hashManager；
 // 老服务端不下发 path 时回退 FIFO；匹配不到时不误删队列其它项，仅记日志（haierkeys/fast-note-sync-service#312）
@@ -2228,6 +3117,7 @@ export const receiveFileUploadAck = async function (data: { lastTime?: number; p
       }
     }
     sentUploadContent.delete(data.path)
+    plugin.trafficPolicy?.clearPath?.(data.path)
   }
   // 上传完成，清除断点续传 checkpoint
   // Upload complete, clear resume checkpoint

@@ -50,7 +50,10 @@ function load(relPath, extra = {}) {
 
 {
     const redact = load("src/lib/utils/redact_log.ts");
-    const diag = load("src/lib/utils/sync_diagnostics.ts", { "./redact_log": redact });
+    const diag = load("src/lib/utils/sync_diagnostics.ts", {
+        "./redact_log": redact,
+        "../sync/sync_perf_stats": { syncPerf: null, textByteLength: () => 0 },
+    });
     const plugin = {
         manifest: { version: "2.6.11" },
         app: { vault: { adapter: {} }, version: "1.8.0" },

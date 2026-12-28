@@ -1,7 +1,7 @@
 import { normalizePath } from "obsidian";
 
 import { dump, dumpError, getFileName, getDirNameOrEmpty, configAddPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, isInWhitelist, getPluginDir, configIsPathExcluded } from "../utils/helpers";
-import { CONFIG_PLUGIN_EXTS_TO_WATCH, CONFIG_ROOT_FILES_EXCLUDE, CONFIG_THEME_EXTS_TO_WATCH, CONFIG_SNIPPET_EXTS_TO_WATCH, configModify, configDelete, configAllPaths, isConfigResourcePathExcluded } from "./operator_config";
+import { CONFIG_PLUGIN_EXTS_TO_WATCH, CONFIG_ROOT_FILES_EXCLUDE, CONFIG_THEME_EXTS_TO_WATCH, CONFIG_SNIPPET_EXTS_TO_WATCH, configModify, configDelete, configAllPaths, isConfigResourcePathExcluded, isConfigNoiseFile } from "./operator_config";
 import type FastSync from "../../main";
 
 
@@ -37,6 +37,7 @@ export class ConfigManager {
   }
 
   public async reloadCustomDirs() {
+    this.plugin.smartSync?.invalidateConfigIndex()
     await this.watchCustomDirs()
     await this.initializeFileStates()
   }
@@ -139,9 +140,11 @@ export class ConfigManager {
 
     const configDir = this.plugin.app.vault.configDir
     if (path.includes("/.git") || path.includes("/.DS_Store") || isConfigResourcePathExcluded(path, configDir)) return
+    if (isConfigNoiseFile(path) && !isInWhitelist(path, this.plugin)) return
 
     // 检查路径是否属于配置同步范畴
     if (!isPathInConfigSyncDirs(path, this.plugin) || configIsPathExcluded(path, this.plugin)) return
+    this.plugin.smartSync?.markConfigDirty(path)
 
     // 相对目录
     const relativePath = path

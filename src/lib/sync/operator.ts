@@ -1,9 +1,9 @@
 import { TFolder, TFile, normalizePath } from "obsidian";
 
-import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, sweepStalledDownloadSessions, invalidateFileDownloads, isAttachmentUploadActive } from "./operator_file";
-import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, getPluginDir } from "../utils/helpers";
-import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configAllPaths, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
-import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, conflictBackupPaths, probeEmptyNoteInsteadOfUpload } from "./operator_note";
+import { fileModify, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, sweepStalledDownloadSessions, invalidateFileDownloads, isAttachmentUploadActive } from "./operator_file";
+import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, getPluginDir } from "../utils/helpers";
+import { configModify, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configAllPaths, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, flushDeferredConfigModifies } from "./operator_config";
+import { noteModify, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, conflictBackupPaths, probeEmptyNoteInsteadOfUpload } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 // 诊断通道：测试会以最小 stub 注入本模块，调用处统一用可选调用，缺失时静默跳过
 // Diagnostics channel: tests inject minimal stubs, so calls are optional and silently skipped when absent
@@ -17,8 +17,10 @@ import { $ } from "../../i18n/lang";
 import { SyncType } from "./sync_progress_tracker";
 import { ConfirmModal } from "../../views/confirm-modal";
 import { buildBaselineFields, buildDeleteBaselineFields, isUntrustedBaselineState } from "../storage/baseline_scope";
+import { RuntimeConfig } from "./runtime_config";
 import { evaluateMassDeleteGuard } from "./mass_delete_guard";
 import { awaitPendingConflictReset, conflictKindToSyncType, normalizeConflict, resetConflictRecords, storeSyncConflict } from "./conflict_store";
+import * as syncSafety from "./sync_safety";
 
 // C9: 离线超墓碑期保护 — 默认与服务端 soft-delete-retention-time 默认值对应（90 天），
 // 先硬编码常量；服务端墓碑物理清除窗口过后，长期离线设备重连若检测到"本地有服务端无"的
@@ -28,6 +30,44 @@ import { awaitPendingConflictReset, conflictKindToSyncType, normalizeConflict, r
 // a long-offline device reconnecting may misidentify already-deleted files (server-side purged)
 // as "local-only new files" and revive them; require user confirmation before uploading.
 const OFFLINE_TOMBSTONE_GUARD_MS = 90 * 24 * 60 * 60 * 1000;
+
+/**
+ * 获取同步安全控制器；旧测试桩未加载 sync_safety 模块时返回 null 并跳过新门禁。
+ * Resolve the sync-safety controller; legacy test stubs without sync_safety skip the new gate.
+ */
+function getSafetyController(plugin: FastSync): syncSafety.SyncSafetyController | null {
+  if (!plugin) return null;
+  const existing = plugin.syncSafety as syncSafety.SyncSafetyController | undefined;
+  if (existing) return existing;
+  if (typeof syncSafety.SyncSafetyController === "function") {
+    try {
+      const created = new syncSafety.SyncSafetyController();
+      plugin.syncSafety = created;
+      return created;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function safetyPrompt(
+  plugin: FastSync,
+  preview: syncSafety.SyncPreview,
+  breaker: syncSafety.BatchBreakerResult,
+  meta?: { expired?: boolean; recomputed?: boolean },
+): Promise<"confirm" | "cancel"> {
+  if (typeof plugin.promptSyncPreview === "function") {
+    return plugin.promptSyncPreview(preview, breaker, meta);
+  }
+  return Promise.resolve("cancel");
+}
+
+/** 重试队列快照：确认期间队列若新增/变化，不能借旧确认解除暂停并重放。 */
+function retryEntriesSnapshot(plugin: FastSync): string {
+  const entries = Array.isArray(plugin.retryQueue?.entries) ? plugin.retryQueue.entries : [];
+  return JSON.stringify(entries.map((e) => [e?.id ?? "", e?.objectType ?? "", e?.operation ?? "", e?.path ?? "", e?.oldPath ?? "", e?.attempts ?? 0]));
+}
 
 function isOfflineTombstoneGuardDue(plugin: FastSync): boolean {
   const lastSuccess = Number(plugin.localStorageManager.getMetadata("lastSyncSuccessTime"));
@@ -53,6 +93,37 @@ function confirmOfflineTombstoneUpload(plugin: FastSync, uploadCount: number): P
 
 
 const untrustedStateReported = new WeakSet<FastSync>();
+
+/**
+ * 确认后签名重验已证明内容变化的路径：等长且 mtime 未变时，不能再次命中旧哈希缓存。
+ * 仅这些路径在重扫时按缓存未命中处理；新哈希在门禁放行并实际提交后才清除标记。
+ * Paths proven changed by the post-confirmation signature bypass a stale hash cache. Markers are
+ * cleared only after their recomputed hashes are committed following an allowed gate.
+ */
+const pendingLocalRehash = new WeakMap<FastSync, Set<string>>();
+function markPendingLocalRehash(plugin: FastSync, paths?: string[]): void {
+  if (!plugin || !Array.isArray(paths) || paths.length === 0) return;
+  let set = pendingLocalRehash.get(plugin);
+  if (!set) {
+    set = new Set<string>();
+    pendingLocalRehash.set(plugin, set);
+  }
+  for (const path of paths) {
+    if (typeof path === "string" && path) set.add(path);
+  }
+}
+function clearPendingLocalRehash(plugin: FastSync, paths: Iterable<string>): void {
+  const set = pendingLocalRehash.get(plugin);
+  if (!set) return;
+  for (const path of paths) set.delete(path);
+  if (set.size === 0) pendingLocalRehash.delete(plugin);
+}
+function isPendingLocalRehash(plugin: FastSync, path: string): boolean {
+  return pendingLocalRehash.get(plugin)?.has(path) === true;
+}
+function pendingLocalRehashPaths(plugin: FastSync): string[] {
+  return Array.from(pendingLocalRehash.get(plugin) ?? []);
+}
 
 /**
  * 启动同步是否走增量。外来/不可信的同步状态（插件目录被整份拷到新设备，服务端确认表却
@@ -88,6 +159,7 @@ export const startupFullSync = async (plugin: FastSync) => {
 
 export const resetSettingSyncTime = async (plugin: FastSync, silent = false) => {
   plugin.localStorageManager.clearSyncTime();
+  plugin.smartSync?.invalidateConfigIndex();
   // 重置同步状态后旧的冲突记录不再有意义：连内存集合与 conflict-notes 元数据一起清掉，
   // 否则清完状态文件后角标仍会挂着几千条读不到原因的记录。
   // Old conflict records are meaningless after a reset: clear the in-memory set and the
@@ -106,6 +178,93 @@ export const rebuildAllHashes = async (plugin: FastSync) => {
 export const clearAllHashes = async (plugin: FastSync) => {
   plugin.fileHashManager.clearAll();
   plugin.configHashManager.clearAll();
+  plugin.smartSync?.invalidateConfigIndex();
+};
+
+/**
+ * 从同步日志对单个失败文件发起手动重试（只读/同步中/存在未解决冲突时安全拦截）
+ * Retry a single failed file from the sync log view with readonly/syncing/conflict guards.
+ */
+export const retrySingleFile = async (
+  plugin: FastSync,
+  rawPath: string,
+  category?: string
+): Promise<boolean> => {
+  const normalizedPath = normalizePath(rawPath);
+  if (!normalizedPath) return false;
+
+  const connected = plugin.websocket?.isConnected
+    ? plugin.websocket.isAuth && plugin.websocket.isConnected()
+    : false;
+  if (!connected) {
+    plugin.websocket?.triggerReconnect?.();
+    showSyncNotice($("ui.log.retry_reconnecting"));
+    return false;
+  }
+  if (plugin.isSyncing) {
+    showSyncNotice($("ui.log.retry_syncing"));
+    return false;
+  }
+  if (plugin.settings.readonlySyncEnabled) {
+    showSyncNotice($("ui.log.retry_readonly"));
+    return false;
+  }
+  if (plugin.syncSafety?.isRetryHeld?.()) {
+    showSyncNotice($("ui.sync_preview.blocked_retry"));
+    return false;
+  }
+  if (plugin.syncState?.conflictedPaths?.has(normalizedPath)) {
+    showSyncNotice($("ui.log.retry_conflict"));
+    return false;
+  }
+
+  const isConfig = category === "config" || isPathInConfigSyncDirs(normalizedPath, plugin);
+  const isNote = !isConfig && (category === "note" || normalizedPath.toLowerCase().endsWith(".md"));
+
+  try {
+    if (isConfig) {
+      if (!plugin.settings.configSyncEnabled) {
+        showSyncNotice($("ui.log.retry_config_disabled"));
+        return false;
+      }
+      const isVirtual = plugin.localStorageManager?.isVirtualPath?.(normalizedPath) ?? false;
+      if (isVirtual) {
+        const key = plugin.localStorageManager.pathToKey(normalizedPath);
+        const value = key ? plugin.localStorageManager.getItemValue(key) : null;
+        if (value === null) {
+          showSyncNotice($("ui.log.file_not_found"));
+          return false;
+        }
+        await configModify(normalizedPath, plugin, false, value, true);
+        showSyncNotice($("ui.log.retry_triggered"));
+        return true;
+      }
+      if (!(await plugin.app.vault.adapter.exists(normalizedPath))) {
+        showSyncNotice($("ui.log.file_not_found"));
+        return false;
+      }
+      await configModify(normalizedPath, plugin, false, undefined, true);
+      showSyncNotice($("ui.log.retry_triggered"));
+      return true;
+    }
+
+    const file = plugin.app.vault.getAbstractFileByPath(normalizedPath);
+    if (!(file instanceof TFile)) {
+      showSyncNotice($("ui.log.file_not_found"));
+      return false;
+    }
+    if (isNote) {
+      await noteModify(file, plugin, false);
+    } else {
+      await fileModify(file, plugin, false, true);
+    }
+    showSyncNotice($("ui.log.retry_triggered"));
+    return true;
+  } catch (err) {
+    dumpError(`retrySingleFile failed: ${normalizedPath}`, err);
+    showSyncNotice($("ui.log.retry_failed"));
+    return false;
+  }
 };
 
 type ScannedHashMap = Map<string, { hash: string; mtime: number; size: number }>;
@@ -119,13 +278,14 @@ type ScannedHashMap = Map<string, { hash: string; mtime: number; size: number }>
  * The scanned maps live on syncState (global), so clearing the whole map would also
  * discard hashes a concurrent scan just computed but not yet persisted.
  */
-function commitScannedHashes(scanned: ScannedHashMap, commit: (m: ScannedHashMap) => void): void {
+function commitScannedHashes(scanned: ScannedHashMap, commit: (m: ScannedHashMap) => void, plugin?: FastSync): void {
   if (scanned.size === 0) return;
   const committed: ScannedHashMap = new Map(scanned);
   commit(committed);
   for (const path of committed.keys()) {
     scanned.delete(path);
   }
+  if (plugin) clearPendingLocalRehash(plugin, committed.keys());
 }
 
 
@@ -169,6 +329,115 @@ function isConcurrencyKeyBusy(plugin: FastSync, key: string): boolean {
   return false;
 }
 const syncStallState: { context?: string; signature: string; lastProgressAt: number; restarts: number; restartTimer?: number } = { signature: "", lastProgressAt: 0, restarts: 0 };
+
+/** 只由当前 handleSync 持有，旧轮退出后按原参数重扫。 */
+interface FreshScanRestartIntent {
+  context: string;
+  /** 原始 settings 作用域三元组，直接比对原值，不依赖 RuntimeConfig 是否可用 */
+  scopeVault: string;
+  scopeApi: string;
+  scopeToken: string;
+  runtimeScope: string;
+  connectionScope: string;
+  targetEpoch: number;
+  targetBlocked: boolean;
+  /** 门禁前的开关快照：任何一项在弹窗期间改变都禁止重启 */
+  manualSyncEnabled: boolean;
+  syncEnabled: boolean;
+  configSyncEnabled: boolean;
+  readonlySyncEnabled: boolean;
+  isLoadLastTime: boolean;
+  syncMode: SyncMode;
+}
+function connectionHealthy(plugin: FastSync): boolean {
+  const ws = plugin.websocket;
+  if (!ws) return false;
+  if (ws.userDisabledSync === true) return false;
+  if (ws.isAuth === false) return false;
+  if (typeof ws.isConnected === "function" && ws.isConnected() === false) return false;
+  return true;
+}
+/**
+ * 在进入门禁（弹窗）之前快照作用域、连接目标与各开关：弹窗期间发生的切库/切域/目标变化/
+ * 开关改变必须能被重启守卫识别，所以快照时机必须早于任何用户交互。
+ * Snapshot scope, connection target and switches before entering the gate (prompt): a
+ * vault/scope/target/switch change during the prompt must be caught by the restart guard, so the
+ * snapshot has to precede any user interaction.
+ */
+/**
+ * 熔断签名过滤：与 handleSync 真实扫描口径一致，跳过排除路径、超限文件与云预览忽略类型，
+ * 避免不参与同步的大文件或不可读文件拖慢确认或触发误锁死。
+ * Filter entries for the breaker signature to match handleSync's real scan scope.
+ */
+function shouldIncludeInSafetySignature(plugin: FastSync, entry: syncSafety.LocalScanSignatureFilterEntry): boolean {
+  if (plugin.settings.syncEnabled === false) return false;
+  if (plugin.fileHashManager?.awaitingRepair?.(entry.path)) return false;
+  if (entry.isFolder) {
+    if (entry.path === "/") return false;
+    if (isFolderSyncPathExcluded(entry.path, plugin)) return false;
+    return true;
+  }
+  if (isPathExcluded(entry.path, plugin)) return false;
+  const isNote = typeof entry.extension === "string" ? entry.extension === "md" : entry.path.toLowerCase().endsWith(".md");
+  if (isNote) {
+    const noteLimit = (plugin.settings.noteSyncLimit ?? 20) * 1024 * 1024;
+    if (entry.size > noteLimit) return false;
+    return true;
+  }
+  if (isLargeBinarySyncRisk?.(entry.size, plugin) === true) return false;
+  const ext = typeof entry.extension === "string" ? entry.extension : (entry.path.includes(".") ? entry.path.slice(entry.path.lastIndexOf(".") + 1) : "");
+  if (plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType?.("." + ext) === true)) {
+    return false;
+  }
+  return true;
+}
+
+function captureRestartScope(plugin: FastSync, isLoadLastTime: boolean, syncMode: SyncMode, context: string): FreshScanRestartIntent {
+  return {
+    context,
+    scopeVault: String(plugin.settings.vault ?? ""),
+    scopeApi: String(plugin.settings.api ?? ""),
+    scopeToken: String(plugin.settings.apiToken ?? ""),
+    runtimeScope: RuntimeConfig?.scopeKey?.(plugin.settings.api ?? "", plugin.settings.apiToken ?? "", plugin.settings.vault ?? "") ?? "",
+    connectionScope: String(plugin.runtimeConfig?.connectionScope ?? ""),
+    targetEpoch: Number(plugin.connectionTargetEpoch ?? 0),
+    targetBlocked: !!plugin.connectionTargetBlocked,
+    manualSyncEnabled: plugin.settings.manualSyncEnabled === true,
+    syncEnabled: plugin.settings.syncEnabled === true,
+    configSyncEnabled: plugin.settings.configSyncEnabled === true,
+    readonlySyncEnabled: plugin.settings.readonlySyncEnabled === true,
+    isLoadLastTime,
+    syncMode,
+  };
+}
+function consumeFreshScanRestart(plugin: FastSync, intent: FreshScanRestartIntent): void {
+  const restartIsLoadLastTime: boolean = intent.isLoadLastTime;
+  const restartSyncMode: SyncMode = intent.syncMode;
+  // 已有新轮在跑或被另一轮取代：不重叠，不发
+  if (plugin.syncState.activeSyncContext !== null || plugin.isSyncing) return;
+  // 作用域（settings 原值 / Runtime 作用域 / 连接作用域）任一已变：不发
+  if (intent.scopeVault !== String(plugin.settings.vault ?? "")) return;
+  if (intent.scopeApi !== String(plugin.settings.api ?? "")) return;
+  if (intent.scopeToken !== String(plugin.settings.apiToken ?? "")) return;
+  if (intent.runtimeScope !== (RuntimeConfig?.scopeKey?.(plugin.settings.api ?? "", plugin.settings.apiToken ?? "", plugin.settings.vault ?? "") ?? "")) return;
+  if (intent.connectionScope !== String(plugin.runtimeConfig?.connectionScope ?? "")) return;
+  // 连接目标纪元变化或进入阻断：不发
+  if (intent.targetEpoch !== Number(plugin.connectionTargetEpoch ?? 0)) return;
+  if (intent.targetBlocked !== !!plugin.connectionTargetBlocked || plugin.connectionTargetBlocked) return;
+  // 弹窗期间任何开关被改动（含从自动改为手动）：禁止重启。手动模式下用户显式启动的轮次
+  // （快照即为 manualSyncEnabled=true）不受影响，照常允许。
+  if (intent.manualSyncEnabled !== (plugin.settings.manualSyncEnabled === true)) return;
+  if (intent.syncEnabled !== (plugin.settings.syncEnabled === true)) return;
+  if (intent.configSyncEnabled !== (plugin.settings.configSyncEnabled === true)) return;
+  if (intent.readonlySyncEnabled !== (plugin.settings.readonlySyncEnabled === true)) return;
+  // 用户禁用同步 / 鉴权丢失 / 连接断开：不重启
+  if (!connectionHealthy(plugin)) return;
+  if (!plugin.websocket?.isOpen || plugin.mirrorSession || isPluginUnloading) return;
+  dump(`[SyncSafety] restarting a fresh full scan after local drift (context=${intent.context})`);
+  // 同参数、非静默、非自动重试：新轮是真实完整扫描，会重新进入门禁并允许再次确认；
+  // 标记为重启轮，使其首次弹窗携带 expired/recomputed 提示（门禁读取后即清除）
+  void handleSync(plugin, restartIsLoadLastTime, restartSyncMode, false, false, true);
+}
 
 export function isSyncStalled(plugin: FastSync, ownerContext: string | undefined, now = Date.now()): boolean {
   const signature = JSON.stringify([
@@ -243,7 +512,15 @@ function restartStalledSync(plugin: FastSync, intervalId?: number): void {
     message: giveUp ? `Sync stalled ${SYNC_STALL_MAX_RESTARTS + 1} times in a row; automatic restart stopped`
       : 'Sync stalled waiting for server pages; restarting a new round', timestamp: Date.now()
   });
+  syncDiagnostics.syncPerf?.endRound?.(giveUp ? "failed" : "incomplete");
   plugin.syncState.activeSyncContext = null;
+  // 停滞中止（无论 giveUp 还是自动重启）：同作用域的全量意图回写为 pendingSyncType='full'。
+  // 自动重启若走增量，重连/下一轮会据此补做全量；作用域已变或已取消则不回写。
+  // A stall abort (giveUp or auto-restart) restores a same-scope full intent so a restart that would
+  // run incremental still redoes the full; a scope switch or cancel never restores.
+  plugin.syncState.restoreFullIntentOnAbort?.(
+    RuntimeConfig?.scopeKey?.(plugin.settings.api ?? "", plugin.settings.apiToken ?? "", plugin.settings.vault ?? "") ?? "",
+  );
   plugin.syncRoundReadonly = false; // 停滞重启：本轮已中止 / Round aborted: clear the read-only snapshot
   plugin.syncTypeCompleteCount = 0;
   plugin.resetSyncTasks();
@@ -260,16 +537,26 @@ function restartStalledSync(plugin: FastSync, intervalId?: number): void {
   plugin.uploadedChunksCount = 0;
   plugin.isSyncing = false;
   plugin.syncState.silentSync = false;
-  plugin.progressTracker.forceComplete();
+  plugin.progressTracker.finish?.(giveUp ? 'timeout' : 'failed');
   if (giveUp) {
     plugin.updateStatusBar($("ui.status.stalled_gave_up"));
     return;
   }
   plugin.updateStatusBar($("ui.status.stalled_restarting", { minutes: String(delay / 60000) }));
+  // 在线停滞没有 StartHandle 可消费 pendingSyncType：由本定时器接管并绑定调度时作用域。
+  // An online stall has no StartHandle to consume pendingSyncType; this timer owns it and binds the scheduled scope.
+  const restartScope = RuntimeConfig?.scopeKey?.(plugin.settings.api ?? "", plugin.settings.apiToken ?? "", plugin.settings.vault ?? "") ?? "";
   syncStallState.restartTimer = window.setTimeout(() => {
     syncStallState.restartTimer = undefined;
+    if (plugin.connectionTargetBlocked || restartScope !== (RuntimeConfig?.scopeKey?.(plugin.settings.api ?? "", plugin.settings.apiToken ?? "", plugin.settings.vault ?? "") ?? "")) {
+      plugin.syncState.pendingSyncType = null;
+      plugin.syncState.clearFullIntent?.();
+      return;
+    }
     if (plugin.websocket.isOpen && !plugin.isSyncing) {
-      void handleSync(plugin, resolveStartupIncremental(plugin));
+      const pendingFull = plugin.syncState.pendingSyncType === 'full';
+      plugin.syncState.pendingSyncType = null;
+      void handleSync(plugin, pendingFull ? false : resolveStartupIncremental(plugin), "auto", false, true);
     }
   }, delay);
 }
@@ -301,7 +588,7 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     // Sweep long-abandoned slots before the stall check; a leaked slot would otherwise keep
     // activeKeys non-empty forever and the watchdog would never fire
     plugin.concurrencyLimiter.sweepStale?.(SYNC_SLOT_STALE_MS, key => isConcurrencyKeyBusy(plugin, key));
-    if (isSyncStalled(plugin, ownerContext)) {
+    if (!plugin.syncState.safetyAwaitingConfirm && isSyncStalled(plugin, ownerContext)) {
       restartStalledSync(plugin, intervalId);
       return;
     }
@@ -379,7 +666,7 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
       id: `summary-${Date.now()}`,
       type: 'info',
       action: 'SyncSummary',
-      status: 'success',
+      status: totalFailed > 0 || plugin.syncState.safetyBlockedThisRound ? 'error' : 'success',
       message: summaryMessage,
       timestamp: Date.now()
     });
@@ -390,11 +677,20 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     // before resetSyncTasks (which also clears offlineGuardSkippedThisRound), so we can decide
     // below whether refreshing lastSyncSuccessTime is trustworthy
     const offlineGuardSkippedThisRound = plugin.syncState.offlineGuardSkippedThisRound;
+    const safetyBlockedThisRound = !!plugin.syncState.safetyBlockedThisRound;
+    // 本轮是否真实发出并完成了配置同步：必须在 resetSyncTasks 清空本轮状态之前取走。
+    // configSyncEnd 会被未参与类型预标 true，所以必须同时要求 configSyncParticipatedThisRound
+    // Whether this round really sent and finished config sync; capture before resetSyncTasks
+    // clears per-round flags. configSyncEnd is pre-marked for non-participating types, so the
+    // participation flag is required too.
+    const configParticipatedThisRound = plugin.syncState.configSyncParticipatedThisRound === true;
+    const configSyncEndedThisRound = plugin.syncState.configSyncEnd === true;
     const hashTimeoutCount = Array.from(plugin.syncState.hashTimeoutCounts?.values() ?? [])
       .reduce((sum, count) => sum + count, 0);
     if (hashTimeoutCount > 0) {
       showSyncNotice($("ui.notice.hash_timeout", { count: String(hashTimeoutCount) }), 10000);
       plugin.syncState.hasSyncedThisConnection = false;
+      plugin.syncState.configSyncedThisConnection = false;
     }
 
     // 诊断摘要与“首次同步上传较多”提示：都在本轮状态被清空前取数
@@ -420,8 +716,15 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     settleSyncTimes(plugin, true);
     syncStallState.restarts = 0;
 
-    if (totalFailed === 0 && hashTimeoutCount === 0) plugin.retryQueue?.completeScan(plugin.progressTracker.getActiveTypes());
+    if (totalFailed === 0 && hashTimeoutCount === 0 && !safetyBlockedThisRound) plugin.retryQueue?.completeScan(plugin.progressTracker.getActiveTypes());
+    syncDiagnostics.syncPerf?.endRound?.(safetyBlockedThisRound ? "cancelled" : totalFailed > 0 ? "partial" : "completed");
+    // 上报用轮次标识必须在清空 activeSyncContext 之前取走（ownerContext 缺省时退回本轮 context）
+    // Capture the round key before activeSyncContext is cleared (fall back to this round's context when ownerContext is absent)
+    const completedRoundContext = ownerContext ?? plugin.syncState.activeSyncContext ?? undefined;
     plugin.syncState.activeSyncContext = null; // 同步完成，清空活跃的上下文 / Sync completed, reset the active context
+    // 一轮已收尾：清除全量意图（无论本轮是全量还是增量，收尾即意图落地，不再需要在下次中止时回写）
+    // A settled round clears the full intent: the intent has landed and must not be restored on a later abort
+    plugin.syncState.clearFullIntent?.();
     plugin.syncRoundReadonly = false; // 本轮结束，清空只读快照 / Round finished: clear the read-only snapshot
     plugin.isSyncing = false;
     plugin.syncTypeCompleteCount = 0;
@@ -434,11 +737,13 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     plugin.totalChunksToUpload = 0;
     plugin.uploadedChunksCount = 0;
 
-    plugin.progressTracker.forceComplete();
+    plugin.progressTracker.finish?.(totalFailed > 0 ? 'partial' : safetyBlockedThisRound ? 'cancelled' : 'completed');
 
     const completionText = totalFailed > 0
       ? $("ui.status.completed_with_failures", { count: String(totalFailed) })
-      : $("ui.status.completed");
+      : safetyBlockedThisRound
+        ? $("ui.sync_preview.blocked_status")
+        : $("ui.status.completed");
     if (plugin.settings.isShowNotice && !plugin.syncState.silentSync) {
       showSyncNotice(completionText);
     }
@@ -481,7 +786,7 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
 
     // isInitSync selects incremental startup and gates cloud preview; it is not a success marker.
     // Gating it on zero failures made one permanently failing file force a full sync on every start.
-    if (plugin.expectedSyncCount > 0 && !plugin.localStorageManager.getMetadata("isInitSync")) {
+    if (plugin.expectedSyncCount > 0 && !plugin.localStorageManager.getMetadata("isInitSync") && !safetyBlockedThisRound) {
       plugin.localStorageManager.setMetadata("isInitSync", true);
     }
 
@@ -493,7 +798,7 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     // was intercepted by the offline guard this round (user clicked "Cancel"), that batch of
     // risky files was never actually handled — refreshing the timestamp would zero out the
     // offline duration and silently defeat the guard on the very next round.
-    if (!offlineGuardSkippedThisRound && totalFailed === 0 && hashTimeoutCount === 0) {
+    if (!offlineGuardSkippedThisRound && !safetyBlockedThisRound && totalFailed === 0 && hashTimeoutCount === 0) {
       plugin.localStorageManager.setMetadata("lastSyncSuccessTime", Date.now());
       // 本连接自此完成过一轮正常同步：实时单条消息此后允许推进游标（service#101，
       // 见 sync_state.hasSyncedThisConnection 注释）。与本轮 lastSyncSuccessTime 同判定：
@@ -504,6 +809,27 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
       // failed or offline-guard-intercepted rounds don't count; non-participating types
       // don't block it (see the field's conservative rule)
       plugin.syncState.hasSyncedThisConnection = true;
+      // 独立配置完成标志：仅真实参与且成功结束的配置轮才解锁实时配置上行与补发；
+      // 仅笔记轮次干净完成不会设置它，也不会误冲刷首轮前推迟的配置修改。
+      // Dedicated config-completion flag: only a real clean config round unlocks live config
+      // uploads and replay; a notes-only clean round neither sets it nor flushes deferred edits.
+      if (configParticipatedThisRound && configSyncEndedThisRound) {
+        plugin.syncState.configSyncedThisConnection = true;
+        // 真实配置轮正常完成：补发此前被推迟的实时配置修改（冲突冻结的路径由补发逻辑跳过）
+        // Real clean config round done: replay live config edits deferred before it (conflicted
+        // paths skipped by the replay logic)
+        if (plugin.settings.configSyncEnabled && typeof flushDeferredConfigModifies === "function") {
+          void flushDeferredConfigModifies(plugin);
+        }
+      }
+      // 与 lastSyncSuccessTime 同判定：仅在整轮可信成功时上报一次，失败/取消/重连的旧轮不会走到这里
+      // Same predicate as lastSyncSuccessTime: report once only on a clean completed round; failed,
+      // cancelled or pre-reconnect stale rounds never reach this branch.
+      try {
+        plugin.websocket?.reportSyncRoundDone?.(completedRoundContext);
+      } catch (error) {
+        dump("Sync round report failed:", error);
+      }
     }
 
     // 本轮同步结束：先强制落盘哈希/快照，再落盘同步时间镜像，保证配对一致
@@ -513,7 +839,7 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     (plugin.localStorageManager as { flushSyncStateMirror?: () => void } | undefined)?.flushSyncStateMirror?.();
 
     // 如果开启了云预览，在首次同步后检查所有附件在服务端的状态
-    if (plugin.settings.cloudPreviewEnabled) {
+    if (plugin.settings.cloudPreviewEnabled && !safetyBlockedThisRound) {
       void checkAndUploadAttachments(plugin);
     }
 
@@ -521,7 +847,10 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     // Refresh share indicator state after sync completion
     void plugin.shareIndicatorManager?.syncWithServer();
 
-    window.setTimeout(() => plugin.updateStatusBar(""), 10000);
+    window.setTimeout(() => {
+      // 上轮延迟隐藏不得清掉已经开始的新一轮 / An old timer must not hide a new round
+      if (!plugin.isSyncing && plugin.syncState.activeSyncContext === null) plugin.updateStatusBar("");
+    }, 10000);
   } else {
     // --- 强制完成逻辑与 90% 补偿 ---
     let statusText = $("ui.status.syncing");
@@ -583,6 +912,9 @@ export const receiveOperators: Map<WSAction.WSReceiveAction, OperatorHandler> = 
   [WSAction.SettingSyncBatchAck, (data, plugin) => { plugin.websocket.emit("SettingSyncBatchAck", data); }],
   [WSAction.FolderSyncBatchAck, (data, plugin) => { plugin.websocket.emit("FolderSyncBatchAck", data); }],
   [WSAction.ShareSyncRefresh, receiveShareSyncRefresh],
+  // 客户端整轮成功上报的服务端同名应答：只作确认，不改变同步状态
+  // Same-name server acknowledgement for the client's round-success report; no state change
+  [WSAction.SyncRoundDone, () => {}],
   [WSAction.SyncConflict, receiveSyncConflict],
   [WSAction.FolderSyncPage, (data, plugin) => handleSyncPage(data, plugin, "folder")],
   [WSAction.NoteSyncPage, (data, plugin) => handleSyncPage(data, plugin, "note")],
@@ -723,16 +1055,123 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     }
   }
 
+  // 22: 入站异常批量删除/修改熔断 — 在清理待删除、提交扫描哈希、推进游标与发首拉 ACK 之前拦截
+  // 22: inbound batch delete/modify breaker before pending cleanup, baseline commit, cursor advance and initial ACK
+  let safetyBlocked = false;
+  let safetyGateConfirmed = false;
+  let inboundRetrySnap = "";
+  let safetyBreaker: syncSafety.BatchBreakerResult | null = null;
+  const safetyModule = syncSafety;
+  if (!offlineGuardSkipped && typeof safetyModule.evaluateBatchBreaker === "function" && typeof safetyModule.runSafetyGate === "function") {
+    const baselineCount = typeof safetyModule.countConfirmedBaselines === "function" ? safetyModule.countConfirmedBaselines(plugin, type) : 0;
+    const breaker = safetyModule.evaluateBatchBreaker({ baselineCount, deleteCount: tasks.needDelete, modifyCount: tasks.needModify });
+    if (breaker?.triggered) {
+      safetyBreaker = breaker;
+      inboundRetrySnap = retryEntriesSnapshot(plugin);
+      const controller = getSafetyController(plugin);
+      if (!controller) {
+        safetyBlocked = true;
+      } else {
+        const incoming: Record<string, { delete: number; modify: number }> = {
+          [type]: { delete: tasks.needDelete, modify: tasks.needModify },
+        };
+        const buildIncomingPreview = async () => {
+          if (typeof safetyModule.buildStandaloneIncomingPreview !== "function") throw new Error("incoming preview unavailable");
+          return await safetyModule.buildStandaloneIncomingPreview(plugin, incoming);
+        };
+        const owner = plugin.syncState.activeSyncContext;
+        const epoch = plugin.connectionTargetEpoch;
+        let gate: syncSafety.SafetyGateResult | null = null;
+        plugin.syncState.beginSafetyConfirm?.();
+        try {
+          const preview = await buildIncomingPreview();
+          const run = () => safetyModule.runSafetyGate({
+            controller,
+            preview,
+            breaker,
+            recheckPreview: buildIncomingPreview,
+            ownsRound: () => plugin.syncState.activeSyncContext === owner,
+            isCurrent: () => connectionHealthy(plugin)
+              && !plugin.connectionTargetBlocked && !isPluginUnloading && plugin.connectionTargetEpoch === epoch,
+            current: () => ({ vault: String(plugin.settings.vault ?? ""), scope: safetyModule.previewScope(plugin) }),
+            auto: !!plugin.syncState.safetyAutoThisRound,
+            // 入站同样只做确认后轻量签名重验；不再同轮重算继续
+            // Inbound also only re-verifies a lightweight signature after confirmation; no same-round rebuild
+            localSignature: typeof safetyModule.localScanSignature === "function"
+              ? (collect?: (path: string, digest: string, mtime: number, size: number) => void) => safetyModule.localScanSignature(plugin, () => configAllPaths([plugin.app.vault.configDir, ...getConfigSyncCustomDirs(plugin)], plugin, true), collect, (entry) => shouldIncludeInSafetySignature(plugin, entry))
+              : undefined,
+            counts: (p) => {
+              const inc = p?.incoming?.[type];
+              const typeBaseline = typeof safetyModule.countConfirmedBaselines === "function"
+                ? safetyModule.countConfirmedBaselines(plugin, type) : 0;
+              return {
+                baselineCount: Number(typeBaseline || 0),
+                deleteCount: inc?.delete ?? 0,
+                modifyCount: inc?.modify ?? 0,
+              };
+            },
+            prompt: (p, b, meta) => safetyPrompt(plugin, p, b, meta),
+          });
+          gate = typeof controller.runGateExclusive === "function" ? await controller.runGateExclusive(run) : await run();
+        } catch (error) {
+          if (plugin.syncState.activeSyncContext !== owner) return;
+          dump("[SyncSafety] incoming gate failed; failing closed", error);
+          // 异常冲出后作废可能已签发的令牌 / invalidate any issued ticket after an escaping error
+          controller.invalidateTicket();
+          controller.setRetryHold(true);
+          gate = null;
+        } finally {
+          plugin.syncState.endSafetyConfirm?.();
+        }
+        if (plugin.syncState.activeSyncContext !== owner) return;
+        if (!gate?.allowed) {
+          if (gate?.stale) markPendingLocalRehash(plugin, gate.changedLocalPaths);
+          safetyBlocked = true;
+        } else safetyGateConfirmed = !!gate?.confirmed;
+      }
+    }
+  }
+
+  if (safetyBlocked) {
+    plugin.syncState.safetyBlockedThisRound = true;
+    const controller = getSafetyController(plugin);
+    controller?.setRetryHold?.(true);
+    const del = Number(safetyBreaker?.deleteCount ?? tasks.needDelete ?? 0);
+    const mod = Number(safetyBreaker?.modifyCount ?? tasks.needModify ?? 0);
+    const total = Number(safetyBreaker?.baselineCount ?? 0);
+    const message = $("ui.sync_preview.blocked_notice", { delete: String(del), modify: String(mod), total: String(total) });
+    SyncLogManager.getInstance().addLog("error", "SyncSafetyBlocked", message, "error");
+    if (plugin.settings.isShowNotice && !plugin.syncState.silentSync) showSyncNotice(message, 12000);
+    plugin.updateStatusBar($("ui.sync_preview.blocked_status"));
+    tasks.needUpload = 0;
+    tasks.needModify = 0;
+    tasks.needSyncMtime = 0;
+    tasks.needDelete = 0;
+    tasks.needConflict = 0;
+  } else if (safetyBreaker) {
+    const controller = getSafetyController(plugin);
+    // 仅当本轮确认覆盖的重试队列未被并发改动时才解除暂停；确认期间新增的批量重试继续保留暂停
+    // Release the retry hold only if the confirmed snapshot still matches the queue; new batch entries keep it held
+    if (safetyGateConfirmed && retryEntriesSnapshot(plugin) === inboundRetrySnap) {
+      controller?.setRetryHold?.(false);
+      controller?.clearDenied?.();
+      plugin.retryQueue?.resume?.();
+    }
+  }
+
   const trueTotal = tasks.needUpload + tasks.needModify + tasks.needSyncMtime + tasks.needDelete + (tasks.needConflict || 0);
   const trackerType: SyncType = type === "config" ? "setting" : type;
   plugin.progressTracker.setDownloadTotal(trackerType, trueTotal, plugin.syncState.syncDownChunkNum);
-  plugin.progressTracker.recordUploadComplete(trackerType, tasks.completed);
+  plugin.progressTracker.recordUploadComplete(trackerType, safetyBlocked ? 0 : tasks.completed);
 
   // 1.1 注意：v1.1 协议中 End 消息不再携带 messages 列表。
   // 排除项的处理将依赖于后端是否推送相关通知。
 
   // 2. SyncEnd 到达说明服务端已处理本轮同步（含删除），将 pending 删除路径从 hashManager 移除
   // SyncEnd means server processed this sync round (including deletes); remove pending delete paths from hashManager
+  // 熔断拦截时跳过：不提交扫描哈希、不清 pending 删除/修改、不动旧基线
+  // When blocked by the breaker, skip baseline commits and pending cleanup to preserve old baselines
+  if (!safetyBlocked) {
   if (type === "note") {
     plugin.fileHashManager.removeFileHashes(plugin.pendingDeleteNotePaths)
     plugin.pendingDeleteNotePaths.clear()
@@ -741,7 +1180,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     plugin.pendingNoteModifies.clear()
     plugin.localStorageManager.clearPending('pendingNoteModifies')
     // 同步结束，提交扫描阶段计算出的哈希 (Commit hashes calculated during scan)
-    commitScannedHashes(plugin.scannedNoteHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m));
+    commitScannedHashes(plugin.scannedNoteHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m), plugin);
     // 同步结束，强制落盘本轮防抖累积的哈希写入
     plugin.fileHashManager.flush();
   } else if (type === "file") {
@@ -752,7 +1191,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     plugin.pendingUploadHashes.clear()
     plugin.localStorageManager.clearPending('pendingUploadHashes')
     // 同步结束，提交扫描阶段计算出的哈希 (Commit hashes calculated during scan)
-    commitScannedHashes(plugin.scannedFileHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m));
+    commitScannedHashes(plugin.scannedFileHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m), plugin);
     // 同步结束，强制落盘本轮防抖累积的哈希写入
     plugin.fileHashManager.flush();
   } else if (type === "folder") {
@@ -778,15 +1217,26 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     plugin.pendingConfigModifies.clear()
     plugin.localStorageManager.clearPending('pendingConfigModifies')
     // 同步结束，提交扫描阶段计算出的哈希 (Commit hashes calculated during scan)
-    commitScannedHashes(plugin.scannedConfigHashes, (m) => plugin.configHashManager.bulkSetFromScanned(m));
+    commitScannedHashes(plugin.scannedConfigHashes, (m) => plugin.configHashManager.bulkSetFromScanned(m), plugin);
     // 同步结束，强制落盘本轮防抖累积的哈希写入
     plugin.configHashManager.flush();
+  }
   }
 
   //dddd
 
   // 3. 调用原始 End 处理函数 (更新时间戳等)
-  if (type === "note") {
+  // 熔断拦截时不调用原始 End（不暂存新游标、不递增 syncTypeCompleteCount），仅标记类型完成
+  // Blocked: do not call original End handlers (no new cursor stash); only mark this type finished
+  if (safetyBlocked) {
+    const timeField = type === "note" ? "lastNoteSyncTime" : type === "file" ? "lastFileSyncTime" : type === "config" ? "lastConfigSyncTime" : "lastFolderSyncTime";
+    plugin.syncState.pendingSyncEndTime.delete(timeField);
+    plugin.syncTypeCompleteCount++;
+    if (type === "note") plugin.noteSyncEnd = true;
+    else if (type === "file") plugin.fileSyncEnd = true;
+    else if (type === "config") plugin.configSyncEnd = true;
+    else plugin.folderSyncEnd = true;
+  } else if (type === "note") {
     await receiveNoteSyncEnd(data, plugin);
     plugin.noteSyncEnd = true;
   } else if (type === "file") {
@@ -812,6 +1262,16 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     tasks.needDelete = 0;
     // 本类型本轮跳过，时间戳也推迟到下次 / This type was skipped; its timestamp is deferred too
     plugin.syncState.pendingSyncEndTime.delete(type === "note" ? "lastNoteSyncTime" : "lastFileSyncTime");
+  }
+  if (safetyBlocked) {
+    tasks.needUpload = 0;
+    tasks.needModify = 0;
+    tasks.needSyncMtime = 0;
+    tasks.needDelete = 0;
+    tasks.needConflict = 0;
+    // 保护旧游标：本类型时间戳推迟到下次 / preserve old cursor: defer this type's timestamp
+    const timeField = type === "note" ? "lastNoteSyncTime" : type === "file" ? "lastFileSyncTime" : type === "config" ? "lastConfigSyncTime" : "lastFolderSyncTime";
+    plugin.syncState.pendingSyncEndTime.delete(timeField);
   }
 
   // 4. 针对已就绪的本模块，如果存在服务端待下载任务，且尚未发送过首拉，则立即触发首拉 Ack 信号
@@ -843,15 +1303,34 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
 /**
  * 启动全量/增量同步
  */
-export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto", silent: boolean = false) {
+export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto", silent: boolean = false, autoRetry: boolean = false, restartedHint = false) {
   if (plugin.isSyncing) {
     dump("Sync already in progress, skipping");
     return;
   }
-  await plugin.retryQueue?.drainBeforeSync().catch(error => {
-    dump("[RetryQueue] Replay interrupted; continuing regular sync safely", error);
-  });
-  if (plugin.isSyncing) return;
+  // 网络流量策略：移动网络下按设置暂停整轮同步；网络未知时如实提示，不猜测网络类型
+  const traffic = plugin.trafficPolicy;
+  if (traffic) {
+    if (traffic.shouldPauseSync()) {
+      dump("Sync paused by network traffic policy (metered network, pause_all)");
+      if (traffic.notifyOnce("paused-metered")) showSyncNotice($("ui.traffic.paused_metered"), 5000);
+      return;
+    }
+    if (traffic.needsUnknownNetworkNotice() && traffic.notifyOnce("unknown-network")) {
+      showSyncNotice($("ui.traffic.network_unknown_notice"), 6000);
+    }
+  }
+  // 核对结束可能重新放行删除队列，必须等这些操作确认后再扫描。
+  for (;;) {
+    // 重新扫描期间仍需等待确认，新增的重试条目留给门禁后的限定重放。
+    if (!restartedHint) await plugin.retryQueue?.drainBeforeSync().catch(error => {
+      dump("[RetryQueue] Replay interrupted; continuing regular sync safely", error);
+    });
+    const repair = plugin.fileHashManager?.waitForRepair?.();
+    if (!repair) break;
+    await repair;
+  }
+  if (plugin.isSyncing || plugin.mirrorSession || isPluginUnloading) return;
   plugin.isSyncing = true;
   // 每轮开始时覆盖静默标记：普通同步会立即恢复提示行为
   // Overwrite the silent flag at every round start so a normal sync restores notices
@@ -896,6 +1375,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
   // 提到 try 外部，使 catch/finally 也能引用本次会话的 context 做归属判断
   // Hoisted outside try so catch/finally can reference this session's context for ownership checks
   let context = "";
+  let restart: FreshScanRestartIntent | undefined;
   try {
     context = generateUUID();
     plugin.syncState.activeSyncContext = context; // 记录活跃的同步上下文 / Record the active sync context
@@ -908,7 +1388,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (!plugin.menuManager.ribbonIconStatus) {
       // WebSocket 处于断开/退避状态，立即触发重连，连接成功后自动执行同步
       // WebSocket is disconnected/in backoff, trigger immediate reconnect and auto-sync on connect
-      plugin.syncState.pendingSyncType = isLoadLastTime ? 'incremental' : 'full';
+      // 合并语义：已暂存的 'full' 意图不得被本次 'incremental' 覆盖吞掉——只要任一次要求全量，重连后就做全量。
+      // Merge: a queued 'full' is never swallowed by an 'incremental'; if either asks for full, do full.
+      plugin.syncState.pendingSyncType = (plugin.syncState.pendingSyncType === 'full' || !isLoadLastTime) ? 'full' : 'incremental';
       plugin.websocket.triggerReconnect();
       showSyncNotice($("ui.menu.reconnecting"));
       plugin.syncState.activeSyncContext = null; // 早期退出，清空上下文 / Early return, reset the context
@@ -924,13 +1406,27 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     // Also record it on the plugin as this round's state, so receive-side gates inside the round
     // (NeedPush uploads, etc.) can OR it fail-closed with the live setting.
     plugin.syncRoundReadonly = readonlyThisRound;
+    plugin.readonlyMissingNoticeShown = false;
     if (readonlyThisRound) {
       dump("Read-only mode: Proceeding with state gathering for remote-to-local sync.");
     }
 
     plugin.currentSyncType = isLoadLastTime ? 'incremental' : 'full';
+    // 已连接直接发起一轮全量（如 ribbon 全量、首次同步）：记录全量意图及其作用域（仅内存），
+    // 使本轮若被断线/停滞中止，能在同作用域回写全量意图而不是降级为增量。完成/取消/切域会清除。
+    // A full round started while connected records its (in-memory) intent+scope so an abort within the
+    // same scope restores it rather than downgrading to incremental; completion/cancel/scope-switch clears.
+    if (!isLoadLastTime) {
+      plugin.syncState.noteFullIntent?.(
+        RuntimeConfig?.scopeKey?.(plugin.settings.api ?? "", plugin.settings.apiToken ?? "", plugin.settings.vault ?? "") ?? "",
+      );
+    }
     plugin.syncTypeCompleteCount = 0;
     plugin.resetSyncTasks();
+    // 自动/静默/停滞重试轮次不允许在熔断时静默放行或自动弹窗 / auto/silent/retry rounds fail closed without prompting
+    plugin.syncState.safetyAutoThisRound = silent || autoRetry;
+    plugin.syncState.safetyBlockedThisRound = false;
+    plugin.syncState.resetSafetyConfirmIfIdle?.();
     // 本轮诊断统计从这里开始（isInitSync 取本轮开始前的值）
     // Per-round diagnostics start here (isInitSync is the value before this round)
     syncDiagnostics.beginSyncRound?.(plugin.currentSyncType, readonlyThisRound, !!plugin.localStorageManager.getMetadata("isInitSync"));
@@ -1033,6 +1529,42 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     const delNotes: PathHashFile[] = [], delFiles: PathHashFile[] = [], delConfigs: PathHashFile[] = [], delFolders: PathHashFile[] = [];
     const missingNotes: PathHashFile[] = [], missingFiles: PathHashFile[] = [], missingConfigs: PathHashFile[] = [], missingFolders: PathHashFile[] = [];
 
+    // 已确认但本地缺失的附件：只读且明确开启保留时登记并跳过，其他情况进入恢复清单。
+    // 关闭保留选项或切回双向后，记录仍是待恢复项，绝不能转成 FileDelete。
+    const readonlyMissingPaths = new Set(plugin.fileHashManager?.getReadonlyMissingPaths?.() ?? []);
+    if (shouldSyncNotes && plugin.settings.syncEnabled) {
+      const localPaths = new Set(plugin.app.vault.getAllLoadedFiles().map(f => f.path));
+      for (const path of readonlyMissingPaths) {
+        if (localPaths.has(path)) plugin.fileHashManager.clearReadonlyMissing?.(path);
+      }
+      if (readonlyThisRound && plugin.settings.readonlyKeepMissingAttachmentsEnabled) {
+        const trackedPaths = plugin.fileHashManager.getAllPaths();
+        let newlyKeptCount = 0;
+        for (const path of trackedPaths) {
+          if (path.endsWith(".md") || localPaths.has(path) || isPathExcluded(path, plugin) ||
+              plugin.syncState.conflictedPaths.has(path)) continue;
+          const alreadyKept = readonlyMissingPaths.has(path) || plugin.fileHashManager.isReadonlyMissing?.(path) === true;
+          if (plugin.fileHashManager.keepReadonlyMissing?.(path) === true) {
+            readonlyMissingPaths.add(path);
+            if (!alreadyKept) newlyKeptCount++;
+          }
+        }
+        if (newlyKeptCount > 0 && !plugin.readonlyMissingNoticeShown) {
+          const msg = $("ui.notice.readonly_missing_kept_count", { count: String(newlyKeptCount) });
+          SyncLogManager.getInstance().addLog("info", "ReadonlyMissingKept", msg, "success");
+          showSyncNotice(msg, 12000);
+          plugin.readonlyMissingNoticeShown = true;
+        }
+      }
+      for (const path of readonlyMissingPaths) {
+        if (localPaths.has(path) || isPathExcluded(path, plugin) ||
+            plugin.syncState.conflictedPaths.has(path)) continue;
+        if (!readonlyThisRound || !plugin.settings.readonlyKeepMissingAttachmentsEnabled) {
+          missingFiles.push({ path, pathHash: hashContent(path) });
+        }
+      }
+    }
+
     // 大批消失护栏计数：已确认基线总数，以及其中被扫描推断为本地缺失、准备上报删除的数量。
     // 只在 offlineDeleteSyncEnabled 的扫描循环里累加；首次同步/空基线时保持 0，护栏不会触发。
     // Mass-disappearance guard counters: confirmed baseline entries and how many of them the scan
@@ -1057,6 +1589,28 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     }
 
     plugin.syncState.truncatedSyncFields?.clear();
+
+    // 性能统计：本轮从扫描阶段开始，扫描与哈希区间都只在有活跃轮次时记账
+    // Performance stats: start the round at scan; scan/hash spans record only into an active round
+    syncDiagnostics.syncPerf?.beginRound?.(plugin.currentSyncType);
+    const scanSpan = syncDiagnostics.syncPerf?.start?.("scan");
+    // 确认后已证实内容变化的文件若重算失败，必须中止本轮：不得沿用旧缓存或把未知当删除。
+    // A failed targeted rehash aborts this owned round; stale cache and inferred deletes are unsafe.
+    let pendingRehashFailure = false;
+    const abortIfPendingRehashFailed = (): boolean => {
+      if (!pendingRehashFailure) return false;
+      if (plugin.syncState.activeSyncContext !== context) return true;
+      dump("[SyncSafety] pending rehash failed during restarted scan; aborting round without sending");
+      plugin.syncState.safetyBlockedThisRound = true;
+      plugin.syncState.pendingSyncEndTime.clear();
+      plugin.scannedNoteHashes?.clear?.();
+      plugin.scannedFileHashes?.clear?.();
+      plugin.scannedConfigHashes?.clear?.();
+      plugin.progressTracker.finish?.("cancelled");
+      plugin.syncState.activeSyncContext = null;
+      plugin.syncRoundReadonly = false;
+      return true;
+    };
 
     if (plugin.settings.syncEnabled && shouldSyncNotes) {
       const list = plugin.app.vault.getAllLoadedFiles();
@@ -1098,9 +1652,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       };
 
       for (const file of list) {
+        if (plugin.fileHashManager?.awaitingRepair?.(file.path)) continue;
         if (++processedCount % 20 === 0) {
           await yieldToMain();
+          await plugin.smartSync?.yieldIfTyping?.(() => plugin.syncState.activeSyncContext !== context);
           if (isPluginUnloading) {
+            syncDiagnostics.syncPerf?.endRound?.("incomplete");
             plugin.syncState.activeSyncContext = null;
             return;
           }
@@ -1150,7 +1707,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           if (file instanceof TFile) {
             if (isPathExcluded(file.path, plugin)) continue;
             if (file.extension === "md") {
+              const mustRehash = isPendingLocalRehash(plugin, file.path);
               if (isLoadLastTime
+                && !mustRehash
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))
                 && plugin.fileHashManager.getPathHash(file.path) !== null
                 && plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size) === plugin.fileHashManager.getPathHash(file.path)
@@ -1186,7 +1745,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 && plugin.fileHashManager.getPathHash(file.path) === null
                 && probeEmptyNoteInsteadOfUpload(plugin, file.path, "", null)) continue;
 
-              const cachedNoteHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedNoteHash = mustRehash ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               if (cachedNoteHash !== null) {
                 notes.push({
                   path: file.path,
@@ -1205,11 +1764,14 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 hashComputeCount++;
                 const notePath = file.path, noteMtime = file.stat.mtime, noteCtime = file.stat.ctime, noteSize = file.stat.size;
                 await scheduleHashTask(async () => {
+                  const hashSpan = syncDiagnostics.syncPerf?.start?.("hash");
+                  let hashBytes = 0;
                   try {
                     const contentHash = await Promise.race([
                       plugin.app.vault.read(file).then(content => hashContentAsync(content)),
                       new Promise<never>((_, reject) => window.setTimeout(() => reject(Object.assign(new Error(`Hash timeout`), { name: "HashTimeoutError" })), 15000))
                     ]);
+                    hashBytes = noteSize;
                     plugin.scannedNoteHashes.set(notePath, { hash: contentHash, mtime: noteMtime, size: noteSize });
                     notes.push({
                       path: notePath,
@@ -1221,11 +1783,14 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       ...buildBaselineFields(plugin, "note", notePath, contentHash),
                     });
                   } catch (error) {
+                    if (mustRehash) pendingRehashFailure = true;
                     // 超时单独计数，受影响类型保留游标供下轮重试。 / Count timeouts separately and retry the type next round.
                     if (error instanceof Error && error.name === "HashTimeoutError") timedOutNoteCount++;
                     // 超时已在摘要的 hashTimeouts 单列，不再计入扫描错误
                     // Timeouts are reported as hashTimeouts; they are not counted as scan errors
                     else syncDiagnostics.recordScanFileError?.(notePath, error);
+                  } finally {
+                    hashSpan?.end?.(hashBytes);
                   }
                 });
               }
@@ -1237,7 +1802,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               const skipSync = plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType("." + file.extension));
               if (skipSync) continue;
 
+              const mustRehash = isPendingLocalRehash(plugin, file.path);
               if (isLoadLastTime
+                && !mustRehash
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))
                 && plugin.fileHashManager.getPathHash(file.path) !== null
                 && plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size) === plugin.fileHashManager.getPathHash(file.path)
@@ -1245,7 +1812,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 && (plugin.isSyncBaselineModeEnabled?.() !== true || !plugin.fileHashManager.isBaselineConfirmed
                   || plugin.fileHashManager.isBaselineConfirmed(file.path))) continue;
 
-              const cachedFileHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedFileHash = mustRehash ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               if (cachedFileHash !== null) {
                 files.push({
                   path: file.path,
@@ -1264,11 +1831,14 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 hashComputeCount++;
                 const attPath = file.path, attMtime = file.stat.mtime, attCtime = file.stat.ctime, attSize = file.stat.size;
                 await scheduleHashTask(async () => {
+                  const hashSpan = syncDiagnostics.syncPerf?.start?.("hash");
+                  let hashBytes = 0;
                   try {
                     const contentHash = await Promise.race([
                       hashFileAsync(plugin.app, attPath),
                       new Promise<never>((_, reject) => window.setTimeout(() => reject(Object.assign(new Error(`Hash timeout`), { name: "HashTimeoutError" })), 15000))
                     ]);
+                    hashBytes = attSize;
                     // 内容未变只是 mtime 被刷新：上报同步时的 mtime，服务端有新版本时按下载处理而非要求上传；
                     // 此时不缓存新 mtime，下一轮仍能取回同步时的 mtime（#256）
                     // Unchanged content with a refreshed mtime: report the synced mtime so a newer server
@@ -1288,17 +1858,21 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       ...buildBaselineFields(plugin, "file", attPath, contentHash),
                     });
                   } catch (error) {
+                    if (mustRehash) pendingRehashFailure = true;
                     // 超时单独计数，受影响类型保留游标供下轮重试。 / Count timeouts separately and retry the type next round.
                     if (error instanceof Error && error.name === "HashTimeoutError") timedOutFileCount++;
                     // 超时已在摘要的 hashTimeouts 单列，不再计入扫描错误
                     // Timeouts are reported as hashTimeouts; they are not counted as scan errors
                     else syncDiagnostics.recordScanFileError?.(attPath, error);
+                  } finally {
+                    hashSpan?.end?.(hashBytes);
                   }
                 });
               }
             }
           }
         } catch (error) {
+          if (isPendingLocalRehash(plugin, file.path)) pendingRehashFailure = true;
           // 单文件扫描异常：计数并记录前 10 个路径，继续处理下一个（行为不变）
           // Per-file scan error: count, log the first 10 paths, keep going (behavior unchanged)
           syncDiagnostics.recordScanFileError?.(file.path, error);
@@ -1313,12 +1887,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       }
 
       if (plugin.syncState.activeSyncContext !== context) return;
+      if (abortIfPendingRehashFailed()) return;
       if (timedOutNoteCount > 0) plugin.syncState.hashTimeoutCounts.set("lastNoteSyncTime", timedOutNoteCount);
       if (timedOutFileCount > 0) plugin.syncState.hashTimeoutCounts.set("lastFileSyncTime", timedOutFileCount);
 
-      // Persist any newly computed hashes (breaks the Catch-22)
-      commitScannedHashes(plugin.scannedNoteHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m));
-      commitScannedHashes(plugin.scannedFileHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m));
+      // 此时尚未收集删除及配置，扫描缓存统一等出站检查和重试重放完成后再提交。
       dump(`[ScanPerf] Scan done: ${hashComputeCount}/${MAX_HASH_PER_CYCLE} hashes computed, notes=${notes.length}, files=${files.length}, folders=${folders.length}`);
 
       // 设备本地驱逐日志：「上传后删除本地」的附件不能被当作离线删除上报服务端。
@@ -1369,10 +1942,13 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         const localPathsSet = new Set(list.map(f => f.path)); // 优化：使用 Set 提高查找效率
         let delCount = 0;
         for (const path of trackedPaths) {
+          if (plugin.fileHashManager?.awaitingRepair?.(path)) continue;
           if (++delCount % 100 === 0) await yieldToMain();
           if (isPathExcluded(path, plugin) || plugin.retryQueue?.shouldSkipScanDelete(path)) continue;
           // 冲突冻结的路径不由批量扫描替用户决定删除 / Frozen conflicted paths are never batch-deleted
           if (plugin.syncState.conflictedPaths.has(path)) continue;
+          // 曾由用户在只读下明确保留的缺失附件，恢复前禁止进入删除清单。
+          if (readonlyMissingPaths.has(path)) continue;
           // 只把服务端确认过的基线计入大批消失护栏；旧版未确认缓存不计入。
           // Only server-confirmed baselines count toward the guard; legacy unconfirmed caches don't.
           const baselineConfirmed = plugin.fileHashManager.getBaselineProvenance?.(path, null) === "confirmed";
@@ -1462,6 +2038,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         const localPathsSet = new Set(list.map(f => f.path));
         let missingCount = 0;
         for (const path of trackedPaths) {
+          if (plugin.fileHashManager?.awaitingRepair?.(path)) continue;
           if (++missingCount % 100 === 0) await yieldToMain();
           if (isPathExcluded(path, plugin)) continue;
           if (plugin.syncState.conflictedPaths.has(path)) continue;
@@ -1495,7 +2072,22 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     }
 
     const configDirs = [plugin.app.vault.configDir, ...getConfigSyncCustomDirs(plugin)]
-    const configPaths = plugin.settings.configSyncEnabled && shouldSyncConfigs ? await configAllPaths(configDirs, plugin) : [];
+    // 待重算的磁盘配置必须完整枚举，局部快车道可能因索引未标脏而漏掉它。
+    const pendingConfigRehash = pendingLocalRehashPaths(plugin).filter((path) => isPathInConfigSyncDirs(path, plugin));
+    const usedFastConfigIndex = Boolean(
+      plugin.settings.configSyncEnabled
+      && shouldSyncConfigs
+      && pendingConfigRehash.length === 0
+      && plugin.smartSync?.canUseIncrementalConfigIndex?.(isLoadLastTime, untrustedScanState)
+    );
+    const configPaths = plugin.settings.configSyncEnabled && shouldSyncConfigs
+      ? (usedFastConfigIndex
+        ? (plugin.smartSync?.getIncrementalConfigCandidates?.() ?? [])
+        : await configAllPaths(configDirs, plugin))
+      : [];
+    if (usedFastConfigIndex) {
+      dump(`[SmartSync] Fast config incremental scan: checking ${configPaths.length} candidate path(s)`);
+    }
 
     let configCount = 0;
     const totalConfigs = configPaths.length;
@@ -1506,7 +2098,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     for (const path of configPaths) {
       if (++configCount % 20 === 0) { // 已将 50 优化为 20
         await sleep(0);
+        await plugin.smartSync?.yieldIfTyping?.(() => plugin.syncState.activeSyncContext !== context);
         if (isPluginUnloading) {
+          syncDiagnostics.syncPerf?.endRound?.("incomplete");
           plugin.syncState.activeSyncContext = null; // 插件卸载中，清空上下文 / Plugin unloading, reset the context
           return;
         }
@@ -1537,7 +2131,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           dump(`Skip scanning large config file (${describeBinarySyncLimit(plugin)} limit): ${path}`, stat.size);
           continue;
         }
+        const configMustRehash = isPendingLocalRehash(plugin, path);
         if (isLoadLastTime
+          && !configMustRehash
           && stat.mtime < Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))
           && plugin.configHashManager.getPathHash(path) !== null
           && !plugin.pendingConfigModifies.has(path)
@@ -1555,16 +2151,22 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         }
 
         // 尝试从缓存获取有效的哈希 (Try to get valid hash from cache)
-        let contentHash = plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
+        let contentHash = configMustRehash ? null : plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
         if (contentHash === null) {
+          const hashSpan = syncDiagnostics.syncPerf?.start?.("hash");
+          let hashBytes = 0;
           try {
             contentHash = await hashFileAsync(plugin.app, path);
+            hashBytes = stat.size;
             // 暂存哈希，待同步结束时统一存入 (Temporarily store hash, commit on sync end)
             plugin.scannedConfigHashes.set(path, { hash: contentHash, mtime: stat.mtime, size: stat.size });
             // 注意：hashFileAsync 内部已经带了 [Calc] 类型的 dump
           } catch (e) {
+            if (configMustRehash) pendingRehashFailure = true;
             console.warn(`[FastNoteSync] config hash failed, skipping: ${path}`, e);
             continue;
+          } finally {
+            hashSpan?.end?.(hashBytes);
           }
         } else {
           dump(`[HashConfig] [Cache] path=${path} size=${formatFileSize(stat.size)} hash=${contentHash}`)
@@ -1580,6 +2182,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           ...buildBaselineFields(plugin, "setting", path, contentHash),
         });
       } catch (e) {
+        if (isPendingLocalRehash(plugin, path)) pendingRehashFailure = true;
         const errorMsg = e instanceof Error ? e.message : String(e);
         console.warn(`[FastNoteSync] skipping invalid config file ${path}: ${errorMsg}`);
         dump(`Error processing config file ${path}:`, e);
@@ -1592,12 +2195,13 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       for (const sc of storageConfigs) {
         configs.push(sc);
       }
+      plugin.smartSync?.markConfigScanCompleted?.(usedFastConfigIndex, configPaths);
     }
 
     // 检测被删除的配置文件 (对比哈希表和本地配置)
-    // 外来同步状态同样不下发推断删除（见 untrustedScanState 注释）
-    // Foreign sync state also skips scan-inferred config deletes (see untrustedScanState)
-    if (plugin.settings.configSyncEnabled && shouldSyncConfigs && plugin.settings.offlineDeleteSyncEnabled && !untrustedScanState) {
+    // 外来同步状态或 SmartSync 局部快车道扫描均不下发推断删除（局部候选集绝不推断删除）
+    // Foreign sync state or SmartSync partial config scan never infers deletes
+    if (!usedFastConfigIndex && plugin.settings.configSyncEnabled && shouldSyncConfigs && plugin.settings.offlineDeleteSyncEnabled && !untrustedScanState) {
       if (plugin.configHashManager && plugin.configHashManager.isReady()) {
         const trackedConfigPaths = plugin.configHashManager.getAllPaths();
         const localConfigPathsSet = new Set(configPaths);
@@ -1620,7 +2224,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           }
         }
       }
-    } else if (plugin.settings.configSyncEnabled && shouldSyncConfigs && isLoadLastTime) {
+    } else if (!usedFastConfigIndex && plugin.settings.configSyncEnabled && shouldSyncConfigs && isLoadLastTime) {
       // 增量同步且未开启离线删除同步：检测缺失的配置文件
       if (plugin.configHashManager && plugin.configHashManager.isReady()) {
         const trackedConfigPaths = plugin.configHashManager.getAllPaths();
@@ -1642,6 +2246,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       }
     }
 
+    if (abortIfPendingRehashFailed()) return;
+
     let fileTime = 0, noteTime = 0, configTime = 0, folderTime = 0;
     if (isLoadLastTime) {
       fileTime = Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"));
@@ -1661,6 +2267,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     dump(`[Sync] Arrays ready: notes=${notes.length}, files=${files.length}, folders=${folders.length}, configs=${configs.length}`);
     // 扫描上报条数与其中无基线的条数（只统计已有字段，不改变扫描行为）
     // Reported scan counts and their no-baseline subset (existing fields only; scan behavior unchanged)
+    const perfScanCounts = { notes: notes.length, files: files.length, configs: configs.length, folders: folders.length };
+    syncDiagnostics.syncPerf?.recordScan?.(perfScanCounts);
+    scanSpan?.end?.();
     syncDiagnostics.recordScanReport?.({
       notes: notes.length,
       files: files.length,
@@ -1695,10 +2304,217 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
     plugin.progressTracker.recordHashProgress(100);
 
+    // 21/22: 普通同步发送前的只读变更预览 + 异常批量删除/修改熔断门禁
+    // 21/22: read-only change preview and abnormal batch delete/modify breaker gate before send
+    const outboundSafetyModule = syncSafety;
+    const outboundSafety = getSafetyController(plugin);
+    if (outboundSafety
+      && typeof outboundSafetyModule.buildSyncPreview === "function"
+      && typeof outboundSafetyModule.runSafetyGate === "function") {
+      const scanInput: syncSafety.ScanCollections = {
+        notes, files, configs, folders,
+        delNotes, delFiles, delFolders, delConfigs,
+        missingNotes, missingFiles, missingFolders, missingConfigs,
+        conflictPaths: plugin.syncState.conflictedPaths,
+      };
+      const makeOutboundPreview = async () => {
+        const input = outboundSafetyModule.previewInputFromScan(plugin, scanInput, {
+          vault: String(plugin.settings.vault ?? ""),
+          scope: outboundSafetyModule.previewScope(plugin),
+          readonly: readonlyThisRound,
+          now: Date.now(),
+        });
+        input.remote = await outboundSafetyModule.fetchRemoteInventory(plugin);
+        return outboundSafetyModule.buildSyncPreview(input);
+      };
+      const initialRetrySnap = retryEntriesSnapshot(plugin);
+      // 已纳入本轮快照确认的重试条目：确认通过后只重放这些条目，确认期间新增的未确认操作不得借本次排空放行
+      // Retry entries covered by this round's confirmed snapshot: after confirmation only these
+      // are replayed; entries added during the confirmation window are unconfirmed and must not
+      // be let through by this drain.
+      const confirmedRetryIds = new Set((Array.isArray(plugin.retryQueue?.entries) ? plugin.retryQueue.entries : [])
+        .map((e) => e?.id).filter((id): id is string => typeof id === "string"));
+      const retryEntriesNow = () => (Array.isArray(plugin.retryQueue?.entries) ? plugin.retryQueue.entries : []);
+      // 重试队列中的删除/改名也计入普通同步熔断，避免保留队列等待确认时绕开预览
+      // Queued retry deletes/renames also count toward the ordinary-sync breaker so a held queue cannot bypass it
+      const combinedBreaker = (p: syncSafety.SyncPreview): syncSafety.BatchBreakerResult => {
+        // 按类型分别以该类型已确认基线为分母判定，避免多类型混合时分母被稀释或误触发
+        // Evaluate per kind against that kind's confirmed baseline so mixed types neither dilute nor over-trigger the ratio
+        const baselineByKind = typeof outboundSafetyModule.previewBaseline === "function"
+          ? (outboundSafetyModule.previewBaseline(plugin).byKind ?? {})
+          : {};
+        const base: syncSafety.BatchBreakerResult = typeof outboundSafetyModule.evaluatePreviewBatchBreaker === "function"
+          ? outboundSafetyModule.evaluatePreviewBatchBreaker(p, baselineByKind)
+          : outboundSafetyModule.evaluateBatchBreaker(outboundSafetyModule.countBatchChanges(p));
+        const retry: syncSafety.BatchBreakerResult | null = typeof outboundSafetyModule.evaluateRetryQueueBreaker === "function"
+          ? outboundSafetyModule.evaluateRetryQueueBreaker(plugin, retryEntriesNow())
+          : null;
+        if (retry?.triggered && !base?.triggered) return retry;
+        if (base?.triggered) return base;
+        const score = (r: syncSafety.BatchBreakerResult | null) => (r ? Math.max(Number(r.deleteRatio) || 0, Number(r.modifyRatio) || 0) : 0);
+        return retry && (!base || score(retry) > score(base)) ? retry : base;
+      };
+      let outboundGate: { allowed: boolean; confirmed?: boolean; stale?: boolean; changedLocalPaths?: string[]; breaker?: syncSafety.BatchBreakerResult | null } | null = null;
+      // 进入门禁前快照作用域/连接目标（必须早于弹窗），供 stale 后的重启守卫比对
+      // Snapshot scope/target before the gate (must precede the prompt) for the post-stale restart guard
+      if (plugin.syncState.activeSyncContext !== context) return;
+      const intent = captureRestartScope(plugin, isLoadLastTime, syncMode, context);
+      plugin.syncState.beginSafetyConfirm?.();
+      try {
+        const preview = await makeOutboundPreview();
+        const breaker = combinedBreaker(preview);
+        const run = () => outboundSafetyModule.runSafetyGate({
+          controller: outboundSafety,
+          preview,
+          breaker,
+          current: () => ({ vault: String(plugin.settings.vault ?? ""), scope: outboundSafetyModule.previewScope(plugin) }),
+          auto: !!plugin.syncState.safetyAutoThisRound,
+          recheckPreview: makeOutboundPreview,
+          ownsRound: () => plugin.syncState.activeSyncContext === context,
+          isCurrent: () => connectionHealthy(plugin)
+            && !plugin.connectionTargetBlocked && !isPluginUnloading && !plugin.mirrorSession
+            && Number(plugin.connectionTargetEpoch ?? 0) === intent.targetEpoch,
+          // 预览即真实完整扫描结果；确认后只做轻量签名重验，任何变化由本轮作废后从头重启真实扫描
+          // The preview is the real full scan; after confirmation only a lightweight signature is
+          // re-verified, and any change voids this round which then restarts a real scan from scratch
+          localSignature: typeof outboundSafetyModule.localScanSignature === "function"
+            ? (collect?: (path: string, digest: string, mtime: number, size: number) => void) => outboundSafetyModule.localScanSignature(plugin, () => configAllPaths(configDirs, plugin, true), collect, (entry) => shouldIncludeInSafetySignature(plugin, entry))
+            : undefined,
+          restartedHint,
+          counts: (p) => {
+            const result = combinedBreaker(p);
+            return {
+              baselineCount: Number(result?.baselineCount ?? p?.baselineCount ?? 0),
+              deleteCount: Number(result?.deleteCount ?? 0),
+              modifyCount: Number(result?.modifyCount ?? 0),
+            };
+          },
+          prompt: (p, b, meta) => safetyPrompt(plugin, p, b, meta),
+        });
+        outboundGate = typeof outboundSafety.runGateExclusive === "function"
+          ? await outboundSafety.runGateExclusive(run)
+          : await run();
+      } catch (error) {
+        if (plugin.syncState.activeSyncContext !== context) return;
+        dump("[SyncSafety] outgoing gate failed; failing closed", error);
+        // 门禁内若已签发令牌，异常冲出后不得残留
+        outboundSafety.invalidateTicket?.();
+        outboundSafety.setRetryHold?.(true);
+        outboundGate = { allowed: false, breaker: null };
+      } finally {
+        plugin.syncState.endSafetyConfirm?.();
+      }
+      if (plugin.syncState.activeSyncContext !== context) return;
+      if (!outboundGate?.allowed && outboundGate?.stale) {
+        // 确认后本地状态已变化：旧轮整体作废、零上行、不提交基线，不拿旧 payload 继续。
+        // 非自动轮次在本轮完整收尾后以同参数从头重启真实完整扫描，新轮允许再次确认；
+        // 自动轮次不重启（避免自动循环弹窗），只阻断。重启意图已在门禁前快照（含作用域/目标），
+        // finally 消费时逐项核对，任一不符即丢弃。
+        // Local state changed after confirmation: void the whole round with zero upstream and no
+        // baseline commit, never continuing the old payload. Non-automatic rounds restart a real
+        // full scan with the same arguments after this round fully unwinds, and the new round may
+        // confirm again; automatic rounds only block (no automatic prompt loop). The intent was
+        // captured before the gate (scope/target included) and the finally re-checks every field.
+        dump("[SyncSafety] local state changed after confirmation; voiding round and restarting a fresh scan");
+        markPendingLocalRehash(plugin, outboundGate.changedLocalPaths);
+        plugin.syncState.safetyBlockedThisRound = true;
+        plugin.syncState.pendingSyncEndTime.clear();
+        // 作废轮的扫描哈希不得被后续 SyncEnd 复用 / a voided round's scan hashes must never be reused by a later SyncEnd
+        plugin.scannedNoteHashes?.clear?.();
+        plugin.scannedFileHashes?.clear?.();
+        plugin.scannedConfigHashes?.clear?.();
+        outboundSafety.clearDenied?.();
+        if (!plugin.syncState.safetyAutoThisRound) restart = intent;
+        plugin.progressTracker.finish?.("cancelled");
+        plugin.syncState.activeSyncContext = null;
+        plugin.syncRoundReadonly = false;
+        return;
+      }
+      if (!outboundGate?.allowed) {
+        const breaker = outboundGate?.breaker;
+        const del = Number(breaker?.deleteCount ?? 0);
+        const mod = Number(breaker?.modifyCount ?? 0);
+        const total = Number(breaker?.baselineCount ?? 0);
+        plugin.syncState.safetyBlockedThisRound = true;
+        plugin.syncState.pendingSyncEndTime.clear();
+        // 阻断轮同样不提交扫描哈希 / a blocked round likewise never commits scan hashes
+        plugin.scannedNoteHashes?.clear?.();
+        plugin.scannedFileHashes?.clear?.();
+        plugin.scannedConfigHashes?.clear?.();
+        outboundSafety.setRetryHold?.(true);
+        const message = $("ui.sync_preview.blocked_notice", { delete: String(del), modify: String(mod), total: String(total) });
+        SyncLogManager.getInstance().addLog("error", "SyncSafetyBlocked", message, "error");
+        if (plugin.settings.isShowNotice && !plugin.syncState.silentSync) showSyncNotice(message, 12000);
+        plugin.updateStatusBar($("ui.sync_preview.blocked_status"));
+        plugin.progressTracker.finish?.("cancelled");
+        plugin.syncState.activeSyncContext = null;
+        plugin.syncRoundReadonly = false;
+        return;
+      }
+      // 确认通过/未触发：仅在重试队列未被并发改动时解除暂停；排空已纳入本轮快照确认的重试操作
+      // Confirmed or below threshold: release hold only when the retry queue still matches; drain covered operations
+      const heldNow = !!outboundSafety.isRetryHeld?.();
+      const canReleaseRetry = !heldNow || (!!outboundGate?.confirmed && retryEntriesSnapshot(plugin) === initialRetrySnap);
+      if (canReleaseRetry) {
+        if (outboundGate?.confirmed) {
+          outboundSafety.setRetryHold?.(false);
+          outboundSafety.clearDenied?.();
+        }
+        // 限定当轮、仅确认队列、等 ACK 的排空：确认通过后已确认的删除/改名必须先重放并拿到回执，
+        // 之后才允许进入发送阶段；切轮或无法排空时中止本轮，不放行新增未确认操作，也不继续发包。
+        // Round-scoped, confirmed-only drain that waits for ACKs: confirmed deletes/renames must be
+        // replayed and acked before the send phase. On round switch or a drain that cannot complete,
+        // abort this round — no unconfirmed new entries are let through and no packets are sent.
+        let drainOk = true;
+        // 仅当本轮确认快照里确有待重放的已确认条目时才排空；没有重试条目的轮次（含手动、
+        // 只读、仅配置等模式）不进入排空，避免队列未启用时被空集误中止。
+        // Drain only when the confirmed snapshot actually holds retry entries; rounds without
+        // queued retries (including manual, read-only and config-only modes) skip the drain so an
+        // empty set cannot abort the round when the queue is disabled.
+        if (confirmedRetryIds.size > 0
+          && plugin.retryQueue && typeof plugin.retryQueue.drainConfirmedBeforeSync === "function") {
+          try {
+            drainOk = (await plugin.retryQueue.drainConfirmedBeforeSync(
+              confirmedRetryIds,
+              () => plugin.syncState.activeSyncContext === context,
+            )) === "drained";
+          } catch (error) {
+            dump("[RetryQueue] confirmed replay after safety gate failed; aborting send", error);
+            drainOk = false;
+          }
+        }
+        if (plugin.syncState.activeSyncContext !== context) return;
+        if (!drainOk) {
+          plugin.syncState.safetyBlockedThisRound = true;
+          plugin.syncState.pendingSyncEndTime.clear();
+          SyncLogManager.getInstance().addLog("error", "RetryQueueDrainAbort",
+            "Confirmed retry replay could not complete before send; round aborted", "error");
+          // 仅当自己仍是活跃会话时才清空上下文，避免清掉已接管的新会话
+          // Only clear the context when this invocation still owns the active session
+          if (plugin.syncState.activeSyncContext === context) {
+            plugin.syncState.activeSyncContext = null;
+            plugin.syncRoundReadonly = false;
+          }
+          return;
+        }
+      } else {
+        dump("[SyncSafety] retry queue changed during confirmation; keeping replay hold");
+        plugin.syncState.safetyBlockedThisRound = true;
+        plugin.syncState.pendingSyncEndTime.clear();
+        plugin.syncState.activeSyncContext = null;
+        plugin.syncRoundReadonly = false;
+        return;
+      }
+    }
+
     // Yield to let the 100% progress message render before entering WebSocket send phase
     await sleep(0);
+    if (plugin.syncState.activeSyncContext !== context) return;
 
     // 设置发起请求状态位，防止 checkSyncCompletion 过早判定结束 (Set requesting flag to prevent premature completion detection)
+    // 出站门禁放行、重试重放完成且当前轮仍持有上下文后，才保存扫描缓存。
+    commitScannedHashes(plugin.scannedNoteHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m), plugin);
+    commitScannedHashes(plugin.scannedFileHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m), plugin);
     plugin.isSyncRequesting = true;
 
     try {
@@ -1722,10 +2538,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     // invocation, so a late exception from a superseded (stale) sync session cannot
     // clobber a newer session that has already taken over.
     if (plugin.syncState.activeSyncContext === context) {
+      syncDiagnostics.syncPerf?.endRound?.("failed");
       plugin.syncState.activeSyncContext = null; // 同步失败，清空上下文 / Sync failed, reset the context
       plugin.syncRoundReadonly = false; // 出错即清空本轮只读快照 / Round failed: clear the read-only snapshot
+      plugin.progressTracker.finish?.('failed');
       plugin.updateStatusBar($("ui.status.failed") || "Sync Failed");
-      window.setTimeout(() => plugin.updateStatusBar(""), 10000);
     } else {
       dump(`[SyncContext] Stale sync session (context=${context}) failed after being superseded; skip clobbering active state.`);
     }
@@ -1741,6 +2558,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       // No active session remains (early return / failure / already settled): clear the entry
       // read-only snapshot so it cannot leak into the next round
       plugin.syncRoundReadonly = false;
+      // 本轮已完整收尾：若此前因确认后状态变化作废了本轮，在此以同参数从头重启真实完整扫描
+      // This round has fully unwound: if it was voided by post-confirmation drift, restart a real
+      // full scan with the same arguments now
+      if (restart) consumeFreshScanRestart(plugin, restart);
     }
   }
 };
@@ -1769,6 +2590,10 @@ export function cancelSync(plugin: FastSync): void {
   invalidateFileDownloads(plugin);
 
   plugin.syncState.activeSyncContext = null;
+  syncDiagnostics.syncPerf?.endRound?.("cancelled");
+  // 用户取消：清除待消费和进行中的全量意图；迟到的回调或重连都不得复活全量
+  plugin.syncState.pendingSyncType = null;
+  plugin.syncState.clearFullIntent?.();
   plugin.syncRoundReadonly = false; // 中止本轮：清空只读快照 / Round cancelled: clear the read-only snapshot
   plugin.syncTypeCompleteCount = 0;
   plugin.resetSyncTasks();
@@ -1801,9 +2626,8 @@ export function cancelSync(plugin: FastSync): void {
   plugin.pendingUploadHashes.clear();
   plugin.localStorageManager.clearPending('pendingUploadHashes');
 
-  plugin.progressTracker.forceComplete();
+  plugin.progressTracker.finish?.('cancelled');
   plugin.updateStatusBar($("ui.status.cancelled") || "Sync Cancelled");
-  window.setTimeout(() => plugin.updateStatusBar(""), 10000);
 
   // 记录一条“同步取消”的小结日志，供同步日志视图渲染卡片 / Record a "Sync Cancelled" summary log for rendering in the Sync Log View
   const syncType = plugin.syncState.currentSyncType;
@@ -2129,7 +2953,7 @@ export const handleRequestSend = async function (plugin: FastSync, syncMode: Syn
   folderData.folders = notConflicted(folderData.folders);
   configData.configs = notConflicted(configData.configs);
   noteData.delNotes = notConflicted(noteData.delNotes);
-  fileData.delFiles = notConflicted(fileData.delFiles);
+  fileData.delFiles = notConflicted(fileData.delFiles).filter(item => plugin.fileHashManager?.isReadonlyMissing?.(item.path) !== true);
   folderData.delFolders = notConflicted(folderData.delFolders);
   configData.delConfigs = notConflicted(configData.delConfigs);
   if (queue) {
@@ -2144,6 +2968,22 @@ export const handleRequestSend = async function (plugin: FastSync, syncMode: Syn
       }
     }
   }
+
+  const verified = (item: { path: string }) => !plugin.fileHashManager?.awaitingRepair?.(item.path);
+  const restorePaths = plugin.fileHashManager?.getReadonlyMissingPaths?.() ?? [];
+  if (restorePaths.length && (!isReadonly || !plugin.settings.readonlyKeepMissingAttachmentsEnabled)) {
+    const livePaths = new Set(plugin.app.vault.getAllLoadedFiles().map(f => f.path));
+    for (const path of restorePaths) {
+      if (livePaths.has(path) || isPathExcluded(path, plugin) || conflicts?.has(path)) continue;
+      if (!fileData.missingFiles.some(item => item.path === path)) {
+        fileData.missingFiles.push({ path, pathHash: hashContent(path) });
+      }
+    }
+  }
+  noteData.delNotes = noteData.delNotes.filter(verified);
+  fileData.delFiles = fileData.delFiles.filter(verified);
+  noteData.notes = noteData.notes.filter(verified);
+  fileData.files = fileData.files.filter(verified);
 
   const shouldSyncNotes = syncMode === "auto" || syncMode === "note";
   const shouldSyncConfigs = syncMode === "auto" || syncMode === "config";
@@ -2248,6 +3088,11 @@ export const handleRequestSend = async function (plugin: FastSync, syncMode: Syn
   }
 
   if (plugin.settings.configSyncEnabled && shouldSyncConfigs) {
+    // 标记本轮真实参与配置同步（仅本轮真正发出 SettingSync 才置位；完成判定据此区分
+    // 仅笔记轮次，避免把预标的 configSyncEnd 当成真实配置轮）
+    // Mark config sync as really participating this round (only when SettingSync is actually
+    // dispatched; completion uses this to tell a notes-only round apart from a config round).
+    plugin.syncState.configSyncParticipatedThisRound = true;
     // 分批发送 SettingSync（配置同步），与上方三类并发发出
     // Batch-send SettingSync (config sync), dispatched concurrently with the three types above
     // 注意：客户端发送字段名为 settings / delSettings / missingSettings（非 configs）

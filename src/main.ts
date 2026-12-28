@@ -1,7 +1,9 @@
 import { Plugin, Platform, addIcon } from "obsidian";
 
-import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathMatch, parseRules, stringifyRules, getPluginDir, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
-import { clearAllTempChunks, abortAllFileOperations, resetFileOperations } from "./lib/sync/operator_file";
+import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathMatch, parseRules, stringifyRules, getPluginDir, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken, deobfuscateToken } from "./lib/utils/helpers";
+import { detectConnectionDivergence } from "./lib/settings/connection_divergence";
+import { clearVaultScopedSyncState } from "./lib/settings/vault_name";
+import { clearAllTempChunks, abortAllFileOperations, resetFileOperations, clearRangeResume } from "./lib/sync/operator_file";
 import { SettingTab, PluginSettings, DEFAULT_SETTINGS } from "./setting";
 import { SyncLogView, SYNC_LOG_VIEW_TYPE } from "./views/sync-log-view";
 import { ShareIndicatorManager } from "./lib/ui/share_indicator_manager";
@@ -33,13 +35,36 @@ import { handleSync, cancelSync } from "./lib/sync/operator";
 import { cleanupConfigReloadTimer } from "./lib/sync/operator_config";
 import { HttpApiService } from "./lib/api/http_api_service";
 import { SyncState } from "./lib/sync/sync_state";
+import { SyncSafetyController, buildStandalonePreview, type BatchBreakerResult, type SyncPreview } from "./lib/sync/sync_safety";
+import { SyncPreviewModal, openSyncPreviewModal } from "./views/sync-preview-modal";
 import { RuntimeConfig } from "./lib/sync/runtime_config";
 import { $ } from "./i18n/lang";
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager } from "./lib/ui/status_bar_manager";
+import { RemoteCleanupModal } from "./views/remote-cleanup-modal";
+import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons";
+import { normalizeQuickActions } from "./lib/ui/quick_actions";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
 import { TokenCapabilitiesManager } from "./lib/api/token_capabilities_manager";
+import { HealthManager } from "./lib/sync/health_manager";
+import { SmartSyncScheduler } from "./lib/sync/smart_sync";
+import { MirrorModal } from "./views/mirror-modal";
+import { NoteHistoryBatchRestoreModal } from "./views/note-history/batch-restore-modal";
+import { IntegrityRiskModal } from "./views/integrity-risk-modal";
+import { ConfigConflictModal } from "./views/config-conflict-modal";
+import { SyncStatusModal } from "./views/sync-status-modal";
+import { SyncHealthModal } from "./views/sync-health-modal";
+import { SyncPerfModal } from "./views/sync-perf-modal";
 import { toggleSyncMode, syncModeNoticeKey, effectiveIdleSyncMinutes, type SyncModeKind } from "./lib/sync/sync_mode_control";
+import { testConnectionAndNotify } from "./lib/ui/connection_test";
+import { copyFaultDiagnostics, type ConnectionTestSnapshot } from "./lib/utils/fault_diagnostics";
+import { SETUP_GUIDE_SEEN_KEY, shouldAutoOpenSetupGuide } from "./lib/sync/setup_guide";
+import { SetupGuideModal } from "./views/setup-guide";
+import { OrphanAttachmentModal } from "./views/orphan-attachment-modal";
+import { RuleExplainerModal } from "./views/rule-explainer-modal";
+import { TrafficPolicyController, normalizeTrafficPolicySettings } from "./lib/network/traffic_policy";
+import { DownloadTaskCenter } from "./lib/sync/download_task_center";
+import { openDownloadCenter } from "./views/download-center-modal";
 
 
 
@@ -66,6 +91,7 @@ export default class FastSync extends Plugin {
   configManager: ConfigManager                    // 配置管理器
   lockManager: LockManager                        // 锁管理器
   concurrencyLimiter: ConcurrencyLimiter          // 并发管理器
+  trafficPolicy: TrafficPolicyController          // 网络流量策略（移动网络限制/限速/大附件延迟下载）
   retryQueue: RetryQueue
   eventManager: EventManager                      // 事件管理器
   menuManager: MenuManager                        // 菜单管理器
@@ -77,15 +103,23 @@ export default class FastSync extends Plugin {
   folderSnapshotManager: FolderSnapshotManager    // 文件夹快照管理器
   cloudAttachmentEviction: CloudAttachmentEviction // 设备本地云附件驱逐日志 / Device-local eviction journal
   attachmentReleaseManager: AttachmentReleaseManager // 附件释放任务（插件级唯一，设备本地持久化）/ Attachment release task (one per plugin, device-local)
+  downloadTaskCenter: DownloadTaskCenter // 下载任务中心（插件级唯一，设备本地持久化）/ Download task center (one per plugin, device-local)
   statusBarManager: StatusBarManager              // 状态栏管理器
   idleSyncScheduler: IdleAutoSyncScheduler        // 空闲连接定时兜底同步 / Idle-connection fallback sync
   tokenCapabilities: TokenCapabilitiesManager     // 当前令牌实际权限缓存 / Current token capabilities cache
+  healthManager: HealthManager                    // 服务端完整性风险状态管理 / Server integrity health manager
+  smartSync: SmartSyncScheduler                   // 启动静默、打字让步与配置增量索引调度器 / SmartSync scheduler
   readonly progressTracker = new SyncProgressTracker() // 进度追踪器
   private menuManagerInitialized = false          // 防止 onLayoutReady 重复初始化 / Guard against duplicate onLayoutReady init
 
   // ─── Aggregated state objects (replaces 30+ scattered fields) ────────────────
   /** 同步会话运行时状态 / Sync-session runtime state */
+  mirrorRescan = false
+  mirrorPreviewing = false
+  mirrorSession: { touched: Set<string>; cancelled: boolean } | null = null
   readonly syncState = new SyncState()
+  /** 同步变更预览与异常批量变更熔断状态 / sync preview + abnormal batch breaker state */
+  syncSafety = new SyncSafetyController()
 
   /**
    * 本轮同步入口时的只读快照，供轮次内的接收端门禁与实时设置做 fail-closed 取或。
@@ -95,6 +129,20 @@ export default class FastSync extends Plugin {
    * ends (SyncEnd/completion), is cancelled, or fails.
    */
   syncRoundReadonly = false
+  readonlyMissingNoticeShown = false
+  hasExplicitVaultConfig = false
+
+  /**
+   * 供首次配置向导判断“是否已存在显式连接配置”：仅回填的默认库名不视为已配置。
+   * Connection state visible to the setup wizard: a fallback local vault name alone does not count as configured.
+   */
+  getSetupConfigState(): { api: string; apiToken: string; vault: string } {
+    return {
+      api: this.settings.api,
+      apiToken: this.settings.apiToken,
+      vault: this.hasExplicitVaultConfig ? this.settings.vault : "",
+    };
+  }
 
   /**
    * 作用域变化触发的冲突记录清理（见 lib/sync/conflict_reset_scheduler.ts）。
@@ -124,14 +172,14 @@ export default class FastSync extends Plugin {
     this.progressTracker.onPageComplete = (type, pageIndex) => {
       this.sendSyncPageAck(type, pageIndex);
     };
-    this.progressTracker.onChange = (pct, detail, phase) => {
-      this.statusBarManager?.render(pct, detail, phase);
+    this.progressTracker.onChange = (pct, detail, phase, status) => {
+      this.statusBarManager?.render(pct, detail, phase, status);
     };
-    this.progressTracker.onProgressChange = (pct, detail, phase) => {
+    this.progressTracker.onProgressChange = (pct, detail, phase, status) => {
       // Broadcast progress via workspace event bus to decouple plugin from view reference.
       // 通过 workspace 事件总线广播进度，解耦 plugin 与 view 的直接引用。
       (this.app.workspace as unknown as { trigger: (name: string, data: unknown) => void })
-        .trigger('fns:sync-progress', { pct, detail, phase });
+        .trigger('fns:sync-progress', { pct, detail, phase, status });
     };
     this.syncState.onCompletedChange = (type) => {
       // pageIndex 由 recordSyncCompleted() 通过 syncState 瞬时字段传入（见 sync_state.ts 注释），
@@ -158,13 +206,48 @@ export default class FastSync extends Plugin {
     tasks.completed++;
   }
 
+  reportRepairFailure(paths: string[], inventoryFailed: boolean): void {
+    const logs = SyncLogManager.getInstance()
+    if (inventoryFailed) logs.addLog("error", "IndexRecovery", $("ui.repair.inventory"), "error")
+    for (const path of paths) {
+      logs.addLog("error", "IndexRecovery", $("ui.repair.path"), "error", path)
+    }
+  }
+
   /**
    * 是否有同步轮次或待处理上传/下载队列；空闲兜底同步只在完全空闲时触发。
    * Whether a round is active or upload/download work is pending; idle fallback sync only
    * fires when everything is quiescent.
    */
+  /**
+   * 熔断/确认弹窗：确认绑定当前预览快照与库，过期或变化后由同步门禁重新计算并再确认。
+   * Breaker confirmation modal: confirmation binds to the current preview and vault; the
+   * gate recomputes and re-prompts when the snapshot expires or changes.
+   */
+  promptSyncPreview(preview: SyncPreview, breaker?: BatchBreakerResult | null, meta?: { expired?: boolean; recomputed?: boolean }): Promise<"confirm" | "cancel"> {
+    return new Promise((resolve) => {
+      let settled = false
+      const settle = (decision: "confirm" | "cancel") => {
+        if (settled) return
+        settled = true
+        resolve(decision)
+      }
+      try {
+        new SyncPreviewModal(this, this, preview, {
+          breaker: breaker ?? null,
+          expired: !!meta?.expired,
+          onDecision: settle,
+          refresh: () => buildStandalonePreview(this),
+        }).open()
+      } catch (e) {
+        dumpError("Failed to open sync preview modal:", e)
+        settle("cancel")
+      }
+    })
+  }
+
   hasPendingSyncWork(): boolean {
-    if (this.isSyncing || this.syncState.activeSyncContext !== null) return true
+    if (this.mirrorSession || this.isSyncing || this.syncState.activeSyncContext !== null) return true
     if (this.pendingNoteModifies.size > 0 || this.pendingUploadHashes.size > 0 || this.pendingConfigModifies.size > 0) return true
     if ((this.retryQueue?.entries?.length ?? 0) > 0) return true
     return (this.concurrencyLimiter?.activeSlotCount ?? 0) > 0
@@ -222,6 +305,8 @@ export default class FastSync extends Plugin {
 
   // ─── Misc plugin-level fields ────────────────────────────────────────────────
   clipboardReadTip = "" // 剪贴板读取提示信息
+  /** 最近一次连接测试结果（已脱敏，仅内存） / Latest connection test snapshot (sanitized, in-memory) */
+  lastConnectionTest: ConnectionTestSnapshot | null = null
 
   // ─── Compatibility getters/setters ───────────────────────────────────────────
   // All sub-modules continue to use `plugin.xxx` without any modification.
@@ -234,6 +319,23 @@ export default class FastSync extends Plugin {
   set runWsApi(v: string) { this.runtimeConfig.runWsApi = v }
   get wsSettingChange() { return this.runtimeConfig.wsSettingChange }
   set wsSettingChange(v: boolean) { this.runtimeConfig.wsSettingChange = v }
+
+  /**
+   * 连接目标分叉阻断标志：LocalStorage 与 data.json 的连接三元组（api/vault/token）指向不同
+   * 同步目标时置 true，阻断一切同步（既有连接断开、不再新建），直到用户明确确认目标并成功保存。
+   * 仅内存，不落盘；token 明文只用于内存比较，绝不写日志或持久化。
+   * Connection-target divergence block: set when the two stores disagree on the sync target;
+   * blocks all sync until the user explicitly confirms a target and it is saved. In-memory only.
+   */
+  connectionTargetBlocked = false
+  /** 每次新进入连接目标阻断时递增；旧端点的异步响应据此失效，仅内存。 */
+  connectionTargetEpoch = 0
+  /** confirmConnectionTarget 解除阻断时置位一次，reloadServices 消费后清除，用于区分「确认恢复」与「普通重载」。仅内存。 */
+  connectionTargetReconnectPending = false
+  /** 确认在途标志：防并发双击重复走保存/清理。仅内存。 */
+  private connectionTargetConfirmInFlight = false
+  /** 每次安排 register（含异步探测回调）递增；迟到的旧探测回调据此作废，绝不消费更新的意图。仅内存。 */
+  private reloadRegisterAttempt = 0
 
   // SyncState — control flags
   get isSyncing() { return this.syncState.isSyncing }
@@ -389,7 +491,7 @@ export default class FastSync extends Plugin {
    * 获取统一的客户端名称
    * 格式: [自定义名称] [平台标识] (例如: "我的测试 Mac")
    */
-  getClientName(): string {
+  getClientName(customName?: string): string {
     let platformName = "";
     if (Platform.isDesktopApp && Platform.isMacOS) {
       platformName = "Mac";
@@ -407,7 +509,9 @@ export default class FastSync extends Plugin {
       platformName = "Android";
     }
 
-    const clientMetadata = (this.localStorageManager.getMetadata("clientName") as string) || "";
+    const clientMetadata = customName !== undefined
+      ? customName.trim()
+      : ((this.localStorageManager.getMetadata("clientName") as string) || "");
     return clientMetadata + (clientMetadata !== "" && platformName !== "" ? " " + platformName : platformName);
   }
 
@@ -498,9 +602,14 @@ export default class FastSync extends Plugin {
     this.localStorageManager = new LocalStorageManager(this)
     this.api = new HttpApiService(this)
     this.tokenCapabilities = new TokenCapabilitiesManager(this)
+    this.healthManager = new HealthManager(this)
+    this.smartSync = new SmartSyncScheduler(this)
     this.websocket = new WebSocketManager(this)
 
     await this.loadSettings()
+
+    // 网络流量策略：每次读取最新设置，延迟列表只保留在本会话内；默认关闭不改变现有行为
+    this.trafficPolicy = new TrafficPolicyController({ getSettings: () => this.settings })
 
     // 附件释放任务：读取设备本地保存的进度（运行中/停止中一律恢复为暂停）。
     // 只读 localStorage，不依赖 vault 文件扫描，可在布局就绪前完成。
@@ -508,6 +617,12 @@ export default class FastSync extends Plugin {
     // Reads localStorage only, so it is ready before layout-ready.
     this.attachmentReleaseManager = new AttachmentReleaseManager(this)
     this.attachmentReleaseManager.initialize()
+
+    // 下载任务中心：读取设备本地保存的任务清单（运行中/排队中一律恢复为暂停，绝不自动继续）。
+    // Download task center: restore the device-local task list (running/queued always restore as
+    // paused and never resume by themselves).
+    this.downloadTaskCenter = new DownloadTaskCenter(this)
+    await this.downloadTaskCenter.initialize()
 
     // 诊断日志脱敏上下文：每次脱敏时现取，用户中途改设置也能按新值遮住。
     // 库路径桌面端从 adapter 取；移动端没有 getBasePath，留空跳过。
@@ -538,7 +653,7 @@ export default class FastSync extends Plugin {
       // 手动同步模式下返回 0，等于关闭定时兜底触发 / Manual mode yields 0, disabling the timer
       getIntervalMinutes: () => effectiveIdleSyncMinutes(this.settings, this.settings.autoIdleSyncIntervalMinutes ?? DEFAULT_IDLE_SYNC_INTERVAL_MINUTES),
       isConnected: () => !!this.websocket?.isConnected?.() && !!this.websocket?.isAuth,
-      isBusy: () => this.hasPendingSyncWork(),
+      isBusy: () => this.hasPendingSyncWork() || Boolean(this.smartSync?.isInStartupQuiet?.()) || Boolean(this.smartSync?.isUserEditing?.()),
       isVisible: () => typeof activeDocument === "undefined" || activeDocument.visibilityState === "visible",
       // 轻量增量 + 静默：从本机游标继续，不弹开始/完成提示
       // Lightweight incremental + silent: resume from the local cursor and show no notices
@@ -663,10 +778,95 @@ export default class FastSync extends Plugin {
       });
 
       this.addCommand({
+        id: "open-sync-dashboard",
+        name: $("ui.dashboard.title"),
+        callback: () => new SyncStatusModal(this.app, this).open(),
+      });
+
+      this.addCommand({
+        id: "open-sync-perf",
+        name: $("ui.perf.title"),
+        callback: () => new SyncPerfModal(this.app).open(),
+      });
+
+      this.addCommand({
+        id: "open-config-conflicts",
+        name: $("ui.config_conflicts.title"),
+        callback: () => new ConfigConflictModal(this.app, this).open(),
+      });
+
+      this.addCommand({
+        id: "open-sync-health",
+        name: $("ui.health.title"),
+        callback: () => new SyncHealthModal(this.app, this).open(),
+      });
+
+      this.addCommand({
         id: "open-debug-log",
         name: $("ui.log.debug_title"),
         callback: () => {
           new DebugLogModal(this.app).open();
+        },
+      });
+
+      this.addCommand({
+        id: "recheck-sync-cache",
+        name: $("ui.repair.retry"),
+        callback: () => {
+          const manager = this.fileHashManager
+          if (!manager?.isReady()) return showSyncNotice($("ui.repair.busy"))
+          if (!manager.repairCount()) return showSyncNotice($("ui.repair.empty"))
+          manager.startRepair()
+          showSyncNotice($(manager.repairActive ? "ui.repair.running" : "ui.repair.busy"))
+        },
+      });
+
+      for (const direction of ["push", "pull"] as const) {
+        this.addCommand({
+          id: `mirror-${direction}`,
+          name: $(direction === 'push' ? 'ui.mirror.push' : 'ui.mirror.pull'),
+          callback: () => new MirrorModal(this, direction).open(),
+        });
+      }
+
+      this.addCommand({
+        id: "preview-sync-changes",
+        name: $("ui.sync_preview.open"),
+        callback: () => { void openSyncPreviewModal(this) },
+      });
+
+      this.addCommand({
+        id: "check-server-integrity",
+        name: $("ui.integrity.modal_title"),
+        callback: () => {
+          new IntegrityRiskModal(this.app, this).open();
+        },
+      });
+
+      this.addCommand({
+        id: "open-remote-cleanup",
+        name: $("ui.cleanup.title"),
+        callback: () => {
+          new RemoteCleanupModal(this).open();
+        },
+      });
+
+      // 按时间点为选定多篇笔记预览并批量恢复历史版本 / Point-in-time batch history restore
+      this.addCommand({
+        id: "batch-restore-note-history",
+        name: $("ui.history.batch_restore"),
+        callback: () => {
+          new NoteHistoryBatchRestoreModal(this.app, this).open();
+        },
+      });
+
+      // 孤立附件检查（只读扫描、预览定位、复制清单；不提供删除）
+      // Orphan attachment check (read-only scan, preview/locate, copy list; never deletes)
+      this.addCommand({
+        id: "check-orphan-attachments",
+        name: $("ui.orphans.command"),
+        callback: () => {
+          new OrphanAttachmentModal(this.app, this).open();
         },
       });
 
@@ -679,6 +879,55 @@ export default class FastSync extends Plugin {
           void copySyncDiagnostics(this).then(ok => {
             showSyncNotice(ok ? $("ui.history.copied") : $("setting.support.copy_diagnostics_failed"))
           })
+        },
+      });
+
+      // 连接测试 / 脱敏故障诊断 / 首次配置向导（均不修改配置、不自动触发同步）
+      // Connection test / sanitized fault diagnostics / first-time setup wizard
+      // None of these edits settings or triggers a sync automatically.
+      this.addCommand({
+        id: "test-server-connection",
+        name: $("ui.tools.testConnection"),
+        callback: () => {
+          void testConnectionAndNotify(this).catch(e => dumpError("Connection test failed:", e))
+        },
+      });
+
+      this.addCommand({
+        id: "copy-fault-diagnostics",
+        name: $("setting.support.copy_fault_diagnostics"),
+        callback: () => {
+          void copyFaultDiagnostics(this).then(ok => {
+            showSyncNotice(ok ? $("setting.support.fault_diagnostics_copied") : $("setting.support.copy_fault_diagnostics_failed"))
+          })
+        },
+      });
+
+      this.addCommand({
+        id: "open-setup-guide",
+        name: $("ui.setup.open"),
+        callback: () => {
+          new SetupGuideModal(this).open()
+        },
+      });
+
+      this.addCommand({
+        id: "explain-sync-rules",
+        name: $("ui.rule_explainer.command"),
+        callback: () => {
+          const activeFile = this.app.workspace.getActiveFile?.();
+          new RuleExplainerModal(this.app, this, activeFile?.path ?? "").open();
+        },
+      });
+
+      // 下载任务中心（云端附件拉回本机；真实文件、进度、速度、剩余量、暂停/恢复/重试）
+      // Download task center (pull cloud attachments back to this device; real files with
+      // progress, speed, remaining, pause/resume/retry)
+      this.addCommand({
+        id: "open-download-center",
+        name: $("ui.download.title"),
+        callback: () => {
+          openDownloadCenter(this)
         },
       });
 
@@ -811,6 +1060,7 @@ export default class FastSync extends Plugin {
       // Restore the conflicted paths before recording the startup state; otherwise
       // StartupState always reports conflictedPaths=0 and misleads conflict triage.
       this.syncState.conflictedPaths = this.localStorageManager.getConflictedPaths()
+      this.fileHashManager.enableRepair()
 
       // 6.1 诊断缓冲：读回上次落盘内容并记录本次启动状态（不依赖调试日志开关）
       // Diagnostics: restore the previous file and record the startup state (independent of the
@@ -838,22 +1088,56 @@ export default class FastSync extends Plugin {
 
       // 应用移动端 toast 高度 CSS 变量 / Apply mobile toast top CSS variable on startup
       this.applyMobileToastTop()
+
+      // 首次运行且完全没有连接配置时自动打开向导一次；已有配置不打扰
+      // Auto-open once on first run with no connection at all; existing config stays untouched
+      this.maybeOpenSetupGuideOnFirstRun()
     })
   }
 
+  /**
+   * 只在 api / apiToken / vault 全为空且从未展示过向导时自动打开。
+   * 任一已有配置都不打扰，也不写任何设置。
+   */
+  private maybeOpenSetupGuideOnFirstRun() {
+    let seen: unknown = undefined
+    try {
+      seen = this.app.loadLocalStorage(SETUP_GUIDE_SEEN_KEY)
+    } catch {
+      seen = undefined
+    }
+    const setupState = this.getSetupConfigState();
+    if (!shouldAutoOpenSetupGuide({
+      ...setupState,
+      seen,
+    })) return
+    try {
+      new SetupGuideModal(this).open()
+    } catch (e) {
+      dumpError("Failed to open setup guide:", e)
+    }
+  }
+
   onunload() {
+    this.fileHashManager?.stopRepair?.()
+    if (this.mirrorSession) this.mirrorSession.cancelled = true
     // 清除脱敏上下文，避免卸载后继续持有插件引用
     setDiagnosticRedactionContext(null)
     // 取消当前正在进行的同步，重置运行时状态
     this.retryQueue?.stop()
     cancelSync(this)
+    this.trafficPolicy?.reset()
+    this.syncSafety?.reset()
     abortAllFileOperations()
     // 同步触发停止并中止当前核对；每文件进度在执行中已同步保存，不依赖异步等待。
     // Stop the release task synchronously; per-file progress was already saved synchronously.
     this.attachmentReleaseManager?.unload()
+    // 下载任务中心同步停止：中止所有传输，运行/排队转暂停并落盘（不自动恢复）。
+    this.downloadTaskCenter?.unload()
     this.localStorageManager?.stopWatch()
     this.shareIndicatorManager?.unload()
     this.menuManager?.unload()
+    this.healthManager?.dispose()
     // 清理配置重载模块级计时器，避免插件卸载后仍触发回调
     cleanupConfigReloadTimer()
     // 卸载前强制落盘防抖累积的哈希/快照与同步状态镜像写入，避免丢失
@@ -873,26 +1157,52 @@ export default class FastSync extends Plugin {
 
   async loadSettings() {
     const data = await this.loadData() as LegacySettings | null
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, data)
+    const trafficSettings = normalizeTrafficPolicySettings(data)
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, data, {
+      statusBarIcons: normalizeStatusBarIcons(data?.statusBarIcons, data?.showConcurrencyIndicator),
+      quickActions: normalizeQuickActions(data?.quickActions),
+      ...trafficSettings,
+    })
+    // 关闭总开关后清掉会话内的延迟/放行标记；未下载的附件仍由后续同步正常处理
+    if (this.trafficPolicy && !trafficSettings.trafficPolicyEnabled) this.trafficPolicy.reset()
 
     let hasMigration = false
 
-    // 注意加载顺序：先 vault，再 api/token。getMetadata 的历史键迁移会用到 this.settings.vault
-    // （远端库名）来回溯旧键，因此必须先把 vault 装载好，否则 token 的迁移兜底拿不到远端库名。
-
-    // 1. 处理 Vault (LocalStorage 缓存 > data.json 兜底)
-    const vault = await loadVault(this.app, this, data?.vault);
-    this.settings.vault = vault || this.app.vault.getName();
-
-    // 2. 处理 API URL (LocalStorage 缓存 > data.json 兜底)
-    const api = await loadApiUrl(this.app, this, data?.api);
+    // 抓取 LocalStorage 原始三元组（在任何 load* 之前：loadApiToken 对旧格式有自动升级回写副作用，
+    // 会改变 LS 存储值；分叉判定须基于存储原值，而非升级后的值）。
+    // Capture the raw LocalStorage triple before any load* (loadApiToken auto-upgrades legacy
+    // formats in place, which would mutate the stored value we need to compare).
+    const rawLs = {
+      api: (this.localStorageManager.getMetadata("apiUrl") as string) || "",
+      vault: (this.localStorageManager.getMetadata("vault") as string) || "",
+      token: (this.localStorageManager.getMetadata("apiToken") as string) || "",
+    };
+    // 先只读解码两侧再决定加载方式；分叉期间不得调用 loadApiToken 升级回写旧令牌。
+    const lsToken = rawLs.token ? (deobfuscateToken(this.app, rawLs.token) || rawLs.token) : "";
+    const dataToken = data?.apiToken ? (deobfuscateToken(this.app, data.apiToken) || data.apiToken) : "";
+    // 两侧独立检测：`rawLs.token || data?.apiToken` 的短路只测第一个非空值，
+    // LS 存非空新格式而 data.json 残留 encrypted: 时旧写法检不出来。
+    const hasUnsupportedToken = rawLs.token.startsWith("encrypted:") || (data?.apiToken || "").startsWith("encrypted:");
+    const diverged = detectConnectionDivergence(
+      { api: rawLs.api, vault: rawLs.vault, token: hasUnsupportedToken ? rawLs.token : lsToken },
+      { api: data?.api || "", vault: data?.vault || "", token: hasUnsupportedToken ? data?.apiToken || "" : dataToken },
+    );
+    this.refreshConnectionTargetBlock(diverged);
+    // 阻断期间两存储都不做令牌升级；只用完整 LS 侧做非敏感的内存预览。
+    const storedVault = this.connectionTargetBlocked ? rawLs.vault : await loadVault(this.app, this, data?.vault);
+    const hasExplicitVault = storedVault.trim().length > 0;
+    this.hasExplicitVaultConfig = hasExplicitVault;
+    this.settings.vault = hasExplicitVault ? storedVault : this.app.vault.getName();
+    const api = this.connectionTargetBlocked ? rawLs.api : await loadApiUrl(this.app, this, data?.api);
     this.settings.api = api;
     this.runApi = api;
     this.runWsApi = api ? api.replace(/^http/, "ws") : "";
+    this.settings.apiToken = this.connectionTargetBlocked
+      ? (rawLs.token.startsWith("encrypted:") ? "" : lsToken)
+      : await loadApiToken(this.app, this, data?.apiToken);
 
-    // 3. 处理 API Token (LocalStorage 缓存 > data.json 兜底；data.json 里为混淆形式)
-    const apiToken = await loadApiToken(this.app, this, data?.apiToken);
-    this.settings.apiToken = apiToken;
+    // 连接作用域/策略可能已变（切换账号、库或端点，或外部设置更新）：刷新流量策略状态并取消旧限速预约
+    this.trafficPolicy?.refresh?.();
 
     // 4. 处理自动重定向设置 (LocalStorage > data.json)
     const autoRedirect = await loadAutoRedirect(this.app, this, data?.autoRedirectEnabled);
@@ -905,10 +1215,11 @@ export default class FastSync extends Plugin {
     // 触发一次保存的场景：
     // - data.json 仍留有需迁出的旧字段（autoRedirect/wsPreProbe 仍走 LocalStorage，不再写 data.json）
     // - 连接配置已在内存/LocalStorage 但 data.json 尚未持久兜底（首次升级到「data.json 混淆兜底 + LocalStorage 缓存」双写）
-    const dataMissingConn =
+    const dataMissingConn = !this.connectionTargetBlocked && (
       (!!this.settings.apiToken && data?.apiToken !== obfuscateToken(this.app, this.settings.apiToken)) ||
       (!!this.settings.api && data?.api !== this.settings.api) ||
-      (!!this.settings.vault && data?.vault !== this.settings.vault);
+      (hasExplicitVault && data?.vault !== storedVault)
+    );
     if (data && (data.autoRedirectEnabled !== undefined || data.wsPreProbeEnabled !== undefined)) {
       hasMigration = true;
     }
@@ -1033,6 +1344,164 @@ export default class FastSync extends Plugin {
     }
   }
 
+  /**
+   * 评估 LocalStorage 与 data.json 的连接三元组是否分叉，并据此设置/维持阻断标志。
+   * 设置是否阻断。每次新进入阻断递增 epoch，使另一层 WS/HTTP 能丢弃阻断前的异步响应。
+   * 阻断只能由 confirmConnectionTarget 在核实两侧一致后显式解除——两侧再次一致（例如它机又写回
+   * 匹配的 data.json）不会自动放行，避免把「恰好又一致」误当作用户已确认目标。
+   */
+  private refreshConnectionTargetBlock(diverged: boolean): void {
+    if (!diverged) return; // 不阻断；已阻断时也绝不因「再次一致」而自动解除（见 confirmConnectionTarget）
+
+    const newlyBlocked = !this.connectionTargetBlocked;
+    this.connectionTargetBlocked = true;
+    this.connectionTargetReconnectPending = false;
+    if (newlyBlocked) {
+      this.connectionTargetEpoch = (this.connectionTargetEpoch || 0) + 1;
+      // 明确提示重新确认；提示文案不含任何凭据或具体目标值，避免泄漏
+      showSyncNotice($("ui.notice.connection_target_diverged"), 15000);
+      dump("Connection target divergence detected between LocalStorage and data.json; sync blocked pending explicit user confirmation");
+      // 立即生效：停旧连接、中止进行中同步、阻止空闲/自动重连（不依赖下一次 reloadServices）。
+      // 本方法可在「已有连接运行中」被外部设置变更路径（onExternalSettingsChange → loadSettings）触发。
+      this.enforceConnectionTargetBlock();
+    }
+  }
+
+  /**
+   * 分叉阻断的立即执行：断开当前 WebSocket、中止正在进行的同步、并按当前（被阻断的）设置重新评估
+   * 空闲兜底定时器以阻止自动重连。启动早期各字段可能尚未就绪，均做防御性判空。
+   */
+  private enforceConnectionTargetBlock(): void {
+    // 分叉不是同目标断线。即使当前空闲，也要在注销前丢弃旧目标的待执行请求，避免断线处理恢复全量意图。
+    if (this.syncState) {
+      this.syncState.pendingSyncType = null;
+      this.syncState.clearFullIntent?.();
+    }
+    try { this.websocket?.unRegister(true); } catch (e) { dumpError("enforceConnectionTargetBlock: unRegister failed", e); }
+    // 进行中的一轮必须立刻停下：沿用 cancelSync 的完整清理（含在途下载作废、连接上下文作废、全量意图清除）
+    if (this.syncState && (this.isSyncing || this.syncState.activeSyncContext)) {
+      try { cancelSync(this); } catch (e) { dumpError("enforceConnectionTargetBlock: cancelSync failed", e); }
+    }
+    try { this.idleSyncScheduler?.applySettings(); } catch (e) { dumpError("enforceConnectionTargetBlock: idle scheduler failed", e); }
+    this.updateStatusBar?.($("ui.status.connection_target_blocked") || "Sync blocked");
+  }
+
+  /** 两侧公开预览不含任何凭据值；无法解码的凭据仅标为不可核验。 */
+  async getConnectionTargetComparison(): Promise<{
+    local: { api: string; vault: string };
+    data: { api: string; vault: string };
+    token: "same" | "different" | "unavailable";
+  }> {
+    const rawLsToken = (this.localStorageManager.getMetadata("apiToken") as string) || "";
+    const data = await this.loadData() as LegacySettings | null;
+    const rawDataToken = data?.apiToken || "";
+    const lsToken = rawLsToken ? deobfuscateToken(this.app, rawLsToken) : "";
+    const dataToken = rawDataToken ? deobfuscateToken(this.app, rawDataToken) : "";
+    const token = rawLsToken.startsWith("encrypted:") || rawDataToken.startsWith("encrypted:")
+      ? "unavailable"
+      : lsToken === dataToken ? "same" : "different";
+    return {
+      local: {
+        api: (this.localStorageManager.getMetadata("apiUrl") as string) || "",
+        vault: (this.localStorageManager.getMetadata("vault") as string) || "",
+      },
+      data: { api: data?.api || "", vault: data?.vault || "" },
+      token,
+    };
+  }
+
+  /**
+   * 明确选择一侧的完整三元组，严格保存并回读核验，再清掉旧目标的队列、游标与基线。
+   * 保存、并发核验或清理任一失败都返回 false 并保持阻断；不把另一侧或内存值混入所选目标。
+   */
+  async confirmConnectionTarget(side?: "local" | "data"): Promise<boolean> {
+    if (!this.connectionTargetBlocked || (side !== "local" && side !== "data")) return false;
+    // 防并发双击：确认在途时第二次调用直接失败，绝不并发走保存/清理。
+    // Concurrent double-click: a second call while one confirmation is in flight fails fast;
+    // save/cleanup never runs twice in parallel.
+    if (this.connectionTargetConfirmInFlight) return false;
+    this.connectionTargetConfirmInFlight = true;
+    try {
+      const rawLsToken = (this.localStorageManager.getMetadata("apiToken") as string) || "";
+      const data = await this.loadData() as LegacySettings | null;
+      const rawToken = side === "local" ? rawLsToken : data?.apiToken || "";
+      if (rawToken.startsWith("encrypted:")) return false;
+      const token = rawToken ? (deobfuscateToken(this.app, rawToken) || rawToken) : "";
+      const api = side === "local"
+        ? (this.localStorageManager.getMetadata("apiUrl") as string) || ""
+        : data?.api || "";
+      const vault = side === "local"
+        ? (this.localStorageManager.getMetadata("vault") as string) || ""
+        : data?.vault || "";
+      const snapshot = {
+        api: api && token ? api.replace(/\/+$/, "") : api,
+        vault,
+        token,
+      };
+
+      // 保存全程维持阻断。普通外部保存/设置变更不得借用这次专用写入提前解除阻断。
+      this.settings.api = snapshot.api;
+      this.settings.vault = snapshot.vault;
+      this.settings.apiToken = snapshot.token;
+      this.connectionTargetBlocked = true;
+      await this.saveSettings({ confirmedTargetWrite: true });
+
+      const dec = (stored: string): string => stored ? (deobfuscateToken(this.app, stored) || stored) : "";
+      const matches = (targetApi: string | undefined, targetVault: string | undefined, targetToken: string | undefined): boolean =>
+        targetApi === snapshot.api && targetVault === snapshot.vault && targetToken === snapshot.token;
+      const savedData = await this.loadData() as LegacySettings | null;
+      const ok = savedData !== null && matches(
+        (this.localStorageManager.getMetadata("apiUrl") as string) || "",
+        (this.localStorageManager.getMetadata("vault") as string) || "",
+        dec((this.localStorageManager.getMetadata("apiToken") as string) || ""),
+      ) && matches(savedData.api, savedData.vault, dec(savedData.apiToken || ""))
+        && matches(this.settings.api, this.settings.vault, this.settings.apiToken);
+      if (!ok) {
+        dump("confirmConnectionTarget: saved target failed strict verification; keeping the block");
+        return false;
+      }
+
+      // 旧目标的进行中队列与全量请求绝不进入已确认的新账号/端点/库。
+      if (this.isSyncing || this.syncState.activeSyncContext) cancelSync(this);
+      this.syncState.pendingSyncType = null;
+      this.syncState.clearFullIntent?.();
+      await clearVaultScopedSyncState(this);
+      this.syncPageStateMap?.clear();
+
+      // 清理期间可能发生外部配置变更（iCloud / 配置同步 / 它机写回）：解锁前必须重新严格核对
+      // 双存储与内存仍等于所选快照。任一侧被改写都保持阻断，绝不把「清理完」当成「仍一致」。
+      // External config changes can land during cleanup (iCloud / config sync / another device):
+      // re-verify both stores and memory against the snapshot before lifting the block. Any drift
+      // keeps the block — "cleanup finished" must not be mistaken for "still consistent".
+      const postCleanupData = await this.loadData() as LegacySettings | null;
+      const stillMatches = postCleanupData !== null && matches(
+        (this.localStorageManager.getMetadata("apiUrl") as string) || "",
+        (this.localStorageManager.getMetadata("vault") as string) || "",
+        dec((this.localStorageManager.getMetadata("apiToken") as string) || ""),
+      ) && matches(postCleanupData.api, postCleanupData.vault, dec(postCleanupData.apiToken || ""))
+        && matches(this.settings.api, this.settings.vault, this.settings.apiToken);
+      if (!stillMatches) {
+        dump("confirmConnectionTarget: external change during cleanup; keeping the block");
+        return false;
+      }
+
+      this.connectionTargetBlocked = false;
+      // 确认解除阻断：标记一次「确认恢复」，供 reloadServices 区分确认路径与普通重载。
+      // Confirmed lift: flag a single confirmed recovery so reloadServices can tell it apart from
+      // a plain reload.
+      this.connectionTargetReconnectPending = true;
+      this.reloadServices(true, "api");
+      return true;
+    } catch (e) {
+      this.connectionTargetBlocked = true;
+      try { this.websocket?.unRegister(true); } catch (unregisterError) { dumpError("confirmConnectionTarget: unRegister failed", unregisterError); }
+      dumpError("confirmConnectionTarget: save, verification or cleanup failed; keeping the block", e);
+      return false;
+    } finally {
+      this.connectionTargetConfirmInFlight = false;
+    }
+  }
+
   private applyingExternalSettings = false
   private externalSettingsDirty = false
 
@@ -1057,12 +1526,18 @@ export default class FastSync extends Plugin {
           await this.saveSettings()
         }
       } while (this.externalSettingsDirty)
+      this.menuManager?.refreshStatusBarIcons?.()
     } finally {
       this.applyingExternalSettings = false
     }
   }
 
-  async saveSettings() {
+  async saveSettings(opts?: { confirmedTargetWrite?: boolean }) {
+    // confirmedTargetWrite 仅由 confirmConnectionTarget 的专用确认保存路径传入：
+    // 它显式以内存三元组为准一致写入两存储。普通/并发 saveSettings 调用不带此标志，
+    // 在分叉阻断期仍受「不写连接字段」限制——保存悬挂期间的并发外部变更因此不会提前放行。
+    const confirmedTargetWrite = opts?.confirmedTargetWrite === true;
+    const blockConnWrite = this.connectionTargetBlocked && !confirmedTargetWrite;
     if (this.settings.api && this.settings.apiToken) {
       this.settings.api = this.settings.api.replace(/\/+$/, "") // 去除尾部斜杠
     }
@@ -1091,24 +1566,48 @@ export default class FastSync extends Plugin {
     const storedApi = (this.localStorageManager.getMetadata("apiUrl") as string) || "";
     const storedVault = (this.localStorageManager.getMetadata("vault") as string) || "";
 
+    const localVaultName = this.app.vault.getName();
+    const hasConnConfig = Boolean(
+      (api && api.trim())
+      || (apiToken && apiToken.trim())
+      || storedApi
+      || storedTokenEnc
+      || this.hasExplicitVaultConfig
+      || storedVault
+      || (vault && vault.trim() !== "" && vault !== localVaultName)
+    );
+    const vaultToPersist = hasConnConfig ? vault : "";
+
     // 1) 写 LocalStorage 缓存（内存值为空且存储已有非空值时跳过）
-    if (apiToken || !storedTokenEnc) {
-      await saveApiToken(this.app, this, apiToken || "");
-    }
-    if (api || !storedApi) {
-      await saveApiUrl(this.app, this, api || "");
-    }
-    if (vault || !storedVault) {
-      await saveVault(this.app, this, vault || "");
+    // 分叉阻断期（且非确认写入）：连接三元组一律不写 LocalStorage（保留原值，避免用未确认的内存值覆写任一存储）。
+    if (!blockConnWrite) {
+      if (apiToken || !storedTokenEnc) {
+        await saveApiToken(this.app, this, apiToken || "");
+      }
+      if (api || !storedApi) {
+        await saveApiUrl(this.app, this, api || "");
+      }
+      if (vaultToPersist || !storedVault) {
+        await saveVault(this.app, this, vaultToPersist || "");
+      }
     }
     await saveAutoRedirect(this.app, this, autoRedirectEnabled || false);
     await saveWsPreProbe(this.app, this, wsPreProbeEnabled !== false);
 
     // 2) 计算 data.json 兜底值：优先用内存有效值，否则沿用 LocalStorage 里已有的（token 存混淆串）
     //    三者同时为空才会写空——此时 LocalStorage 与内存皆空，说明确实无配置，不构成误删。
-    const persistTokenEnc = apiToken ? obfuscateToken(this.app, apiToken) : storedTokenEnc;
-    const persistApi = api || storedApi;
-    const persistVault = vault || storedVault;
+    let persistTokenEnc = apiToken ? obfuscateToken(this.app, apiToken) : storedTokenEnc;
+    let persistApi = api || storedApi;
+    let persistVault = vaultToPersist || storedVault;
+
+    // 分叉阻断期（且非确认写入）：data.json 的连接三元组保留其自身原值（不是 LS 值，也不是内存值），
+    // 非连接字段照常保存。这样两个存储在阻断期间都原样保留，等待用户明确确认。
+    if (blockConnWrite) {
+      const existing = (await this.loadData()) as { api?: string; vault?: string; apiToken?: string } | null;
+      persistTokenEnc = existing?.apiToken ?? "";
+      persistApi = existing?.api ?? "";
+      persistVault = existing?.vault ?? "";
+    }
 
     const settingsToSave = {
       ...restSettings,
@@ -1119,6 +1618,9 @@ export default class FastSync extends Plugin {
     };
 
     await this.saveData(settingsToSave)
+    if (!blockConnWrite && persistVault.trim().length > 0) {
+      this.hasExplicitVaultConfig = true;
+    }
   }
 
   async saveAndReloadServices(setItem: string = "") {
@@ -1127,10 +1629,37 @@ export default class FastSync extends Plugin {
   }
 
   reloadServices(forceRegister: boolean = true, setItem: string = "") {
+    // 任何重载都让上一次安排的异步探测失效：即使下一次没有连接配置，也不能留下可消费旧意图的回调。
+    // Every reload supersedes its predecessor's async probe, including reloads that will not register.
+    const attempt = ++this.reloadRegisterAttempt
+    // 本轮实际生效的端点：改地址或尚无运行时地址时回到 settings.api，否则沿用当前运行时地址（可能是重定向后的）
+    // The endpoint actually in effect this round: fall back to settings.api when the address was edited or no
+    // runtime address exists yet, otherwise keep the current runtime address (possibly a redirect target)
+    const effectiveApi = setItem === "api" || !this.runApi ? (this.settings.api ?? "") : this.runApi
+    // 与上次重载后实际生效的作用域比较（不能现读 settings 再与自身比较：此时 settings 已是新值，永远相等）。
+    // 账号 / 库 / 实际端点切换：旧作用域的已验分片不再属于当前上下文，整体作废并清理自有临时片；
+    // 同域普通重连不触发（端点、令牌、库均未变），续传缓存保留给下一轮补拉缺失分片。
+    // Compare against the scope actually in effect after the previous reload (never compare settings to itself:
+    // they already hold the new values here, so that would always be equal). Account / vault / actual-endpoint
+    // switch: validated chunks of the old scope no longer belong to the current context, so drop them all and
+    // clean their own chunk directories. A same-scope reconnect does not trigger this (endpoint, token and
+    // vault unchanged), leaving the resume cache for the next round to fetch only the missing chunks.
+    const nextScope = RuntimeConfig.scopeKey(effectiveApi, this.settings.apiToken ?? "", this.settings.vault ?? "");
+    if (this.runtimeConfig.connectionScope !== nextScope) {
+      this.runtimeConfig.connectionScope = nextScope
+      clearRangeResume(this)
+      // 连接作用域已切换：旧作用域的全量意图作废，不得在新作用域的中止里回写（限定同作用域）
+      // Scope switched: void the old scope's full intent so it is never restored under a new scope
+      this.syncState?.clearFullIntent?.()
+    }
     if (setItem === "api" || !this.runApi) {
       this.runApi = this.settings.api;
       this.runWsApi = this.settings.api ? this.settings.api.replace(/^http/, "ws") : "";
     }
+    // 设置/连接重载：关闭或切换速率/作用域时取消旧限速预约，并按新作用域清理延迟与放行标记
+    // Settings/connection reload: cancel stale rate reservations on disable/rate/scope switches,
+    // and clear deferred/approved state when the connection scope changes
+    this.trafficPolicy?.refresh?.()
     // 地址或令牌变化后令牌能力缓存必须失效（切令牌/换服务器）
     // Invalidate the capabilities cache when the address or token changed
     this.tokenCapabilities?.invalidateIfConnectionChanged()
@@ -1139,14 +1668,77 @@ export default class FastSync extends Plugin {
       void this.configManager?.reloadCustomDirs()
     }
 
+    // 连接目标分叉阻断：断开既有连接且不再新建，直到用户明确确认目标并成功保存。
+    // 阻断优先于一切 register 逻辑——既不拼接不同来源的配置去连，也不让旧连接继续同步。
+    if (this.connectionTargetBlocked) {
+      this.websocket?.unRegister(true)
+      // 阻断路径同时作废在途的「确认恢复」意图：解除与否由下一次确认重新表达。
+      // A block voids any in-flight confirmed-recovery intent; the next confirmation re-states it.
+      this.connectionTargetReconnectPending = false
+      this.syncState.pendingSyncType = null
+      this.syncState.clearFullIntent?.()
+      void this.configManager?.stop()
+      this.idleSyncScheduler?.applySettings()
+      setLogEnabled(this.settings.logEnabled || "off")
+      this.updateStatusBar($("ui.status.connection_target_blocked") || "Sync blocked")
+      return
+    }
+
     if (forceRegister && this.settings.api && this.settings.apiToken) {
+      // 本次注册的意图代次：异步探测回调据此判断自己是否仍是最新意图。旧回调迟到时
+      // 代次已变，绝不消费新意图（确认恢复、用户禁用状态都不得被旧探测改写）。
+      // The intent generation for this register: the async probe callback checks whether it is
+      // still the latest intent. A late stale callback has a different generation and must never
+      // consume a newer intent (a confirmed recovery or a user disable must not be overwritten
+      // by a stale probe).
+      const intentEpoch = this.connectionTargetEpoch
+      // register 缺席时 websocket 的注销代数：等待探测期间若被强制注销，代数已变，不得拉起连接。
+      // The unregister generation at register-scheduling time: if a forced unregister lands while
+      // the probe is pending, the generation changes and the register must not be launched.
+      const unregGenAtSchedule = this.websocket?.unregisterGenerationValue ?? 0
+
       const runRegister = () => {
+        // 迟到回调判定（顺序即语义）：
+        // 1) 已有更新的安排：本次绝不消费，也不清 pending（新安排自己负责）；
+        // 2) 等待期间再次分叉：清掉本次确认意图（下一次确认重新表达），保持阻断；
+        // 3) 等待期间被强制注销（用户菜单禁用 / 阻断断开）：意图作废，同样不得把 pending
+        //    泄漏给之后的普通重载误消费。
+        // Stale-callback checks (order matters):
+        // 1) a newer schedule exists — never consume, never clear pending (the new owner handles it);
+        // 2) re-diverged while waiting — drop this confirmation intent (the next one re-states it);
+        // 3) force-unregistered meanwhile (menu disable / block) — intent void; pending must not
+        //    leak into a later plain reload that would misread it as a fresh confirmation.
+        if (attempt !== this.reloadRegisterAttempt) {
+          dump("reloadServices register callback voided: superseded intent")
+          return
+        }
+        const unregGenNow = this.websocket?.unregisterGenerationValue ?? 0
+        if (this.connectionTargetBlocked || intentEpoch !== this.connectionTargetEpoch || unregGenAtSchedule !== unregGenNow) {
+          this.connectionTargetReconnectPending = false
+          dump("reloadServices register aborted: diverged or unregistered during probe")
+          return
+        }
         if (this.wsSettingChange) {
           this.websocket?.unRegister()
           this.wsSettingChange = false
         }
 
-        if (this.websocket?.isRegister) {
+        // isRegister=false 有两种来源：用户菜单「禁用同步」与分叉阻断/设置变更的保护性断开。
+        // 区分以 websocket 的 userDisabledSync 为准：只有菜单禁用置位（菜单启用时清除），
+        // 保护性断开绝不冒充用户意图。因此再次分叉后确认仍会恢复，而探测等待期间的菜单禁用
+        // 同样持续生效——确认与普通重载都不会把它误当成「上次阻断的断开」而擅自重连。
+        // isRegister=false has two sources: a user menu disable and protective disconnects
+        // (divergence block / settings change). Trust websocket.userDisabledSync — only the menu
+        // sets and clears it — so a later re-divergence still recovers, while a menu
+        // disable during the probe keeps holding through confirmations and plain reloads.
+        const confirmedLift = this.connectionTargetReconnectPending
+        this.connectionTargetReconnectPending = false
+        const userDisabled = this.websocket?.userDisabledSync === true
+        if (confirmedLift) {
+          if (!userDisabled) {
+            void this.websocket?.register()
+          }
+        } else if (this.websocket?.isRegister && !userDisabled) {
           void this.websocket?.register()
         }
 
@@ -1184,6 +1776,9 @@ export default class FastSync extends Plugin {
       this.lastSyncPathRenamed = new Set()
       this.fileDownloadSessions = new Map()
     } else {
+      // 没有有效连接目标或无需注册：旧确认意图不能留给之后的普通重载误消费。
+      // No valid target or no register: an old confirmation must not leak into a later reload.
+      this.connectionTargetReconnectPending = false
       void this.configManager?.stop()
       this.websocket?.unRegister()
       this.ignoredFiles = new Set()
@@ -1251,7 +1846,13 @@ export default class FastSync extends Plugin {
     this.runApi = cleanUrl;
     // 同步更新 WS 地址
     this.runWsApi = cleanUrl.replace(/^http/, "ws");
-
+    // 实际端点已切换：旧端点的已验分片不再复用，作废并清理自有临时片；同端点重定向不触发
+    // The actual endpoint has changed: validated chunks of the old endpoint are no longer reused,
+    // so drop them and clean their own chunk directories; an unchanged-endpoint redirect does not trigger.
+    clearRangeResume(this)
+    // 记录切换后的作用域，避免紧随其后的 reloadServices 再把新端点下刚建立的续传缓存误清
+    // Record the switched scope so a reloadServices that follows does not clear the fresh cache of the new endpoint
+    this.runtimeConfig.connectionScope = RuntimeConfig.scopeKey(cleanUrl, this.settings.apiToken ?? "", this.settings.vault ?? "")
   }
 
   async activateLogView(onlyFailed?: boolean) {

@@ -260,6 +260,7 @@ export class ConfigHashManager {
         this.revisions.clear();
         this.pendingDeleteBaselines.clear();
         this.confirmedPaths.clear();
+        this.resolvedSubmits.clear();
         dump("ConfigHashManager: remote scope changed; revisions and confirmed provenance cleared");
         this.saveBaselineState();
         this.saveSyncToStorage();
@@ -367,6 +368,40 @@ export class ConfigHashManager {
 
     clearPendingDeleteBaseline(path: string): void {
         if (this.pendingDeleteBaselines.delete(path)) this.scheduleSave();
+    }
+
+    // ─── 冲突解决提交的回执兜底（内存记录，不持久化）────────────────────────────
+    // 采用远端后提交的内容与远端完全相同，服务端按“内容未变”回执时不带内容哈希与版本号，
+    // 常规回执处理因此不会刷新基线，本地会一直停在冲突前的旧版本号，下次修改再次被判冲突。
+    // 发送时记下这次提交依据的远端版本，回执缺字段时据此刷新。记录只在本次运行内有效：
+    // 丢失时退化为刷新前的行为（下次修改重新检测冲突，不会丢数据）。
+    // A submit that adopts the remote content is identical to what the server already has, so
+    // the "content unchanged" ack carries neither content hash nor revision and the regular ack
+    // path leaves the baseline on the pre-conflict revision — the next edit conflicts again.
+    // The submit records the remote revision it was anchored to; an ack without those fields
+    // refreshes the baseline from it. In-memory for this run only: if lost, behaviour falls back
+    // to the un-refreshed baseline (the next edit re-detects the conflict; nothing is lost).
+    private resolvedSubmits: Map<string, { hash: string; revision: string; scope: string }> = new Map();
+
+    /** 登记一次冲突解决提交：内容哈希 + 提交依据的远端版本号 / Record a conflict-resolution submit */
+    recordResolvedSubmit(path: string, contentHash: string, revision: string): void {
+        this.ensureBaselineScope();
+        if (revision === "") return;
+        this.resolvedSubmits.set(path, { hash: contentHash, revision, scope: this.baselineScope });
+    }
+
+    /** 取出并清除登记；登记后若换过远端目标则丢弃 / Take the recorded submit; dropped after a target switch */
+    takeResolvedSubmit(path: string): { hash: string; revision: string } | null {
+        const record = this.resolvedSubmits.get(path) ?? null;
+        this.resolvedSubmits.delete(path);
+        this.ensureBaselineScope();
+        if (!record || record.scope !== this.baselineScope) return null;
+        return { hash: record.hash, revision: record.revision };
+    }
+
+    /** 主动清除登记（如发送失败或收到 530 冲突）/ Clear a recorded submit (e.g. send failure or 530 conflict) */
+    clearResolvedSubmit(path: string): void {
+        this.resolvedSubmits.delete(path);
     }
 
     clearPendingDeleteBaselines(paths: Iterable<string>): void {
@@ -658,6 +693,7 @@ export class ConfigHashManager {
         this.confirmedPaths.clear();
         this.revisions.clear();
         this.pendingDeleteBaselines.clear();
+        this.resolvedSubmits.clear();
         // 基线作用域跟随最新设置后再落盘（切库后旧 scope 的令牌不得留在新库镜像里）
         // Re-anchor the baseline scope before persisting (old-scope tokens must not survive a switch)
         this.baselineScope = computeRemoteScope(this.plugin.settings);

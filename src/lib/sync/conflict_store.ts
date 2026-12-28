@@ -188,6 +188,8 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
   }
   const path = normalizePath(conflict.path);
   const kind = conflict.kind;
+  if (kind === CONFLICT_KIND_NOTE) plugin.fileHashManager?.clearResolvedSubmit?.(path);
+  else if (kind === CONFLICT_KIND_SETTING) plugin.configHashManager?.clearResolvedSubmit?.(path);
   dump("[Conflict] Store unified conflict", { kind, path, reason: conflict.reason, serverDeleted: conflict.serverDeleted });
 
   // 作用域变化触发的旧目标冲突清理可能还没落定；先等它完成，避免旧清理与新记录交错

@@ -15,6 +15,9 @@ import { conflictBackupPaths, readConflictMeta } from '../sync/operator_note';
 import { FireflyPostModal, CreateFireflyPostModal, CheckFireflyPostModal, activeMarkdownFile, triggerFireflyPublish } from '../../views/firefly-post-modal';
 import { readSyncModes } from '../sync/sync_mode_control';
 import { describeTokenWriteLimits, isVaultAllowedByToken, type TokenCapabilities } from '../api/token_capabilities';
+import { isStatusBarIconEnabled } from './status_bar_icons';
+import { isQuickActionEnabled } from './quick_actions';
+import { RemoteCleanupModal } from '../../views/remote-cleanup-modal';
 
 
 
@@ -157,7 +160,7 @@ export class MenuManager {
       void this.plugin.activateRecycleBinView();
     });
 
-    this.refreshConcurrencyIndicator();
+    this.refreshStatusBarIcons();
 
     this.plugin.addCommand({
       id: "start-full-sync",
@@ -425,6 +428,7 @@ export class MenuManager {
     this.shareStatusBarItem?.remove();
     this.logStatusBarItem?.remove();
     this.recycleBinStatusBarItem?.remove();
+    this.concurrencyStatusBarItem?.remove();
 
     if (this.mobileStatusDot) {
       this.mobileStatusDot.remove();
@@ -492,7 +496,9 @@ export class MenuManager {
     if (!this.concurrencyStatusBarItem) return;
 
     const isEnabled = this.plugin.settings.concurrencyControlEnabled;
-    const isShow = this.plugin.settings.showConcurrencyIndicator;
+    const isShow = this.plugin.settings.statusBarIcons
+      ? isStatusBarIconEnabled(this.plugin.settings, "concurrency")
+      : this.plugin.settings.showConcurrencyIndicator;
 
     if (isEnabled && isShow) {
       this.concurrencyStatusBarItem.removeClass("fns-hidden");
@@ -506,6 +512,28 @@ export class MenuManager {
       this.concurrencyStatusBarItem.removeAttribute("aria-label");
       this.concurrencyStatusBarItem.removeAttribute("title");
     }
+  }
+
+  /**
+   * 按设置刷新各状态栏图标的显示/隐藏（状态栏进度、历史、分享、日志、回收站、并发）
+   * Refresh status bar icon visibility according to settings (progress, history, share, log, recycle bin, concurrency)
+   */
+  public refreshStatusBarIcons(): void {
+    const settings = this.plugin.settings;
+    const applyVisibility = (
+      el: HTMLElement | null | undefined,
+      id: Parameters<typeof isStatusBarIconEnabled>[1]
+    ) => {
+      if (!el) return;
+      el.toggleClass("fns-hidden", !isStatusBarIconEnabled(settings, id));
+    };
+    applyVisibility(this.historyStatusBarItem, "history");
+    applyVisibility(this.shareStatusBarItem, "share");
+    applyVisibility(this.logStatusBarItem, "log");
+    applyVisibility(this.recycleBinStatusBarItem, "recycleBin");
+    this.refreshConcurrencyIndicator();
+    this.statusBarManager?.refreshVisibility?.();
+    this.statusBarManager?.updateConflictBadge?.();
   }
 
   showRibbonMenu(event?: MouseEvent) {
@@ -542,6 +570,25 @@ export class MenuManager {
     const menu = new Menu();
     this.activeMenu = menu;
 
+    // 隐藏部分快捷项后避免出现连续或开头的分隔线 / Avoid consecutive or leading separators when quick actions are hidden
+    const originalAddSeparator = menu.addSeparator.bind(menu) as () => Menu;
+    const originalAddItem = menu.addItem.bind(menu) as (cb: Parameters<typeof menu.addItem>[0]) => Menu;
+    let hasItems = false;
+    let pendingSeparator = false;
+    menu.addSeparator = () => {
+      if (hasItems) pendingSeparator = true;
+      return menu;
+    };
+    menu.addItem = (callback) => {
+      if (pendingSeparator) {
+        pendingSeparator = false;
+        originalAddSeparator();
+      }
+      const result = originalAddItem(callback);
+      hasItems = true;
+      return result;
+    };
+
     const menuWithHide = menu as unknown as MenuWithHide;
     const originalHide = () => {
       (Object.getPrototypeOf(menuWithHide) as { hide: () => void }).hide.call(menuWithHide);
@@ -557,94 +604,106 @@ export class MenuManager {
 
     this.addModeMenuItems(menu);
 
-    if (this.plugin.websocket.isRegister) {
+    if (isQuickActionEnabled(this.plugin.settings, "syncToggle")) {
+      if (this.plugin.websocket.isRegister) {
+        menu.addItem((item: MenuItem) => {
+          item
+            .setIcon("pause")
+            .setTitle($("ui.menu.disable_sync"))
+            .onClick(async () => {
+              cancelSync(this.plugin);
+              void this.plugin.websocket.unRegister(true);
+              // 只有菜单「禁用同步」记录用户意图：阻断等保护性断开走同一个 unRegister(true)，
+              // 但不得冒充用户禁用，否则再次分叉后确认会误以为用户仍禁用而拒绝恢复。
+              // Only the menu disable records user intent: blocks and setting changes use the same
+              // forced unregister but must not masquerade as a user disable.
+              this.plugin.websocket.userDisabledSync = true;
+              showSyncNotice($("ui.menu.disable_sync_desc"));
+            });
+          (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.disable_sync_desc"));
+        });
+      } else {
+        menu.addItem((item: MenuItem) => {
+          item
+            .setIcon("play")
+            .setTitle($("ui.menu.enable_sync"))
+            .onClick(async () => {
+              this.plugin.websocket.userDisabledSync = false;
+              void this.plugin.websocket.register();
+              showSyncNotice($("ui.menu.enable_sync_desc"));
+            });
+          (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.enable_sync_desc"));
+        });
+      }
+    }
+    menu.addSeparator();
+    if (isQuickActionEnabled(this.plugin.settings, "defaultSync")) {
       menu.addItem((item: MenuItem) => {
+        const isCurrentlySyncing = this.plugin.isSyncing || this.plugin.syncState.activeSyncContext !== null;
+        const isRunningIncremental = isCurrentlySyncing && this.plugin.currentSyncType === 'incremental';
+        const isBlockedByFull      = isCurrentlySyncing && this.plugin.currentSyncType === 'full';
+
         item
-          .setIcon("pause")
-          .setTitle($("ui.menu.disable_sync"))
+          .setIcon("cloud")
+          .setTitle($("ui.menu.default_sync"))
           .onClick(async () => {
-            cancelSync(this.plugin);
-            void this.plugin.websocket.unRegister(true);
-            showSyncNotice($("ui.menu.disable_sync_desc"));
+            if (isRunningIncremental) {
+              cancelSync(this.plugin);
+            } else if (isBlockedByFull) {
+              showSyncNotice($("ui.menu.cancel_full_first"));
+            } else {
+              void startupSync(this.plugin);
+            }
           });
-        (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.disable_sync_desc"));
-      });
-    } else {
-      menu.addItem((item: MenuItem) => {
-        item
-          .setIcon("play")
-          .setTitle($("ui.menu.enable_sync"))
-          .onClick(async () => {
-            void this.plugin.websocket.register();
-            showSyncNotice($("ui.menu.enable_sync_desc"));
-          });
-        (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.enable_sync_desc"));
+
+        const dom = (item as unknown as MenuItemWithDom).dom;
+        dom.setAttribute("aria-label", $("ui.menu.default_sync_desc"));
+
+        if (isRunningIncremental) {
+          const titleEl = (item as unknown as MenuItemWithInternal).titleEl;
+          if (titleEl) {
+            const spinner = titleEl.createSpan({ cls: "fns-menu-sync-spinner" });
+            setIcon(spinner, "refresh-cw");
+          }
+        } else if (isBlockedByFull) {
+          dom.addClass("fns-menu-item-disabled");
+        }
       });
     }
     menu.addSeparator();
-    menu.addItem((item: MenuItem) => {
-      const isCurrentlySyncing = this.plugin.isSyncing || this.plugin.syncState.activeSyncContext !== null;
-      const isRunningIncremental = isCurrentlySyncing && this.plugin.currentSyncType === 'incremental';
-      const isBlockedByFull      = isCurrentlySyncing && this.plugin.currentSyncType === 'full';
+    if (isQuickActionEnabled(this.plugin.settings, "fullSync")) {
+      menu.addItem((item: MenuItem) => {
+        const isCurrentlySyncing = this.plugin.isSyncing || this.plugin.syncState.activeSyncContext !== null;
+        const isRunningFull         = isCurrentlySyncing && this.plugin.currentSyncType === 'full';
+        const isBlockedByIncremental = isCurrentlySyncing && this.plugin.currentSyncType === 'incremental';
 
-      item
-        .setIcon("cloud")
-        .setTitle($("ui.menu.default_sync"))
-        .onClick(async () => {
-          if (isRunningIncremental) {
-            cancelSync(this.plugin);
-          } else if (isBlockedByFull) {
-            showSyncNotice($("ui.menu.cancel_full_first"));
-          } else {
-            void startupSync(this.plugin);
+        item
+          .setIcon("cloudy")
+          .setTitle($("ui.menu.full_sync"))
+          .onClick(async () => {
+            if (isRunningFull) {
+              cancelSync(this.plugin);
+            } else if (isBlockedByIncremental) {
+              showSyncNotice($("ui.menu.cancel_default_first"));
+            } else {
+              void startupFullSync(this.plugin);
+            }
+          });
+
+        const dom = (item as unknown as MenuItemWithDom).dom;
+        dom.setAttribute("aria-label", $("ui.menu.full_sync_desc"));
+
+        if (isRunningFull) {
+          const titleEl = (item as unknown as MenuItemWithInternal).titleEl;
+          if (titleEl) {
+            const spinner = titleEl.createSpan({ cls: "fns-menu-sync-spinner" });
+            setIcon(spinner, "refresh-cw");
           }
-        });
-
-      const dom = (item as unknown as MenuItemWithDom).dom;
-      dom.setAttribute("aria-label", $("ui.menu.default_sync_desc"));
-
-      if (isRunningIncremental) {
-        const titleEl = (item as unknown as MenuItemWithInternal).titleEl;
-        if (titleEl) {
-          const spinner = titleEl.createSpan({ cls: "fns-menu-sync-spinner" });
-          setIcon(spinner, "refresh-cw");
+        } else if (isBlockedByIncremental) {
+          dom.addClass("fns-menu-item-disabled");
         }
-      } else if (isBlockedByFull) {
-        dom.addClass("fns-menu-item-disabled");
-      }
-    });
-    menu.addSeparator();
-    menu.addItem((item: MenuItem) => {
-      const isCurrentlySyncing = this.plugin.isSyncing || this.plugin.syncState.activeSyncContext !== null;
-      const isRunningFull         = isCurrentlySyncing && this.plugin.currentSyncType === 'full';
-      const isBlockedByIncremental = isCurrentlySyncing && this.plugin.currentSyncType === 'incremental';
-
-      item
-        .setIcon("cloudy")
-        .setTitle($("ui.menu.full_sync"))
-        .onClick(async () => {
-          if (isRunningFull) {
-            cancelSync(this.plugin);
-          } else if (isBlockedByIncremental) {
-            showSyncNotice($("ui.menu.cancel_default_first"));
-          } else {
-            void startupFullSync(this.plugin);
-          }
-        });
-
-      const dom = (item as unknown as MenuItemWithDom).dom;
-      dom.setAttribute("aria-label", $("ui.menu.full_sync_desc"));
-
-      if (isRunningFull) {
-        const titleEl = (item as unknown as MenuItemWithInternal).titleEl;
-        if (titleEl) {
-          const spinner = titleEl.createSpan({ cls: "fns-menu-sync-spinner" });
-          setIcon(spinner, "refresh-cw");
-        }
-      } else if (isBlockedByIncremental) {
-        dom.addClass("fns-menu-item-disabled");
-      }
-    });
+      });
+    }
 
     // FNS 菜单里的博客入口：日常写作无需记命令 / Blog entries in the FNS menu
     if (this.plugin.settings.fireflyMenuEnabled !== false) {
@@ -669,6 +728,23 @@ export class MenuManager {
 
     menu.addSeparator();
     menu.addItem((item) => {
+      item.setTitle($("ui.dashboard.title"))
+        .setIcon("activity")
+        .onClick(async () => {
+          const { SyncStatusModal } = await import("../../views/sync-status-modal");
+          new SyncStatusModal(this.plugin.app, this.plugin).open();
+        });
+    });
+    menu.addItem((item) => {
+      item.setTitle($("ui.config_conflicts.title"))
+        .setIcon("settings-2")
+        .onClick(async () => {
+          const { ConfigConflictModal } = await import("../../views/config-conflict-modal");
+          new ConfigConflictModal(this.plugin.app, this.plugin).open();
+        });
+    });
+
+    menu.addItem((item) => {
       item.setTitle($("ui.log.title"))
         .setIcon("arrow-down-up")
         .onClick(() => {
@@ -678,73 +754,91 @@ export class MenuManager {
 
 
     menu.addSeparator();
-    menu.addItem((item: MenuItem) => {
-      item
-        .setIcon("lucide-archive-x")
-        .setTitle($("ui.recycle_bin.title"))
-        .onClick(async () => {
-          new RecycleBinModal(this.plugin.app, this.plugin).open();
-        });
-      (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.recycle_bin.title"));
-    });
+    if (isQuickActionEnabled(this.plugin.settings, "recycleBin")) {
+      menu.addItem((item: MenuItem) => {
+        item
+          .setIcon("lucide-archive-x")
+          .setTitle($("ui.recycle_bin.title"))
+          .onClick(async () => {
+            new RecycleBinModal(this.plugin.app, this.plugin).open();
+          });
+        (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.recycle_bin.title"));
+      });
+    }
+
+    if (isQuickActionEnabled(this.plugin.settings, "remoteCleanup")) {
+      menu.addItem((item: MenuItem) => {
+        item
+          .setIcon("trash-2")
+          .setTitle($("ui.cleanup.title"))
+          .onClick(() => {
+            new RemoteCleanupModal(this.plugin).open();
+          });
+        (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.cleanup.title"));
+      });
+    }
 
     // 分享中（X）菜单项，任何时刻都显示
     // Sharing (X) menu item, always shown
     const sharedCount = this.plugin.shareIndicatorManager?.getSharedCount() ?? 0;
     menu.addSeparator();
-    menu.addItem((item: MenuItem) => {
-      const isActive = this.plugin.shareIndicatorManager?.isFilterActive ?? false;
-      item
-        .setIcon("share-2")
-        .setTitle($("ui.menu.sharing", { count: sharedCount }))
-        .setChecked(isActive)
-        .onClick(async () => {
-          this.plugin.shareIndicatorManager?.toggleFilter();
-          // 激活原生文件浏览器侧边栏（筛选仅作用于原生文件浏览器）
-          // Reveal native file explorer sidebar (filter only applies to native file explorer)
-          const leaves = this.plugin.app.workspace.getLeavesOfType("file-explorer");
-          if (leaves.length > 0) {
-            void this.plugin.app.workspace.revealLeaf(leaves[0]);
-          }
-        });
-      (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.sharing_desc"));
+    if (isQuickActionEnabled(this.plugin.settings, "sharing")) {
+      menu.addItem((item: MenuItem) => {
+        const isActive = this.plugin.shareIndicatorManager?.isFilterActive ?? false;
+        item
+          .setIcon("share-2")
+          .setTitle($("ui.menu.sharing", { count: sharedCount }))
+          .setChecked(isActive)
+          .onClick(async () => {
+            this.plugin.shareIndicatorManager?.toggleFilter();
+            // 激活原生文件浏览器侧边栏（筛选仅作用于原生文件浏览器）
+            // Reveal native file explorer sidebar (filter only applies to native file explorer)
+            const leaves = this.plugin.app.workspace.getLeavesOfType("file-explorer");
+            if (leaves.length > 0) {
+              void this.plugin.app.workspace.revealLeaf(leaves[0]);
+            }
+          });
+        (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.sharing_desc"));
 
-      // 异步获取分享列表并更新标题 / Async fetch share list and update title
-      if (this.plugin.websocket.isAuth) {
-        void this.plugin.shareIndicatorManager?.syncWithServer().then(() => {
-          const newCount = this.plugin.shareIndicatorManager?.getSharedCount() ?? 0;
-          if (this.activeMenu === menu) {
-            item.setTitle($("ui.menu.sharing", { count: newCount }));
-          }
-        });
-      }
-    });
+        // 异步获取分享列表并更新标题 / Async fetch share list and update title
+        if (this.plugin.websocket.isAuth) {
+          void this.plugin.shareIndicatorManager?.syncWithServer().then(() => {
+            const newCount = this.plugin.shareIndicatorManager?.getSharedCount() ?? 0;
+            if (this.activeMenu === menu) {
+              item.setTitle($("ui.menu.sharing", { count: newCount }));
+            }
+          });
+        }
+      });
+    }
 
     menu.addSeparator();
-    menu.addItem((item: MenuItem) => {
-      item
-        .setIcon("monitor")
-        .setTitle($("ui.system.websocketClients"))
-        .onClick(async () => {
-          const { WSClientsModal } = await import("../../views/ws-clients-modal");
-          new WSClientsModal(this.plugin.app, this.plugin).open();
-        });
-      (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.system.websocketClients"));
+    if (isQuickActionEnabled(this.plugin.settings, "wsClients")) {
+      menu.addItem((item: MenuItem) => {
+        item
+          .setIcon("monitor")
+          .setTitle($("ui.system.websocketClients"))
+          .onClick(async () => {
+            const { WSClientsModal } = await import("../../views/ws-clients-modal");
+            new WSClientsModal(this.plugin.app, this.plugin).open();
+          });
+        (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.system.websocketClients"));
 
-      // 异步获取在线客户端数量并更新菜单项
-      if (this.plugin.websocket.isAuth) {
-        void this.plugin.api.getWSClients().then(clients => {
-          const count = clients?.length || 0;
-          if (count > 0 && this.activeMenu === menu) {
-            item.setTitle($("ui.system.websocketClients") + ` (${count})`);
-          }
-        });
-      }
-    });
+        // 异步获取在线客户端数量并更新菜单项
+        if (this.plugin.websocket.isAuth) {
+          void this.plugin.api.getWSClients().then(clients => {
+            const count = clients?.length || 0;
+            if (count > 0 && this.activeMenu === menu) {
+              item.setTitle($("ui.system.websocketClients") + ` (${count})`);
+            }
+          });
+        }
+      });
+    }
 
     // 冲突笔记选项
     const conflictedCount = this.plugin.syncState.conflictedPaths.size;
-    if (this.plugin.websocket.isAuth && conflictedCount > 0) {
+    if (this.plugin.websocket.isAuth && conflictedCount > 0 && isQuickActionEnabled(this.plugin.settings, "conflicts")) {
       menu.addSeparator();
       menu.addItem((item: MenuItem) => {
         item
@@ -759,16 +853,18 @@ export class MenuManager {
     }
 
     menu.addSeparator();
-    menu.addItem((item: MenuItem) => {
-      item
-        .setIcon("settings")
-        .setTitle($("ui.menu.settings"))
-        .onClick(async () => {
-          (this.plugin.app as AppWithInternal).setting?.open();
-          (this.plugin.app as AppWithInternal).setting?.openTabById(this.plugin.manifest.id);
-        });
-      (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.settings"));
-    });
+    if (isQuickActionEnabled(this.plugin.settings, "settings")) {
+      menu.addItem((item: MenuItem) => {
+        item
+          .setIcon("settings")
+          .setTitle($("ui.menu.settings"))
+          .onClick(async () => {
+            (this.plugin.app as AppWithInternal).setting?.open();
+            (this.plugin.app as AppWithInternal).setting?.openTabById(this.plugin.manifest.id);
+          });
+        (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.settings"));
+      });
+    }
 
     const showVersion = this.plugin.settings.showVersionInfo;
     const pluginNew = this.plugin.versionManager.isPluginNew();
@@ -894,6 +990,7 @@ export class MenuManager {
    * state and a click switches it immediately.
    */
   private addModeMenuItems(menu: Menu): void {
+    if (!isQuickActionEnabled(this.plugin.settings, "modes")) return;
     const modes = readSyncModes(this.plugin.settings);
 
     menu.addItem((item: MenuItem) => {
@@ -1092,6 +1189,7 @@ export class MenuManager {
             path: normalizedPath,
             serverRevision: unified?.serverRevision,
             serverDeleted: unified?.serverDeleted,
+            conflictReason: unified?.reason,
           }).open();
         return;
       }

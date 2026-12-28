@@ -120,7 +120,15 @@ async function scanAfterRename(p, path, expectedHash) {
   p.folderSnapshotManager.isReady = () => false;
   p.websocket.client.ws = { readyState: 1, bufferedAmount: 0 };
   const { handleSync } = load('src/lib/sync/operator.ts');
-  await handleSync(p, true);
+  let finishRepair;
+  const repairing = new Promise(resolve => { finishRepair = resolve; });
+  p.fileHashManager.waitForRepair = () => repairing;
+  const scan = handleSync(p, true);
+  await settle();
+  assert.ok(!p.isSyncing, "自动拉回落盘期间不能启动扫描");
+  p.fileHashManager.waitForRepair = () => undefined;
+  finishRepair();
+  await scan;
   const action = path.endsWith('.md') ? 'NoteSync' : 'FileSync';
   const items = p.sent.find(s => s.action === action)?.[path.endsWith('.md') ? 'notes' : 'files'];
   assert.equal(items?.find(f => f.path === path)?.contentHash, expectedHash, 'next incremental scan reports current content even below the cursor');

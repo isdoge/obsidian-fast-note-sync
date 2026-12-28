@@ -55,6 +55,7 @@ function load(relPath, extra = {}) {
       };
       if (id.includes("operator_config")) return {
         configModify: async (...args) => ctx.calls.push(["configModify", args[0]]),
+        configReload: async () => undefined,
       };
       if (id in extra) return extra[id];
       return {};

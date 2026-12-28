@@ -4,9 +4,10 @@ import { noteModify, noteDelete, noteRename, noteDeleteByPath } from "../sync/op
 import { fileModify, fileDelete, fileRename, fileDeleteByPath } from "../sync/operator_file";
 import { folderModify, folderDelete, folderRename } from "../sync/operator_folder";
 import { NoteHistoryModal } from "../../views/note-history/history-modal";
-import { dump, isPathInConfigSyncDirs, isPathExcluded, isFolderSyncPathExcluded } from "./helpers";
+import { dump, configIsPathExcluded, isPathInConfigSyncDirs, isPathExcluded, isFolderSyncPathExcluded } from "./helpers";
 import { ShareModal } from "../../views/share-modal";
 import { FireflyPostModal, CheckFireflyPostModal, CreateFireflyPostModal, triggerFireflyPublish } from "../../views/firefly-post-modal";
+import { RuleExplainerModal } from "../../views/rule-explainer-modal";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 import { SyncLogManager } from "../sync/sync_log_manager";
@@ -21,6 +22,12 @@ export class EventManager {
   private deferredRenameModifies: Set<string> = new Set()
   private blurTimer: number | null = null
   private resumeTimer: number | null = null
+  // 休眠/唤醒时钟跳变检测：系统合盖/后台挂起恢复后，半开 TCP 连接常需等待心跳超时才会断开；
+  // 15s 轮询发现墙钟跳变超过 30s 时主动检测并重连过期连接
+  // Sleep/wake clock-jump detector: after OS sleep/suspend, half-open TCP sockets wait for heartbeat
+  // timeout; a 15s interval detecting a >30s wall-clock jump proactively reconnects stale sockets
+  private wakeCheckTimer: number | null = null
+  private lastWakeTickAt = 0
   // 注册/认证/抢锁重试定时器，stop()（含插件卸载）时统一清理
   // Registration / auth / lock retry timers; all cleared by stop() (including plugin unload)
   private retryTimers: Set<number> = new Set()
@@ -32,6 +39,13 @@ export class EventManager {
 
   constructor(plugin: FastSync) {
     this.plugin = plugin
+  }
+
+  // 精确关联被移入回收站的对象，防止延迟到达的删除事件进入双向重试队列。
+  readonly mirrorTrash = new WeakSet<TAbstractFile>()
+
+  get hasPendingEvents(): boolean {
+    return !!(this.resumeTimer !== null || this.blurTimer !== null || this.rawEventTimers.size || this.retryTimers.size || this.pendingRenamePaths.size || this.deferredModifyTimers.size)
   }
 
   public registerEvents(attempt: number = 0) {
@@ -66,6 +80,10 @@ export class EventManager {
     // --- Workspace Events ---
     this.plugin.registerEvent(app.workspace.on("file-menu", this.watchFileMenu))
     this.plugin.registerEvent(app.workspace.on("editor-menu", this.watchEditorMenu))
+    this.plugin.registerEvent(app.workspace.on("editor-change", (_editor, info) => {
+      if (info?.file) this.plugin.mirrorSession?.touched.add(info.file.path)
+      this.plugin.smartSync?.markUserEditing()
+    }))
 
     // --- Window Events ---
     window.addEventListener("focus", this.onWindowFocus)
@@ -73,6 +91,7 @@ export class EventManager {
     window.addEventListener("visibilitychange", this.onVisibilityChange)
     window.addEventListener("online", this.onOnline)
     window.addEventListener("offline", this.onOffline)
+    this.startWakeCheck()
 
     // 注册插件卸载时的清理逻辑
     this.plugin.register(() => {
@@ -108,6 +127,27 @@ export class EventManager {
       window.clearTimeout(this.resumeTimer)
       this.resumeTimer = null
     }
+    if (this.wakeCheckTimer) {
+      window.clearInterval(this.wakeCheckTimer)
+      this.wakeCheckTimer = null
+    }
+  }
+
+  private startWakeCheck() {
+    if (this.wakeCheckTimer) {
+      window.clearInterval(this.wakeCheckTimer)
+    }
+    this.lastWakeTickAt = Date.now()
+    this.wakeCheckTimer = window.setInterval(() => {
+      const now = Date.now()
+      const elapsed = now - this.lastWakeTickAt
+      this.lastWakeTickAt = now
+      // 15s 定时器实际间隔超过 30s，说明系统经历过休眠或进程挂起
+      if (!this.plugin.mirrorSession && elapsed > 30000) {
+        dump(`EventManager: clock jump detected (${elapsed}ms), checking websocket staleness`)
+        this.plugin.websocket?.reconnectIfStale?.(15000, "wake")
+      }
+    }, 15000)
   }
 
   /**
@@ -120,6 +160,7 @@ export class EventManager {
     if (this.resumeTimer) window.clearTimeout(this.resumeTimer)
     this.resumeTimer = window.setTimeout(() => {
       this.resumeTimer = null
+      if (this.plugin.mirrorSession) return
       if (this.plugin.websocket?.isConnected()) {
         dump(`Resume reconnect skipped (${source}): connection still alive`)
         return
@@ -129,6 +170,7 @@ export class EventManager {
   }
 
   private onOnline = () => {
+    if (this.plugin.mirrorSession) return
     dump(`Network restored (Event).`)
     if (this.plugin.websocket) {
       this.plugin.websocket.triggerReconnect()
@@ -226,6 +268,11 @@ export class EventManager {
   }
 
   private watchCreate = (file: TAbstractFile) => {
+    if (this.plugin.fileHashManager?.isRepairLanding?.(file.path)) return
+    if (this.plugin.mirrorSession) {
+      this.plugin.mirrorSession.touched.add(file.path)
+      return
+    }
     this.forgetReappearedAttachment(file)
     // Only a locally observed create cancels a tombstone. Remote landing is protected by
     // ignoredFiles while its async create/modify event is being delivered.
@@ -276,6 +323,11 @@ export class EventManager {
   }
 
   private watchModify = (file: TAbstractFile, ctx?: unknown) => {
+    if (this.plugin.fileHashManager?.isRepairLanding?.(file.path)) return
+    if (this.plugin.mirrorSession) {
+      this.plugin.mirrorSession.touched.add(file.path)
+      return
+    }
     // 检查 WebSocket 认证状态
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
       this.retryWhenAuthed("modify", file, this.watchModify, 0)
@@ -310,6 +362,12 @@ export class EventManager {
   }
 
   private watchDelete = (file: TAbstractFile, ctx?: unknown) => {
+    if (this.mirrorTrash.delete(file)) return
+    this.plugin.fileHashManager?.protectRemoval?.(file.path)
+    if (this.plugin.mirrorSession) {
+      this.plugin.mirrorSession.touched.add(file.path)
+      return
+    }
     if (file instanceof TFile && !file.path.endsWith(".md") && this.plugin.cloudAttachmentEviction?.isEvicted(file.path)) return
     if (this.plugin.retryQueue) {
       const kind = file instanceof TFolder ? "folder" : file.path.endsWith(".md") ? "note" : "file"
@@ -337,6 +395,13 @@ export class EventManager {
   }
 
   private watchRename = (file: TAbstractFile, oldFile: string, ctx?: unknown) => {
+    if (this.mirrorTrash.delete(file) && file.path.startsWith('.trash/')) return
+    this.plugin.fileHashManager?.protectRemoval?.(oldFile)
+    if (this.plugin.mirrorSession) {
+      this.plugin.mirrorSession.touched.add(file.path)
+      this.plugin.mirrorSession.touched.add(oldFile)
+      return
+    }
     this.forgetReappearedAttachment(file)
     if (this.plugin.retryQueue) {
       this.clearTimer(oldFile)
@@ -428,6 +493,12 @@ export class EventManager {
 
   private watchRaw = (path: string, ctx?: unknown) => {
     if (!path) return
+    if (this.plugin.mirrorSession) {
+      if (isPathInConfigSyncDirs(path, this.plugin) && !configIsPathExcluded(path, this.plugin)) {
+        this.plugin.mirrorSession.touched.add(normalizePath(path))
+      }
+      return
+    }
 
     // 检查 WebSocket 认证状态
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
@@ -482,6 +553,10 @@ export class EventManager {
       void this.plugin.lockManager.withLock(
         key,
         async () => {
+          if (this.plugin.mirrorSession) {
+            this.plugin.mirrorSession.touched.add(key)
+            return
+          }
           await task()
         },
         { maxRetries, retryInterval },
@@ -584,34 +659,49 @@ export class EventManager {
     })
   }
 
+  private addRuleExplainerMenuItem = (menu: Menu, path: string) => {
+    menu.addItem((item: MenuItem) => {
+      item
+        .setTitle($("ui.rule_explainer.command"))
+        .setIcon("list-checks")
+        .onClick(() => {
+          new RuleExplainerModal(this.plugin.app, this.plugin, path).open()
+        })
+    })
+  }
+
   private watchFileMenu = (menu: Menu, file: TAbstractFile) => {
     // 文件树里的「文件夹」右键：新建博客文章 / 立即发布
     if (file instanceof TFolder) {
       this.watchFolderMenu(menu, file)
+      this.addRuleExplainerMenuItem(menu, file.path)
       return
     }
-    if (!(file instanceof TFile) || !file.path.endsWith(".md")) return
+    if (!(file instanceof TFile)) return
 
-    menu.addItem((item: MenuItem) => {
-      item
-        .setTitle($("ui.history.title"))
-        .setIcon("history")
-        .onClick(() => {
-          new NoteHistoryModal(this.plugin.app, this.plugin, file.path).open()
-        })
-    })
+    if (file.path.endsWith(".md")) {
+      menu.addItem((item: MenuItem) => {
+        item
+          .setTitle($("ui.history.title"))
+          .setIcon("history")
+          .onClick(() => {
+            new NoteHistoryModal(this.plugin.app, this.plugin, file.path).open()
+          })
+      })
 
-    menu.addItem((item: MenuItem) => {
-      item
-        .setTitle($("ui.share.title"))
-        .setIcon("share-2")
-        .onClick(() => {
-          new ShareModal(this.plugin.app, this.plugin, file.path).open()
-        })
-    })
+      menu.addItem((item: MenuItem) => {
+        item
+          .setTitle($("ui.share.title"))
+          .setIcon("share-2")
+          .onClick(() => {
+            new ShareModal(this.plugin.app, this.plugin, file.path).open()
+          })
+      })
 
-    // Firefly 博客快捷项（可在设置里关闭，默认开启）/ Firefly blog shortcuts (toggleable, on by default)
-    this.addFireflyFileMenuItems(menu, file)
+      // Firefly 博客快捷项（可在设置里关闭，默认开启）/ Firefly blog shortcuts (toggleable, on by default)
+      this.addFireflyFileMenuItems(menu, file)
+    }
+    this.addRuleExplainerMenuItem(menu, file.path)
   }
 
   /** 编辑器右键菜单：与文件列表的 Markdown 右键保持一致的博客入口 */

@@ -1,10 +1,13 @@
-import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRenderer, Component, requestUrl, Modal, setIcon, TextComponent } from "obsidian";
+import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRenderer, Component, requestUrl, Modal, setIcon, TextComponent, ButtonComponent } from "obsidian";
 import { createRoot, Root } from "react-dom/client";
 import { unzipSync } from "fflate";
 
 import { parseRules, SyncRule, getPluginDir, debounce, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
 import { copySyncDiagnostics } from "./lib/utils/sync_diagnostics";
-import { resetSettingSyncTime, rebuildAllHashes, clearAllHashes } from "./lib/sync/operator";
+import { buildSanitizedDebugInfo, copyFaultDiagnostics } from "./lib/utils/fault_diagnostics";
+import { testConnectionAndNotify } from "./lib/ui/connection_test";
+import { SetupGuideModal } from "./views/setup-guide";
+import { handleSync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes } from "./lib/sync/operator";
 import { resetConflictRecords } from "./lib/sync/conflict_store";
 import { SettingsView, SupportView } from "./views/settings-view";
 import { RuleEditorModal } from "./views/rule-editor-modal";
@@ -15,13 +18,32 @@ import { ShareManageModal } from "./views/share-manage-modal";
 import { CloudReleaseModal } from "./views/cloud-release-modal";
 import { AppWithInternal } from "./lib/utils/types";
 import { RuleEditor } from "./views/rule-editor";
+import { RulesImportPreviewModal } from "./views/rules-transfer-modal";
+import {
+  applySyncRulesImport,
+  parseSyncRulesImport,
+  stringifySyncRulesExport,
+  summarizeSyncRulesImport,
+  syncRulesImportErrorKey,
+  SYNC_RULES_EXPORT_FILE_NAME,
+} from "./lib/settings/rules_transfer";
 import { $ } from "./i18n/lang";
 import FastSync from "./main";
 import { DEFAULT_IDLE_SYNC_INTERVAL_MINUTES, IDLE_SYNC_INTERVAL_OPTIONS } from "./lib/sync/idle_auto_sync";
 import { updateVaultName } from "./lib/settings/vault_name";
+import { DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, renderStatusBarIconToggles } from "./lib/ui/status_bar_icons";
+import { DEFAULT_QUICK_ACTIONS, type QuickActionVisibility, renderQuickActionToggles } from "./lib/ui/quick_actions";
 import type { GitSyncPublicStatus } from "./lib/api/http_api_service";
 import { getSafeHttpUrl, normalizeBlogSiteUrl } from "./lib/blog/firefly-frontmatter";
 import { formatGitSyncReceipt } from "./lib/blog/firefly-receipt";
+import {
+  DEFAULT_LARGE_ATTACHMENT_THRESHOLD_MB,
+  resolveNetwork,
+  type LargeAttachmentDeferMode,
+  type MeteredNetworkPolicy,
+  type NetworkInfo,
+  type NetworkOverride,
+} from "./lib/network/traffic_policy";
 import {
   activeMarkdownFile,
   CheckFireflyPostModal,
@@ -79,6 +101,8 @@ export interface PluginSettings {
   manualSyncEnabled: boolean
   /** 是否启用只读同步模式（不上传本地修改） */
   readonlySyncEnabled: boolean
+  /** 只读时保留有可信基线的本地缺失附件；默认恢复 */
+  readonlyKeepMissingAttachmentsEnabled: boolean
   /** 远程服务调试地址（多行） */
   debugRemoteUrls: string
   /** 是否在菜单中显示版本信息 */
@@ -107,6 +131,10 @@ export interface PluginSettings {
   maxConcurrentUploads: number
   /** 是否在状态栏显示并发控制图标 */
   showConcurrencyIndicator: boolean
+  /** 状态栏图标显示开关 / Status bar icon visibility */
+  statusBarIcons: StatusBarIconVisibility
+  /** 同步菜单快捷操作显示开关 / Sync menu quick action visibility */
+  quickActions: QuickActionVisibility
   /** 是否显示同步状态指示器（旋转图标）/ Whether to show sync status indicator (spinning icon) */
   showSyncIndicator: boolean
   /** 是否自动检测 API 跳转 (301/302) */
@@ -139,6 +167,20 @@ export interface PluginSettings {
   fireflyDefaultBlogDir: string
   /** 博客访问地址（可选，仅用于发布成功后快捷打开页面） */
   fireflySiteUrl: string
+  /** 网络流量策略总开关（默认关闭，不改变现有行为） */
+  trafficPolicyEnabled: boolean
+  /** 移动网络限制策略 */
+  meteredNetworkPolicy: MeteredNetworkPolicy
+  /** 网络类型判断方式 */
+  networkOverride: NetworkOverride
+  /** 上传限速（KB/s，0 不限速） */
+  uploadRateLimitKBps: number
+  /** 下载限速（KB/s，0 不限速） */
+  downloadRateLimitKBps: number
+  /** 大附件延迟下载模式 */
+  largeAttachmentDeferMode: LargeAttachmentDeferMode
+  /** 大附件阈值（MB） */
+  largeAttachmentDeferThresholdMB: number
 }
 
 /**
@@ -176,6 +218,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   isShowNotice: true,
   manualSyncEnabled: false,
   readonlySyncEnabled: false,
+  readonlyKeepMissingAttachmentsEnabled: false,
   debugRemoteUrls: "",
   showVersionInfo: false,
   configSyncOtherDirs: "",
@@ -189,6 +232,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   concurrencyControlEnabled: true,
   maxConcurrentUploads: 20,
   showConcurrencyIndicator: true,
+  statusBarIcons: { ...DEFAULT_STATUS_BAR_ICONS },
+  quickActions: { ...DEFAULT_QUICK_ACTIONS },
   showSyncIndicator: false,
   autoRedirectEnabled: true,
   allowedRedirectDomains: "",
@@ -206,6 +251,13 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   fireflyMenuEnabled: true,
   fireflyDefaultBlogDir: "Blog",
   fireflySiteUrl: "",
+  trafficPolicyEnabled: false,
+  meteredNetworkPolicy: "off",
+  networkOverride: "auto",
+  uploadRateLimitKBps: 0,
+  downloadRateLimitKBps: 0,
+  largeAttachmentDeferMode: "off",
+  largeAttachmentDeferThresholdMB: DEFAULT_LARGE_ATTACHMENT_THRESHOLD_MB,
 }
 
 export type TabId = "GENERAL" | "DISPLAY" | "SHORTCUT" | "REMOTE" | "SYNC" | "CLOUD" | "BLOG" | "DEBUG"
@@ -629,141 +681,7 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private getDebugInfo(): string {
-    // 单个 URL 的脱敏：保留协议与端口，host 仅保留首尾字符
-    // Mask a single URL: keep protocol and port, replace host middle with ***
-    const maskValue = (val: string) => {
-      if (!val) return ""
-      const parts = val.split("://")
-      const protocol = parts.length > 1 ? parts[0] + "://" : ""
-      const address = parts.length > 1 ? parts[1] : parts[0]
-
-      const lastColonIndex = address.lastIndexOf(":")
-      let port = ""
-      let host = address
-      if (lastColonIndex !== -1 && !address.includes("/", lastColonIndex)) {
-        host = address.slice(0, lastColonIndex)
-        port = address.slice(lastColonIndex)
-      }
-
-      let maskedHost = host
-      if (host.length > 4) {
-        maskedHost = host[0] + "***" + host.slice(-1)
-      } else if (host.length > 0) {
-        maskedHost = host[0] + "***"
-      }
-
-      return protocol + maskedHost + port
-    }
-
-    // 多行 URL 字段逐行脱敏，保留非 URL 行原样
-    // Mask multi-line URL fields line-by-line, leaving non-URL lines untouched
-    const maskMultiline = (val: string) => {
-      if (!val.includes("\n")) return maskValue(val)
-      return val
-        .split("\n")
-        .map((line) => (line.includes("://") ? maskValue(line) : line))
-        .join("\n")
-    }
-
-    // 兜底敏感扫描：在显式脱敏之外，递归扫描整个 debug 对象
-    // - 键名命中 SECRET_KEY_RE 的字符串字段：整体替换为 ***HIDDEN***
-    // - 键名命中 URL_KEY_RE 且值含 "://" 的字符串字段：用 maskValue 脱敏
-    // 目的：当 PluginSettings 新增字段、或老版本残留字段出现时，即使忘记在显式列表里添加脱敏，也能自动覆盖。
-    // Defense-in-depth: recursive sanitize as a safety net beyond explicit masking.
-    const SECRET_KEY_RE = /token|secret|password|passphrase|credential|apikey/i
-    const URL_KEY_RE = /api|url|endpoint|gateway|host|origin/i
-    const sanitize = (node: unknown): unknown => {
-      if (Array.isArray(node)) return node.map(sanitize)
-      if (node && typeof node === "object") {
-        const out: Record<string, unknown> = {}
-        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-          if (typeof v === "string" && v.length > 0) {
-            if (SECRET_KEY_RE.test(k)) {
-              out[k] = "***HIDDEN***"
-            } else if (URL_KEY_RE.test(k) && v.includes("://")) {
-              out[k] = maskMultiline(v)
-            } else {
-              out[k] = v
-            }
-          } else {
-            out[k] = sanitize(v)
-          }
-        }
-        return out
-      }
-      return node
-    }
-
-    const safeProcess = (typeof process !== "undefined" ? process : undefined) as unknown as {
-      platform?: string;
-      arch?: string;
-      versions?: {
-        node?: string;
-        electron?: string;
-        chrome?: string;
-        v8?: string;
-      };
-    } | undefined;
-
-    // debug信息，显式脱敏作为主防线
-    // debugInfo, Explicit masking is the primary line
-    const debugInfo = {
-      settings: {
-        ...this.plugin.settings,
-        api: maskValue(this.plugin.settings.api),
-        apiToken: this.plugin.settings.apiToken ? "***HIDDEN***" : "",
-        // 库名与诊断日志口径一致，不随 Debug 信息带出 / Vault name is hidden, same as the diagnostic log
-        vault: this.plugin.settings.vault ? "[vault]" : "",
-      },
-      runtimeInfo: {
-        runApi: maskValue(this.plugin.runApi),
-        runWsApi: maskValue(this.plugin.runWsApi),
-        isInitSync: this.plugin.localStorageManager.getMetadata("isInitSync"),
-        lastNoteSyncTime: this.plugin.localStorageManager.getMetadata("lastNoteSyncTime"),
-        lastFileSyncTime: this.plugin.localStorageManager.getMetadata("lastFileSyncTime"),
-        lastConfigSyncTime: this.plugin.localStorageManager.getMetadata("lastConfigSyncTime"),
-        clientName: this.plugin.localStorageManager.getMetadata("clientName"),
-
-        serverConnectionStatus: this.plugin.websocket.isConnected() ? "connected" : "disconnected",
-        ...(this.plugin.websocket.isConnected()
-          ? {
-            serverVersion: this.plugin.localStorageManager.getMetadata("serverVersion"),
-          }
-          : {
-            serverLastConnectVersion: this.plugin.localStorageManager.getMetadata("serverVersion"),
-          }),
-
-        serverVersionIsNew: this.plugin.versionManager.isServerNew(),
-        pluginVersionIsNew: this.plugin.versionManager.isPluginNew(),
-      },
-      systemInfo: {
-        isDesktop: Platform.isDesktopApp,
-        isMobile: Platform.isMobile,
-        isTablet: Platform.isTablet,
-        platform: safeProcess?.platform ?? "unknown",
-        arch: safeProcess?.arch ?? "unknown",
-        userAgent: "Obsidian/" + ((this.app as unknown as { version: string }).version || "unknown"),
-        versions: safeProcess?.versions
-          ? {
-              node: safeProcess.versions.node,
-              electron: safeProcess.versions.electron,
-              chrome: safeProcess.versions.chrome,
-              v8: safeProcess.versions.v8,
-            }
-          : {},
-        capacitor: (window as unknown as { Capacitor: { getPlatform(): string; isNative: boolean } }).Capacitor
-          ? {
-            platform: (window as unknown as { Capacitor: { getPlatform(): string; isNative: boolean } }).Capacitor.getPlatform(),
-            isNative: (window as unknown as { Capacitor: { getPlatform(): string; isNative: boolean } }).Capacitor.isNative,
-          }
-          : "not found",
-        obsidianVersion: (this.app as unknown as { version: string }).version || "unknown",
-      },
-      pluginVersion: this.plugin.manifest.version,
-    }
-    // sanitize 兜底敏感扫描作为次防线，避免遗漏任何敏感信息
-    // sanitize as a secondary line to catch any missed sensitive info
-    return JSON.stringify(sanitize(debugInfo), null, 4)
+    return buildSanitizedDebugInfo(this.plugin)
   }
 
   private renderDebugTools(set: HTMLElement, isHomePage: boolean = false) {
@@ -792,6 +710,14 @@ export class SettingTab extends PluginSettingTab {
     diagButton.onclick = async () => {
       const ok = await copySyncDiagnostics(this.plugin)
       showSyncNotice(ok ? $("ui.history.copied") : $("setting.support.copy_diagnostics_failed"))
+    }
+
+    const faultDiagButton = debugDiv.createEl("button")
+    faultDiagButton.setText($("setting.support.copy_fault_diagnostics"))
+    faultDiagButton.setAttribute("title", $("setting.support.copy_fault_diagnostics_desc"))
+    faultDiagButton.onclick = async () => {
+      const ok = await copyFaultDiagnostics(this.plugin)
+      showSyncNotice(ok ? $("setting.support.fault_diagnostics_copied") : $("setting.support.copy_fault_diagnostics_failed"))
     }
 
     if (isHomePage) {
@@ -917,7 +843,12 @@ export class SettingTab extends PluginSettingTab {
               const clientNameBackup = this.plugin.localStorageManager.getMetadata("clientName")
 
               // 重置 settings 为默认值
-              this.plugin.settings = Object.assign({}, DEFAULT_SETTINGS)
+              this.plugin.settings = Object.assign({}, DEFAULT_SETTINGS, {
+                sharedPaths: [...DEFAULT_SETTINGS.sharedPaths],
+                largeFileNoticeShown: [...DEFAULT_SETTINGS.largeFileNoticeShown],
+                statusBarIcons: { ...DEFAULT_SETTINGS.statusBarIcons },
+                quickActions: { ...DEFAULT_SETTINGS.quickActions },
+              })
 
               // 恢复备份的远端设置
               this.plugin.settings.api = backup.api
@@ -1268,6 +1199,18 @@ export class SettingTab extends PluginSettingTab {
       this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.general.mobile_toast_top_desc"))
     }
 
+    // 状态栏图标显示开关 / Status bar icon visibility toggles
+    const statusIconsSetting = new Setting(set)
+      .setName($("setting.display.status_bar_icons"))
+      .setDesc($("setting.display.status_bar_icons_desc"))
+    renderStatusBarIconToggles(statusIconsSetting, this.plugin)
+
+    // 同步菜单快捷操作显示开关 / Sync menu quick action visibility toggles
+    const quickActionsSetting = new Setting(set)
+      .setName($("setting.display.quick_actions"))
+      .setDesc($("setting.display.quick_actions_desc"))
+    renderQuickActionToggles(quickActionsSetting, this.plugin)
+
     new Setting(set).setName($("setting.general.show_share_icon")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.showShareIcon).onChange(async (value) => {
         if (value != this.plugin.settings.showShareIcon) {
@@ -1316,17 +1259,6 @@ export class SettingTab extends PluginSettingTab {
     const syncDescEl = set.lastElementChild as HTMLElement
     this.setDescWithBreaks(syncDescEl, $("setting.display.show_sync_indicator_desc"))
 
-    new Setting(set).setName($("setting.sync.show_concurrency_indicator")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.showConcurrencyIndicator).onChange(async (value) => {
-        if (value != this.plugin.settings.showConcurrencyIndicator) {
-          this.plugin.settings.showConcurrencyIndicator = value
-          this.plugin.menuManager.refreshConcurrencyIndicator()
-          await this.plugin.saveAndReloadServices("showConcurrencyIndicator")
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.show_concurrency_indicator_desc"))
-
     new Setting(set).setName($("setting.debug.show_version")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.showVersionInfo).onChange(async (value) => {
         this.plugin.settings.showVersionInfo = value
@@ -1371,6 +1303,87 @@ export class SettingTab extends PluginSettingTab {
     window.setTimeout(() => {
       root.render(<SettingsView plugin={this.plugin} />)
     }, 50)
+
+    // 连接测试 / 首次配置向导 / 脱敏故障诊断（只读或需确认，不自动改配置、不触发同步）
+    // Connection test / setup wizard / sanitized fault diagnostics (read-only or confirmed;
+    // never edits settings automatically or triggers a sync)
+    new Setting(set)
+      .setClass("fns-connection-tools")
+      .setName($("setting.remote.connection_tools"))
+      .setDesc($("setting.remote.connection_tools_desc"))
+      .addButton((button) => {
+        const label = $("ui.tools.testConnection")
+        button.setButtonText(label)
+        button.onClick(() => {
+          if (button.buttonEl.disabled) return
+          button.setDisabled(true)
+          button.setButtonText($("ui.tools.testingConnection"))
+          void testConnectionAndNotify(this.plugin)
+            .catch((e) => dumpError("Connection test failed:", e))
+            .finally(() => {
+              button.setDisabled(false)
+              button.setButtonText(label)
+            })
+        })
+      })
+      .addButton((button) => {
+        button.setButtonText($("ui.setup.open"))
+        button.onClick(() => {
+          new SetupGuideModal(this.plugin).open()
+        })
+      })
+      .addButton((button) => {
+        button.setButtonText($("setting.support.copy_fault_diagnostics"))
+        button.setTooltip($("setting.support.copy_fault_diagnostics_desc"))
+        button.onClick(() => {
+          void copyFaultDiagnostics(this.plugin).then((ok) => {
+            showSyncNotice(ok ? $("setting.support.fault_diagnostics_copied") : $("setting.support.copy_fault_diagnostics_failed"))
+          })
+        })
+      })
+
+    // 连接目标分叉阻断：分别展示两存储的公开信息；凭据只比较，不展示。
+    if (this.plugin.connectionTargetBlocked) {
+      const warnEl = set.createDiv("fns-setting-warning");
+      warnEl.setText($("setting.remote.connection_diverged_warning"));
+      void this.plugin.getConnectionTargetComparison().then((comparison) => {
+        let localButton: ButtonComponent;
+        let dataButton: ButtonComponent;
+        for (const side of ["local", "data"] as const) {
+          const target = comparison[side];
+          const row = new Setting(set)
+            .setClass("fns-setting-item-vertical")
+            .setName($(`setting.remote.connection_diverged_${side}`))
+            .setDesc(`${$("setting.remote.connection_diverged_api")}: ${target.api || "-"}\n${$("setting.remote.connection_diverged_vault")}: ${target.vault || "-"}\n${$("setting.remote.connection_diverged_token")}: ${$(`setting.remote.connection_diverged_token_${comparison.token}`)}`);
+          row.descEl.addClass("fns-modal-pre-wrap");
+          row.addButton((btn) => {
+            if (side === "local") localButton = btn;
+            else dataButton = btn;
+            btn.setButtonText($(`setting.remote.connection_diverged_use_${side}`)).setCta().onClick(() => {
+              new ConfirmModal(
+                this.app,
+                $("setting.remote.connection_diverged_confirm_name"),
+                $("setting.remote.connection_diverged_confirm_desc"),
+                () => {
+                  // 在途时立即锁住两侧按钮；后端仍保留幂等保护，双击不会重复保存或清理。
+                  // Disable both sides immediately; the backend also rejects concurrent confirmations.
+                  for (const button of [localButton, dataButton]) button.setDisabled(true);
+                  void this.plugin.confirmConnectionTarget(side).then((ok) => {
+                    showSyncNotice($(ok ? "setting.remote.connection_diverged_confirmed" : "setting.remote.connection_diverged_confirm_failed"));
+                    if (ok) (this as unknown as { display(): void }).display();
+                    else for (const button of [localButton, dataButton]) button.setDisabled(false);
+                  }).catch((e) => {
+                    dumpError("confirmConnectionTarget failed", e);
+                    showSyncNotice($("setting.remote.connection_diverged_confirm_failed"));
+                    for (const button of [localButton, dataButton]) button.setDisabled(false);
+                  });
+                },
+              ).open();
+            });
+          });
+        }
+      }).catch((e) => dumpError("getConnectionTargetComparison failed", e));
+    }
 
     new Setting(set)
       .setClass("fns-setting-item-vertical")
@@ -1843,6 +1856,16 @@ export class SettingTab extends PluginSettingTab {
     )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.readonly_sync_desc"))
 
+    new Setting(set).setName($("setting.sync.readonly_keep_missing_attachments")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+      toggle.setValue(this.plugin.settings.readonlyKeepMissingAttachmentsEnabled).onChange(async (value) => {
+        if (value != this.plugin.settings.readonlyKeepMissingAttachmentsEnabled) {
+          this.plugin.settings.readonlyKeepMissingAttachmentsEnabled = value
+          await this.plugin.saveAndReloadServices()
+        }
+      }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.readonly_keep_missing_attachments_desc"))
+
     new Setting(set).setName($("setting.sync.auto_pause_minimized")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.autoPauseMinimized).onChange(async (value) => {
         if (value != this.plugin.settings.autoPauseMinimized) {
@@ -1932,6 +1955,14 @@ export class SettingTab extends PluginSettingTab {
       { onlyFolders: true, onlyHidden: false, excludeConfigDir: true },
     )
 
+    const rulesTransferSetting = new Setting(set)
+      .setName($("setting.sync.rules_transfer"))
+      .setClass("fns-setting-item-vertical")
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.rules_transfer_desc"))
+    rulesTransferSetting
+      .addButton((btn) => btn.setButtonText($("ui.rules_transfer.export")).onClick(() => this.exportSyncRules()))
+      .addButton((btn) => btn.setButtonText($("ui.rules_transfer.import")).onClick(() => this.importSyncRules()))
+
     new Setting(set).setName($("setting.sync.sync_delay")).addText((text) =>
       text
         .setPlaceholder("0")
@@ -1963,6 +1994,166 @@ export class SettingTab extends PluginSettingTab {
           }),
       )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.merge_strategy_desc"))
+
+    this.renderTrafficPolicySettings(set)
+  }
+
+  private trafficNetworkStatusText(info: NetworkInfo): string {
+    const key = info.kind === "metered"
+      ? "setting.traffic.network_status_metered"
+      : info.kind === "unmetered"
+        ? "setting.traffic.network_status_unmetered"
+        : info.kind === "offline"
+          ? "setting.traffic.network_status_offline"
+          : "setting.traffic.network_status_unknown"
+    let text = $(key)
+    if (info.overridden) text += ` (${$("setting.traffic.network_status_manual")})`
+    return text
+  }
+
+  private renderTrafficPolicySettings(set: HTMLElement) {
+    new Setting(set).setName($("setting.traffic.title")).setHeading().setClass("fast-note-sync-settings-tag")
+
+    new Setting(set).setName($("setting.traffic.enabled")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+      toggle.setValue(this.plugin.settings.trafficPolicyEnabled === true).onChange(async (value) => {
+        if (value != this.plugin.settings.trafficPolicyEnabled) {
+          this.plugin.settings.trafficPolicyEnabled = value
+          if (!value) this.plugin.trafficPolicy?.reset()
+          await this.plugin.saveAndReloadServices()
+          // 关闭总开关即解除暂停：恢复被保留的本地删除/改名队列
+          // Disabling the master switch lifts pause_all: resume preserved local delete/rename queue
+          if (!value) this.plugin.retryQueue?.resume?.()
+          this.refresh()
+        }
+      }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.enabled_desc"))
+    if (!this.plugin.settings.trafficPolicyEnabled) return
+
+    const info = this.plugin.trafficPolicy?.network?.() ?? resolveNetwork(this.plugin.settings)
+    const statusText = this.trafficNetworkStatusText(info)
+    new Setting(set).setName($("setting.traffic.current_network"))
+    const statusDesc = info.kind === "unknown" && !info.overridden
+      ? `${statusText}
+
+${$("setting.traffic.network_unknown_hint")}`
+      : statusText
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, statusDesc)
+
+    new Setting(set).setName($("setting.traffic.network_override")).addDropdown((dropdown) =>
+      dropdown
+        .addOption("auto", $("setting.traffic.override_auto"))
+        .addOption("unmetered", $("setting.traffic.override_unmetered"))
+        .addOption("metered", $("setting.traffic.override_metered"))
+        .setValue(this.plugin.settings.networkOverride || "auto")
+        .onChange(async (value: string) => {
+          this.plugin.settings.networkOverride = value as NetworkOverride
+          await this.plugin.saveAndReloadServices()
+          // 网络判断切换可能解除 pause_all，立即恢复保留的删除/改名队列（仍暂停时内部不会发送）
+          this.plugin.retryQueue?.resume?.()
+          this.refresh()
+        }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.network_override_desc"))
+
+    new Setting(set).setName($("setting.traffic.metered_policy")).addDropdown((dropdown) =>
+      dropdown
+        .addOption("off", $("setting.traffic.policy_off"))
+        .addOption("notes_only", $("setting.traffic.policy_notes_only"))
+        .addOption("pause_all", $("setting.traffic.policy_pause_all"))
+        .setValue(this.plugin.settings.meteredNetworkPolicy || "off")
+        .onChange(async (value: string) => {
+          this.plugin.settings.meteredNetworkPolicy = value as MeteredNetworkPolicy
+          await this.plugin.saveAndReloadServices()
+          // 从 pause_all 切换回其它策略时恢复被保留的本地删除/改名队列
+          this.plugin.retryQueue?.resume?.()
+        }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.metered_policy_desc"))
+
+    new Setting(set).setName($("setting.traffic.upload_limit")).addText((text) =>
+      text
+        .setPlaceholder("0")
+        .setValue((this.plugin.settings.uploadRateLimitKBps ?? 0).toString())
+        .onChange(async (value) => {
+          const numValue = parseInt(value)
+          if (!isNaN(numValue) && numValue >= 0) {
+            this.plugin.settings.uploadRateLimitKBps = numValue
+            await this.plugin.saveAndReloadServices()
+          }
+        }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.upload_limit_desc"))
+
+    new Setting(set).setName($("setting.traffic.download_limit")).addText((text) =>
+      text
+        .setPlaceholder("0")
+        .setValue((this.plugin.settings.downloadRateLimitKBps ?? 0).toString())
+        .onChange(async (value) => {
+          const numValue = parseInt(value)
+          if (!isNaN(numValue) && numValue >= 0) {
+            this.plugin.settings.downloadRateLimitKBps = numValue
+            await this.plugin.saveAndReloadServices()
+          }
+        }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.download_limit_desc"))
+
+    new Setting(set).setName($("setting.traffic.large_defer_mode")).addDropdown((dropdown) =>
+      dropdown
+        .addOption("off", $("setting.traffic.large_defer_off"))
+        .addOption("metered", $("setting.traffic.large_defer_metered"))
+        .addOption("always", $("setting.traffic.large_defer_always"))
+        .setValue(this.plugin.settings.largeAttachmentDeferMode || "off")
+        .onChange(async (value: string) => {
+          this.plugin.settings.largeAttachmentDeferMode = value as LargeAttachmentDeferMode
+          await this.plugin.saveAndReloadServices()
+          this.refresh()
+        }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.large_defer_desc"))
+
+    if (this.plugin.settings.largeAttachmentDeferMode !== "off") {
+      new Setting(set).setName($("setting.traffic.large_threshold")).addText((text) =>
+        text
+          .setPlaceholder(String(DEFAULT_LARGE_ATTACHMENT_THRESHOLD_MB))
+          .setValue((this.plugin.settings.largeAttachmentDeferThresholdMB ?? DEFAULT_LARGE_ATTACHMENT_THRESHOLD_MB).toString())
+          .onChange(async (value) => {
+            const numValue = parseInt(value)
+            if (!isNaN(numValue) && numValue >= 1) {
+              this.plugin.settings.largeAttachmentDeferThresholdMB = numValue
+              await this.plugin.saveAndReloadServices()
+            }
+          }),
+      )
+      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.large_threshold_desc"))
+    }
+
+    const deferred = this.plugin.trafficPolicy?.deferredList?.() ?? []
+    new Setting(set).setName($("setting.traffic.deferred_title"))
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.deferred_summary", { count: String(deferred.length) }))
+
+    new Setting(set).setName($("setting.traffic.resume_deferred")).addButton((btn) =>
+      btn.setButtonText($("setting.traffic.resume_deferred")).onClick(async () => {
+        const policy = this.plugin.trafficPolicy
+        if (!policy) return
+        const paths = policy.approveDeferred()
+        if (paths.length === 0) {
+          showSyncNotice($("setting.traffic.resume_none"))
+          return
+        }
+        this.refresh()
+        if (policy.shouldPauseSync()) {
+          // 移动网络下暂停同步生效时不同步；放行标记保留，解除暂停后下次同步即可下载
+          showSyncNotice($("ui.traffic.paused_metered"))
+          return
+        }
+        showSyncNotice($("setting.traffic.resume_done", { count: String(paths.length) }))
+        this.plugin.retryQueue?.resume?.()
+        void handleSync(this.plugin, true, "auto", false)
+      }),
+    )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.traffic.resume_deferred_desc"))
   }
 
   private renderCloudSettings(set: HTMLElement) {
@@ -2435,6 +2626,70 @@ export class SettingTab extends PluginSettingTab {
       const finalDesc = desc.replace(/\$\{configDir\}/g, this.app.vault.configDir);
       void MarkdownRenderer.render(this.app, finalDesc, descEl, "", this.component)
     }
+  }
+
+  private exportSyncRules() {
+    try {
+      const text = stringifySyncRulesExport(this.plugin.settings)
+      const blob = new Blob([text], { type: "application/json" })
+      const url = URL.createObjectURL(blob)
+      const anchor = createEl("a")
+      anchor.href = url
+      anchor.download = SYNC_RULES_EXPORT_FILE_NAME
+      anchor.hidden = true
+      activeDocument.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+      showSyncNotice($("ui.rules_transfer.exported"))
+    } catch (e) {
+      dumpError("export sync rules error:", e)
+      showSyncNotice($("ui.rules_transfer.export_failed"), 4000)
+    }
+  }
+
+  private importSyncRules() {
+    const input = createEl("input", { type: "file" })
+    input.accept = ".json,application/json"
+    input.addEventListener("change", () => {
+      const file = input.files?.[0]
+      if (!file) return
+      void (async () => {
+        let raw: string
+        try {
+          raw = await file.text()
+        } catch (e) {
+          dumpError("read sync rules file error:", e)
+          showSyncNotice($("ui.rules_transfer.read_failed"), 4000)
+          return
+        }
+        const result = parseSyncRulesImport(raw)
+        if (!result.ok) {
+          const reason = $(syncRulesImportErrorKey(result.error), { field: result.detail ?? "" })
+          showSyncNotice($("ui.rules_transfer.import_failed", { reason }), 5000)
+          return
+        }
+        const preview = summarizeSyncRulesImport(result.fields, this.plugin.settings)
+        new RulesImportPreviewModal(this.app, preview, () => {
+          void (async () => {
+            try {
+              const configChanged = preview.changes.some((change) => change.field === "configSyncOtherDirs" && change.changed)
+              applySyncRulesImport(result.fields, this.plugin.settings)
+              if (configChanged) {
+                this.plugin.localStorageManager.setMetadata("lastConfigSyncTime", 0)
+              }
+              await this.plugin.saveAndReloadServices(configChanged ? "configSyncOtherDirs" : "")
+              this.refresh()
+              showSyncNotice($("ui.rules_transfer.imported"))
+            } catch (e) {
+              dumpError("apply sync rules import error:", e)
+              showSyncNotice($("ui.rules_transfer.import_failed", { reason: e instanceof Error ? e.message : String(e) }), 5000)
+            }
+          })()
+        }).open()
+      })()
+    })
+    input.click()
   }
 
   private addRuleSetting(set: HTMLElement, name: string, desc: string, getRules: () => SyncRule[], onSave: (rules: SyncRule[]) => void | Promise<void>, showCaseSensitive: boolean = true, addButtonText?: string, inputPlaceholder?: string, editButtonText?: string, usePathSuggest: boolean = false, pathSuggestOptions: PathSuggestOptions = {}) {
