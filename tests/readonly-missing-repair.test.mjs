@@ -164,6 +164,14 @@ function makePlugin({ ls = new Map(), files = new Map(), settings, contents = ne
   assert.equal(mgr.keepReadonlyMissing("att/a.png", "rev-a"), true);
   assert.equal(baselineWrites, 1, "repeating retention for the same path does not rewrite storage");
   assert.deepEqual([...mgr.getReadonlyMissingPaths()], ["att/a.png"]);
+  // The real switch publishes the new target immediately before clearAll(). Re-anchoring
+  // scope must not retain an old missing path either in memory or on the next write.
+  plugin.settings.vault = "V2";
+  mgr.clearAll();
+  assert.deepEqual([...mgr.getReadonlyMissingPaths()], []);
+  mgr.setConfirmedBaseline("att/b.png", "hash-b", "rev-b", 2, 20);
+  assert.ok(mgr.keepReadonlyMissing("att/b.png", "rev-b"));
+  assert.deepEqual(Object.keys(JSON.parse(ls.get("fns-fileBaselineState")).readonlyMissing), ["att/b.png"]);
 }
 
 // ── 2. skipRepair skips only retained paths with the same confirmed revision ──

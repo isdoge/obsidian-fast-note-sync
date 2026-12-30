@@ -1,7 +1,7 @@
 import { moment, Platform, normalizePath } from "obsidian";
 
-import { invalidateFileDownloads, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound } from "./operator_file";
-import { clearEmptyNoteProbes, conflictBackupPaths, releaseEmptyNoteProbe, writeConflictMeta } from "./operator_note";
+import { recordTransferError, invalidateFileDownloads, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound } from "./operator_file";
+import { cancelNoteResolution, clearEmptyNoteProbes, conflictBackupPaths, hasNoteResolution, isNoteResolutionContext, matchingNoteResolution, releaseEmptyNoteProbe, writeConflictMeta } from "./operator_note";
 import { clearNeedUploadProbes, isNeedUploadProbeReply } from "./operator_config";
 import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
@@ -94,6 +94,7 @@ export class WebSocketManager {
   public client: WebSocketClient;
   private plugin: FastSync;
   private currentStartHandleId = 0;
+  private dispatched = new Set<Promise<unknown>>();
   private receivedFileDetails = new Set<string>();
   private receivedFileContext: string | null = null;
   // startupDelay 按设置文案（setting.sync.startup_delay_desc）本意是只延迟"首次"检查更新，
@@ -127,6 +128,7 @@ export class WebSocketManager {
   // round ends (the activeSyncContext setter fires onSyncContextRetired). If a new round
   // starts mid-replay the rest stays queued for the next drain. Cleared on disconnect.
   private deferredMessages: { action: string; data: StructuredMessageData }[] = [];
+  private logScope?: number;
   private deferredBytes = 0;
   private replayScheduled = false;
   private replayGeneration = 0;
@@ -218,6 +220,7 @@ export class WebSocketManager {
         return true;
       },
       onOpen: (client) => {
+        this.logScope = SyncLogManager.getInstance().currentScope?.();
         // 每次新建连接都从零开始协商基线能力（设计稿 §2.1 第 1 条）
         // Every new connection starts baseline negotiation from scratch (design §2.1 rule 1)
         this.resetBaselineNegotiation();
@@ -225,12 +228,15 @@ export class WebSocketManager {
         client.Send(WSAction.ClientReceiveAuth, this.plugin.settings.apiToken);
         dump("Service authorization");
       },
-      onClose: (client, code, reason) => {
-        SyncLogManager.getInstance().addLog('error', 'ConnectionClosed',
-          `WebSocket closed: ${code} ${reason}`, 'error');
+      onClose: (client, code) => {
+        const logs = SyncLogManager.getInstance();
+        if (this.logScope === logs.currentScope?.() && !this.plugin.unloaded && !client.userDisabledSync) {
+          logs.addLog("error", "ConnectionClosed", `WebSocket closed: ${code}`, "error");
+        }
         this.cleanupDisconnectedSync();
       },
       onMessage: (client, action, data) => {
+        if (this.plugin.connectionTargetBlocked) return;
         void this.handleStructuredMessage(action, data);
       },
       serializeMessage: (action, payload) => {
@@ -258,6 +264,7 @@ export class WebSocketManager {
 
     // 绑定大流量下载 binary handler
     this.client.registerBinaryHandler(BINARY_PREFIX_FILE_SYNC, (data) => {
+      if (this.plugin.connectionTargetBlocked || this.plugin.unloaded) return;
       // 性能统计：仅按数据块耗时与体积记账（分片头 40 字节不计入），不触碰下载实现
       // Perf stats: time/volume of each chunk only (excluding the 40-byte chunk header), download logic untouched
       const perfSpan = syncDiagnostics.syncPerf?.start?.("download");
@@ -265,7 +272,7 @@ export class WebSocketManager {
         ? (data as Blob).size
         : (data as ArrayBuffer | Uint8Array | null)?.byteLength ?? 0;
       const perfBytes = Math.max(0, total - 40);
-      const pending = handleFileChunkDownload(data, this.plugin);
+      const pending = this.trackDispatch(Promise.resolve(handleFileChunkDownload(data, this.plugin)));
       if (perfSpan) {
         void Promise.resolve(pending).then(
           () => perfSpan.end?.(perfBytes),
@@ -273,6 +280,34 @@ export class WebSocketManager {
         );
       }
     });
+  }
+
+  // Closing a socket stops new frames, not handlers already awaiting disk I/O. Keep
+  // tracking those across disconnects. Ordinary reconnects never wait here.
+  private trackDispatch<T>(task: Promise<T>): Promise<T> {
+    const active = this.dispatched ??= new Set<Promise<unknown>>();
+    active.add(task);
+    const done = () => { active.delete(task); };
+    void task.then(done, done);
+    return task;
+  }
+
+  /** Only used after a forced disconnect in a blocked target switch. Timeout keeps
+   * the block AND the pending tasks: a later explicit confirmation must drain again. */
+  public async drainDispatched(): Promise<boolean> {
+    if (!this.plugin.connectionTargetBlocked || this.client.isRegister || this.client.isOpen) return false;
+    this.currentStartHandleId++;
+    if (!this.dispatched?.size) return true;
+    let timer: number | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.dispatched]),
+        new Promise<void>(resolve => { timer = window.setTimeout(resolve, 10000); }),
+      ]);
+      return this.dispatched.size === 0 && !this.client.isRegister && !this.client.isOpen;
+    } finally {
+      if (timer !== undefined) window.clearTimeout(timer);
+    }
   }
 
   /** 主动与被动断线共用清理，保留本地待上传改动。 / Shared disconnect cleanup preserves pending edits. */
@@ -290,6 +325,7 @@ export class WebSocketManager {
     this.resetBaselineNegotiation();
     this.resetSyncRoundReportCapability();
     this.sentRequests?.clear();
+    cancelNoteResolution?.(this.plugin);
     this.plugin.retryQueue?.onDisconnected();
     if (this.plugin.isSyncing) {
       this.plugin.isSyncing = false;
@@ -311,6 +347,7 @@ export class WebSocketManager {
     // Deferred messages from the closed connection must not run on a new one (their
     // vault/session assumptions may be stale); the round's cursor fell back to its
     // baseline, so the post-reconnect incremental sync re-pulls those changes
+    SyncLogManager?.getInstance()?.interruptPending?.(this.logScope);
     this.clearDeferredMessages();
     this.receivedFileDetails.clear();
     // 断线即失去"本连接已对齐"的保证：单条消息推进游标的许可随连接失效（service#101）
@@ -427,8 +464,8 @@ export class WebSocketManager {
     this.client.triggerReconnect();
   }
   public forceReconnect(reason = "force") {
-    this.client.forceReconnect(reason);
-    this.cleanupDisconnectedSync();
+    // 保留在途探测或握手时，不得清空基线协商与等待队列。
+    if (this.client.forceReconnect(reason)) this.cleanupDisconnectedSync();
   }
   public reconnectIfStale(staleMs = 45000, reason = "stale"): boolean {
     const reconnected = this.client.reconnectIfStale(staleMs, reason);
@@ -461,7 +498,10 @@ export class WebSocketManager {
       if (guard) queue.onSent(action, data as { path?: string; oldPath?: string });
       // Record the send event in sync logs
       // 在同步日志中记录发送事件
-      SyncLogManager.getInstance().logSentMessage(action, injectedData as object | string, this.plugin.currentSyncType);
+      // Manual merges settle from the operator after checking the echoed context and revision.
+      if (action !== WSAction.NoteReceiveModify || !isNoteResolutionContext?.(context)) {
+        SyncLogManager.getInstance().logSentMessage(action, injectedData as object | string, this.plugin.currentSyncType);
+      }
       after?.();
     }, guard ? () => queue.beforeSend(action, data as { path?: string; oldPath?: string }) : undefined);
     if (perfSpan) {
@@ -554,13 +594,8 @@ export class WebSocketManager {
   }
 
   private handleStructuredMessage(msgAction: string, data: unknown, fromReplay = false) {
-    if (!this.isStructuredMessageData(data)) {
+    if (this.plugin.connectionTargetBlocked || this.plugin.unloaded || !this.isStructuredMessageData(data)) {
       return;
-    }
-
-    // 记录接收到的消息
-    if (msgAction) {
-      SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
     }
 
     if (msgAction === WSAction.ClientReceiveAuth) {
@@ -569,6 +604,8 @@ export class WebSocketManager {
         return;
       } else {
         this.client.isAuth = true;
+        if (this.logScope !== undefined) SyncLogManager.getInstance().authenticated?.(this.logScope);
+        this.plugin.syncState.largeFileConflictUpload = data.data?.["largeFileConflictUpload"] === true;
         this.plugin.fileHashManager?.startRepair?.();
         void this.plugin.healthManager?.refreshIfStale();
         const paths = (data.data?.["paths"] as string[]) || [];
@@ -667,12 +704,27 @@ export class WebSocketManager {
     }
 
     if (data.code <= 0 || data.code >= 300) {
+      if ((data.vault && data.vault !== this.plugin.settings.vault) ||
+          (data.context && data.context !== this.plugin.syncState.activeSyncContext &&
+           this.plugin.syncState.retiredSyncContexts?.has(data.context))) return;
       const isProtobufDecodeError = /(?:^|,\s*)(?:body:\s*)?Protobuf decode failed:/i.test(data.details || "");
       const errorPath = typeof data.data?.path === "string" ? data.data.path : undefined;
+      if (isNoteResolutionContext?.(data.context) && errorPath &&
+          !matchingNoteResolution?.(this.plugin, errorPath, data.context)) return;
       // 空白笔记探测收到普通错误回复（如 NoteRePush 被拒）：放弃在途登记，下一次扫描可重新查询
       // An empty-note probe got a plain error reply (e.g. NoteRePush rejected): release the
       // in-flight registration so the next scan can probe again
       if (errorPath) releaseEmptyNoteProbe(this.plugin, errorPath);
+      // A rejection is terminal for the pending merge. Older validation errors
+      // omit the path; never let an ambiguous late ACK unfreeze a rejected write.
+      const rejectedMerge = errorPath && hasNoteResolution?.(this.plugin, errorPath) &&
+        (!data.context || matchingNoteResolution?.(this.plugin, errorPath, data.context));
+      const mergeRejection = rejectedMerge && data.context && msgAction === WSAction.NoteModifyAck &&
+        !isProtobufDecodeError && data.code !== ERROR_SYNC_CONFLICT ? data.code : undefined;
+      if (rejectedMerge || (!errorPath && (!msgAction || msgAction === "Error" || msgAction === WSAction.NoteModifyAck ||
+          msgAction === WSAction.NoteReceiveModify || data.code === ERROR_SYNC_CONFLICT))) {
+        cancelNoteResolution?.(this.plugin, errorPath, mergeRejection);
+      }
       // Old validation errors omit both path and action. Only a unique outstanding request
       // can identify one safely; named legacy Ack errors match the serial queue by action.
       const [onlyRequest] = this.sentRequests?.size === 1 ? this.sentRequests.values() : [];
@@ -697,16 +749,23 @@ export class WebSocketManager {
       // buffer only, never counted as a failure
       if (data.code === 463 && typeof data.data?.sessionID === "string") {
         syncDiagnostics.recordDiagBufferOnly?.("warn", errorAction || msgAction || "ErrorReply", diagMessage, diagPath);
-      } else if (!isProtobufDecodeError && data.code !== ERROR_SYNC_CONFLICT) {
+      } else if (!isProtobufDecodeError && data.code !== ERROR_SYNC_CONFLICT && mergeRejection === undefined) {
         // 带错误码的回执留一条 SyncLog error（protobuf 解码失败分支与 530 冲突各有自己的日志，不重复写）
         // Keep one SyncLog error per error-code reply (the protobuf-decode branch and 530 conflicts
         // already log their own, so they are skipped)
-        SyncLogManager.getInstance().addLog('receive', errorAction || msgAction || 'ErrorReply',
-          diagMessage, 'error', diagPath);
+        // A chunk read error can lack both action and path. A pending write on the
+        // same socket is never evidence of the direction of such an error.
+        const action = msgAction && msgAction !== "Error" ? msgAction : "ErrorReply";
+        const session = data.data?.sessionID ?? data.data?.sessionId;
+        if (!recordTransferError?.(action, errorPath, typeof session === "string" ? session : undefined,
+          `Code=${data.code}`, this.plugin)) {
+          SyncLogManager.getInstance().logReceivedMessage(action, data, this.plugin.currentSyncType);
+        }
       }
       // 处理冲突相关错误码
       if (data.code === ERROR_SYNC_CONFLICT) {
-        void this.handleConflictError(data);
+        void this.trackDispatch(this.handleConflictError(data));
+        if (rejectedMerge) return; // the submitting view owns this lease, not a scan page
         const conflict = normalizeConflict(data.data);
         const path = conflict?.path || "";
         if (path !== "") {
@@ -744,7 +803,7 @@ export class WebSocketManager {
         // If error payload contains sessionID or path, release slot and increment completed to prevent deadlock
         if (data.data && typeof data.data.sessionID === "string") {
           receiveFileUploadSessionNotFound(data.data.sessionID, this.plugin);
-        } else if (data.data && typeof data.data.path === "string") {
+        } else if (!rejectedMerge && data.data && typeof data.data.path === "string") {
           const path = data.data.path;
           this.plugin.concurrencyLimiter.releaseSlot(path);
           // 下载占用的是 download_<路径> 名额，出错回应只带路径时也要一并放掉
@@ -787,6 +846,17 @@ export class WebSocketManager {
       const ackPath = typeof data.data?.path === "string" && data.data.path ? data.data.path
         : msgAction === WSAction.NoteRenameAck ? Array.from(this.plugin.pendingNoteRenames?.keys() ?? [])[0]
         : msgAction === WSAction.FileRenameAck ? this.plugin.pendingFileRenames?.[0]?.newPath : undefined;
+      const mergeAck = msgAction === WSAction.NoteModifyAck
+        ? matchingNoteResolution?.(this.plugin, ackPath, data.context) : undefined;
+      if (mergeAck === false) return;
+      if (mergeAck && (data.code !== 1 || data.status === false || data.vault !== this.plugin.settings.vault || data.pageIndex)) {
+        cancelNoteResolution?.(this.plugin, ackPath);
+        return;
+      }
+      if (msgAction === WSAction.NoteSyncMtime && isNoteResolutionContext?.(data.context)) {
+        if (matchingNoteResolution?.(this.plugin, ackPath, data.context)) cancelNoteResolution?.(this.plugin, ackPath);
+        return;
+      }
       const idleSlot = !data.context && ackPath !== undefined
         && this.plugin.concurrencyLimiter?.getSlotContext?.(ackPath) === null;
       const isLocalAck = [WSAction.NoteModifyAck, WSAction.FileUploadAck, WSAction.SettingModifyAck,
@@ -794,7 +864,7 @@ export class WebSocketManager {
         WSAction.NoteRenameAck, WSAction.FileRenameAck, WSAction.NoteDeleteAck,
         WSAction.FileDeleteAck, WSAction.SettingDeleteAck].includes(msgAction);
       const queueAck = !data.context && this.plugin.retryQueue?.matchesAck(msgAction, typeof data.data?.path === "string" ? data.data.path : undefined);
-      const outsideRound = !!queueAck || (!!this.plugin.syncState.activeSyncContext && idleSlot && isLocalAck);
+      const outsideRound = !!mergeAck || !!queueAck || (!!this.plugin.syncState.activeSyncContext && idleSlot && isLocalAck);
       if (this.plugin.syncState.activeSyncContext) {
         const isControlMsg = msgAction === WSAction.ClientReceiveAuth || msgAction === WSAction.ClientReceiveInfo
           || msgAction === WSAction.SyncRoundDone;
@@ -890,6 +960,10 @@ export class WebSocketManager {
           ? JSON.stringify([context, pageIndex, msgAction, path]) : null;
         if (detailKey && this.receivedFileDetails.has(detailKey)) return;
         if (detailKey) this.receivedFileDetails.add(detailKey);
+        // Past target/context, traffic, deferred replay and retransmission gates. Exactly once.
+        if (msgAction !== WSAction.NoteModifyAck || !isNoteResolutionContext?.(data.context)) {
+          SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
+        }
         // 性能统计：仅笔记/设置文本同步消息计下载耗时与正文字节，不改变处理语义
         // Perf stats: only note/setting text sync messages record download time/content bytes; handler semantics unchanged
         const perfDownload = msgAction === WSAction.NoteSyncModify || msgAction === WSAction.SettingSyncModify;
@@ -911,8 +985,9 @@ export class WebSocketManager {
             () => downloadSpan.end?.(0)
           );
         }
+        const dispatched = this.trackDispatch(processing);
         this.client.notifyActivity();
-        return processing;
+        return dispatched;
   }
 
   // ─── 延后队列（见类顶部字段注释 / see class-top field comment）──────────────
@@ -1063,6 +1138,7 @@ export class WebSocketManager {
     // paths inject a minimal syncState stub (semantics identical to
     // SyncState.resetSyncBaselineNegotiation).
     this.plugin.syncState.serverAdvertisedBaselineVersion = 0;
+    this.plugin.syncState.largeFileConflictUpload = false;
     this.plugin.syncState.negotiatedSyncBaselineVersion = 0;
     this.plugin.syncState.clientInfoConfirmed = false;
     // 新连接：重置连接级诊断计数（库名不符丢消息数等）
@@ -1096,10 +1172,12 @@ export class WebSocketManager {
    * connection is re-established instead (design §2.1, last paragraph).
    */
   private async startAfterBaselineGate(): Promise<void> {
+    const epoch = this.plugin.connectionTargetEpoch;
     if (!this.isBaselineGateOpen()) {
       try {
         await this.waitForBaselineConfirmation();
       } catch (error) {
+        if (this.plugin.connectionTargetBlocked || epoch !== this.plugin.connectionTargetEpoch || this.plugin.unloaded) return;
         // 等待失败（超时或断线）：不放行同步，交给重连流程
         // The wait failed (timeout or disconnect): do not start sync; let reconnect handle it
         dump("[Baseline] ClientInfo confirmation failed; reconnecting instead of enabling the new mode", error);
@@ -1113,6 +1191,7 @@ export class WebSocketManager {
         return;
       }
     }
+    if (this.plugin.connectionTargetBlocked || epoch !== this.plugin.connectionTargetEpoch || this.plugin.unloaded) return;
     await this.StartHandle();
   }
 
@@ -1194,6 +1273,7 @@ export class WebSocketManager {
       }
     }
 
+    if (handleId !== this.currentStartHandleId || this.plugin.connectionTargetBlocked || this.plugin.unloaded) return;
     // A failed or cancelled drain must not prevent the regular catch-up scan.
     await this.plugin.retryQueue?.onAuthenticated().catch(error => {
       dump("[RetryQueue] Replay interrupted; continuing regular sync safely", error);
@@ -1234,9 +1314,9 @@ export class WebSocketManager {
     // 有 pending 同步请求时，使用 pending 的类型；否则走默认增量同步
     // If pending sync requested, use its type; otherwise default incremental
     if (pendingType === 'full') {
-      void startupFullSync(this.plugin);
+      void startupFullSync(this.plugin, 'unknown');
     } else {
-      void startupSync(this.plugin);
+      void startupSync(this.plugin, pendingType ? "manual" : "automatic");
     }
   }
 
@@ -1246,7 +1326,8 @@ export class WebSocketManager {
     // Baseline mode: always persist the unified payload, never gated on manualMerge or a non-empty
     // body. Legacy 530 payloads from old servers keep the compatibility behavior (§2.6)
     if (this.plugin.syncState.isSyncBaselineModeEnabled?.() === true) {
-      if (await storeSyncConflict(this.plugin, data.data)) return;
+      const owner = SyncLogManager.getInstance().currentScope?.();
+      if (await storeSyncConflict(this.plugin, data.data) || owner !== SyncLogManager.getInstance().currentScope?.()) return;
       // 统一载荷持久化失败时不回落旧兼容分支：旧分支按笔记处理，会把配置、附件冲突写成笔记
       // 冲突元数据。保持路径不入集合，等服务端下次再报冲突时重试持久化。
       // When the unified payload fails to persist, never fall back to the legacy branch: it treats
@@ -1305,22 +1386,8 @@ export class WebSocketManager {
     if (this.plugin.settings.offlineSyncStrategy === "manualMerge" &&
         path !== "" && serverContent !== "" && serverHash !== "") {
       
-      const conflictData = {
-        serverContent,
-        baseContent: baseContent || "",
-        serverHash,
-        message: $("ui.log.error_code.530") || "检测到同步冲突，需要手动处理"
-      };
-      
-      SyncLogManager.getInstance().addLog(
-        'error',
-        'NoteManualMergeConflict',
-        JSON.stringify(conflictData),
-        'error',
-        path,
-        this.plugin.settings.vault
-      );
-
+      const logs = SyncLogManager.getInstance();
+      const scope = logs.currentScope?.();
       // 写入 Remote 物理冲突文件到 conflict-notes（位于插件目录下，文件名附加路径哈希以防碰撞）。
       // 只有服务端明确给出非空 base 时才写 base 文件：空文本可能是“真实空 base”，但历史快照
       // 缺失时服务端也会回退成空串，不能拿来冒充共同祖先。
@@ -1353,8 +1420,12 @@ export class WebSocketManager {
       // Without metadata the path must stay out of the set: startup self-heal would drop it as a
       // meta-less leftover
       if (!metaPersisted) {
+        if (scope === logs.currentScope?.()) logs.addLog("error", "ConflictBackupFailed", undefined, "error", path);
         dumpError(`[Conflict] Conflict metadata was not persisted; keeping the path out of the conflict list: ${path}`);
       } else {
+        if (scope !== logs.currentScope?.()) return;
+        logs.recordConflict?.("NoteManualMergeConflict", path, "note",
+          baseContent.length > 0 ? "manual_merge" : "manual_merge_no_base", serverHash, scope);
         this.plugin.syncState.conflictedPaths.add(path);
         this.plugin.syncState.newConflictedPathsThisRound.add(path);
         this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths);

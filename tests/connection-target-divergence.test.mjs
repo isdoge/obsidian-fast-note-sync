@@ -1,3 +1,4 @@
+import { connectionModules, mockAppStorage } from "./ux-connection-transaction.test.mjs";
 // 观察 1：LocalStorage 与 data.json 的连接三元组（api/vault/token）分叉时，必须阻断同步并
 // 要求用户明确重新确认，而不是静默按 LocalStorage 优先拼接出一组指向错误目标的配置。
 // 覆盖：纯函数判定 + main.ts 集成（分叉 → 阻断；普通单字段编辑不自动解除；明确确认并成功保存后才解除；
@@ -89,9 +90,11 @@ const helpers = {
 
 const notices = [];
 const calls = { unRegister: 0, cancelSync: 0, idleApply: 0, register: 0 };
+const connModules = connectionModules(helpers);
 const mainModule = loadTs('src/main.ts', new Proxy({}, {
   get: (_, id) => {
-    if (id === 'obsidian') return { Plugin: class {}, Platform: {}, Notice: class {}, normalizePath: x => x, moment: stub };
+    if (id in connModules) return connModules[id];
+  if (id === 'obsidian') return { Plugin: class {}, Platform: {}, Notice: class {}, normalizePath: x => x, moment: stub };
     if (id.includes('helpers')) return new Proxy(helpers, { get: (t, k) => k in t ? t[k] : stub });
     if (id.includes('settings/vault_name')) return { clearVaultScopedSyncState: async () => {} };
     if (id.includes('lang')) return { $: (k) => k };
@@ -107,7 +110,7 @@ function makePlugin() {
   p.app = { vault: { getName: () => 'local-vault', configDir: '.obsidian' } };
   p.runtimeConfig = { runApi: '', runWsApi: '', wsSettingChange: false, connectionScope: '' };
   p.syncState = { syncTimer: null, activeSyncContext: null, pendingSyncType: null, clearFullIntent: noop };
-  p.websocket = { isRegister: false, isAuth: false, unRegister: () => { calls.unRegister++; }, register: () => { calls.register++; } };
+  p.websocket = { drainDispatched: async () => true, isRegister: false, isAuth: false, unRegister: () => { calls.unRegister++; }, register: () => { calls.register++; } };
   p.idleSyncScheduler = { applySettings: () => { calls.idleApply++; }, notifySyncStarted: noop, notifySyncStopped: noop };
   p.isSyncing = false;
   p.updateStatusBar = noop;
@@ -118,6 +121,8 @@ function makePlugin() {
     getInternalExcludes: () => [],
     setInternalExcludes: noop,
   };
+  mockAppStorage(p.app);
+  p.localStorageManager.setMetadata = (k, v) => { store.ls[k] = v; };
   p.settings = {};
   p.notices = notices;
   p.saveData = async (s) => { store.data = JSON.parse(JSON.stringify(s)); };

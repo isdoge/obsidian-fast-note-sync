@@ -17,6 +17,7 @@ const NON_RECONNECT_REASONS = new Set([
 ]);
 
 export interface AppStoragePlugin {
+  unloaded?: boolean;
   mirrorSession?: unknown;
   /** 连接目标分叉阻断：为 true 时一切实际连接建立（含自动重连）都被拦截 / Divergence block gates every real connect */
   connectionTargetBlocked?: boolean;
@@ -377,13 +378,17 @@ export class WebSocketClient {
         dump("Service close");
       };
 
+      const currentSocket = () => this.ws === ws && !this.plugin.unloaded && !this.plugin.connectionTargetBlocked &&
+        (this.plugin.connectionTargetEpoch ?? 0) === wsEpoch;
       ws.onmessage = (event: MessageEvent) => {
+        if (!currentSocket()) return;
         this.lastActivityAt = Date.now();
         if (event.data instanceof ArrayBuffer || event.data instanceof Blob) {
           void (async () => {
             let buf: ArrayBuffer;
             if (event.data instanceof Blob) {
               buf = await event.data.arrayBuffer();
+              if (!currentSocket()) return;
             } else {
               buf = event.data as ArrayBuffer;
             }
@@ -542,29 +547,26 @@ export class WebSocketClient {
     void this.register();
   }
 
-  public forceReconnect(reason = "force"): void {
+  public forceReconnect(reason = "force"): boolean {
+    if (this.userDisabledSync || this.plugin.connectionTargetBlocked || this.plugin.mirrorSession) return false;
     dump(`Forcing WebSocket reconnect (${reason})`);
-    if (this.ws || this.isOpen || this.isAuth || this.registerPromise) {
+    // 探测结束、创建连接后 registerPromise 即可清空，握手到 onopen 才完成。
+    // 保留在途尝试及其超时重试，避免多个恢复事件反复拆掉同一条新连接。
+    if (this.registerPromise || (this.ws && this.ws.readyState === WebSocket.CONNECTING)) {
+      dump(`Force reconnect (${reason}): register already in flight, keeping it`);
+      return false;
+    }
+    if (this.ws || this.isOpen || this.isAuth) {
       this.unRegister(false);
     }
     this.triggerReconnect();
+    return true;
   }
 
   public reconnectIfStale(staleMs = 45000, reason = "stale"): boolean {
-    if (!this.isRegister) {
-      return false;
-    }
-    if (!this.isConnected()) {
-      if (this.ws || this.registerPromise) {
-        this.forceReconnect(reason);
-      } else {
-        this.triggerReconnect();
-      }
-      return true;
-    }
-    if (this.lastActivityAt > 0 && Date.now() - this.lastActivityAt >= staleMs) {
-      this.forceReconnect(reason);
-      return true;
+    if (!this.isRegister) return false;
+    if (!this.isConnected() || (this.lastActivityAt > 0 && Date.now() - this.lastActivityAt >= staleMs)) {
+      return this.forceReconnect(reason);
     }
     return false;
   }

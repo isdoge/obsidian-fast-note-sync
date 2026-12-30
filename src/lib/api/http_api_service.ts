@@ -699,7 +699,7 @@ export class HttpApiService {
     /**
      * 获取笔记历史详情
      */
-    async getNoteHistoryDetail(id: number): Promise<NoteHistoryDetail> {
+    async getNoteHistoryDetail(id: number, silent = false): Promise<NoteHistoryDetail> {
         const endpoint = `/api/note/history?id=${id}`;
 
         const { status, json } = await this.request(endpoint, {
@@ -709,7 +709,7 @@ export class HttpApiService {
         if (status !== 200 || !this.isSuccess(json)) {
             const res = json as ApiResponse<unknown>;
             const msg = res?.message || "Failed to fetch history detail";
-            showSyncNotice(msg);
+            if (!silent) showSyncNotice(msg);
             throw new Error(msg);
         }
 
@@ -870,13 +870,13 @@ export class HttpApiService {
     /**
      * 获取配置历史详情
      */
-    async getSettingHistoryDetail(id: number): Promise<NoteHistoryDetail> {
+    async getSettingHistoryDetail(id: number, silent = false): Promise<NoteHistoryDetail> {
         const endpoint = `/api/setting/history?id=${id}`;
         const { status, json } = await this.request(endpoint, { method: "GET" });
         if (status !== 200 || !this.isSuccess(json)) {
             const res = json as ApiResponse<unknown>;
             const msg = res?.message || "Failed to fetch setting history detail";
-            showSyncNotice(msg);
+            if (!silent) showSyncNotice(msg);
             throw new Error(msg);
         }
         const res = json as ApiResponse<NoteHistoryDetail>;
@@ -1508,20 +1508,12 @@ export class HttpApiService {
             pathHash: hashContent(path)
         });
         const endpoint = `/api/share?${params.toString()}`;
-        try {
-            const { status, json } = await this.request(endpoint, {
-                method: "GET"
-            });
-
-            if (status !== 200 || !this.isSuccess(json)) {
-                return null;
-            }
-            const res = json as ApiResponse<{ id: number, token: string, isPassword?: boolean, shortLink?: string, baseUrl?: string, expiresAt?: string }>;
-            return res.data;
-        } catch (e) {
-            dumpError("getShare error:", e);
-            return null;
-        }
+        const { status, json } = await this.request(endpoint, { method: "GET" });
+        const res = json as ApiResponse<{ id: number, token: string, isPassword?: boolean, shortLink?: string, baseUrl?: string, expiresAt?: string }>;
+        // The server explicitly reports no active share as 455. A failed lookup is not a create prompt.
+        if (status === 200 && (res?.code === 455 || res?.code === 480)) return null;
+        if (status !== 200 || !this.isSuccess(json) || !res.data?.id || !res.data.token) throw new Error("share_lookup_failed");
+        return res.data;
     }
 
     /**
@@ -1592,16 +1584,16 @@ export class HttpApiService {
     /**
      * 取消分享
      */
-    async cancelShare(path: string): Promise<boolean> {
+    async cancelShare(path: string, shareId?: number): Promise<boolean> {
         const endpoint = `/api/share`;
+        // The list ID identifies one share. Its URL and /api/share query expose a
+        // resource ID instead. Never fall back to a path if an ID was requested.
+        if (shareId !== undefined && (!Number.isSafeInteger(shareId) || shareId < 1)) return false;
+        const vault = this.plugin.settings.vault;
         try {
             const { status, json } = await this.request(endpoint, {
                 method: "DELETE",
-                body: JSON.stringify({
-                    path: path,
-                    pathHash: hashContent(path),
-                    vault: this.plugin.settings.vault
-                })
+                body: JSON.stringify(shareId === undefined ? { path, pathHash: hashContent(path), vault } : { id: shareId, vault })
             });
 
             if (status !== 200 || !this.isSuccess(json)) {

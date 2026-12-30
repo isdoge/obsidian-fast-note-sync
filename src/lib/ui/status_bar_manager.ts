@@ -23,7 +23,7 @@ export class StatusBarManager {
   private statusBarProgressBar: HTMLElement | null = null;
   private statusBarPct: HTMLElement | null = null;
   private statusBarCheck: HTMLElement | null = null;
-  // 失败项红点 / Failed-item red dot badge (现在改用只显示未解决的冲突笔记数量)
+  // 失败项红点 / Failed-item red dot badge (现在改用只显示未解决的冲突项数量)
   private statusBarFailedBadge: HTMLElement | null = null;
   // 只读 / 手动同步模式与令牌权限指示 / Mode and token-capability indicator
   private statusBarModeItem: HTMLElement | null = null;
@@ -43,6 +43,19 @@ export class StatusBarManager {
     this.plugin = plugin;
   }
 
+  private bindButton(el: HTMLElement, activate: (event?: MouseEvent) => void): void {
+    el.addClass("mod-clickable");
+    el.setAttribute("role", "button");
+    el.tabIndex = -1;
+    el.addEventListener("click", evt => { if (el.tabIndex === 0) activate(evt); });
+    el.addEventListener("keydown", (evt) => {
+      if (evt.key !== "Enter" && evt.key !== " ") return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      if (!evt.repeat && el.tabIndex === 0) activate();
+    });
+  }
+
   /**
    * Initialize status bar and pre-create DOM elements.
    * 初始化状态栏，并预先创建所有子 DOM 元素，消除闪烁。
@@ -52,6 +65,7 @@ export class StatusBarManager {
 
     this.statusBarItem = this.plugin.addStatusBarItem();
     this.statusBarItem.addClass("fns-hidden");
+    this.statusBarItem.tabIndex = -1;
     this.statusBarItem.addClass("fast-note-sync-status-bar-progress");
 
     // Create phase label (↑ / ↓) / 创建阶段标签
@@ -72,30 +86,36 @@ export class StatusBarManager {
     // Create percentage or text node / 创建百分比或文本节点
     this.statusBarPct = this.statusBarItem.createDiv("fast-note-sync-progress-text fns-progress-pct");
 
-    // Create failed-item red dot badge, hidden until there are unresolved conflicts.
-    // 创建失败项/冲突项红点，冲突数为 0 时隐藏。
-    this.statusBarFailedBadge = this.statusBarItem.createSpan("fns-status-bar-failed-badge fns-hidden");
-
-    // Clicking the status bar opens a live text dashboard; conflict resolution remains available there.
-    // 点击状态栏打开真实状态仪表盘，冲突解决入口仍保留。
-    this.statusBarItem.addEventListener("click", () => {
-      void (async () => {
-        const { SyncStatusModal } = await import("../../views/sync-status-modal");
-        new SyncStatusModal(this.plugin.app, this.plugin).open();
-      })();
+    // Separate buttons: a screen reader must never encounter a nested action.
+    const badge = this.statusBarFailedBadge = this.plugin.addStatusBarItem();
+    badge.addClass("fns-status-bar-failed-badge", "fns-hidden");
+    this.bindButton(badge, () => {
+      if (!this.plugin.syncState.conflictedPaths.size) return;
+      const epoch = this.plugin.connectionTargetEpoch;
+      void import("../../views/conflict-list-modal").then(({ ConflictListModal }) => {
+        if (this.statusBarFailedBadge === badge && !this.plugin.unloaded && !this.plugin.connectionTargetBlocked &&
+            epoch === this.plugin.connectionTargetEpoch && this.plugin.syncState.conflictedPaths.size) {
+          new ConflictListModal(this.plugin.app, this.plugin).open();
+        }
+      });
+    });
+    const progress = this.statusBarItem;
+    this.bindButton(progress, () => {
+      void import("../../views/sync-status-modal").then(({ SyncStatusModal }) => {
+        if (this.statusBarItem === progress && !this.plugin.unloaded) new SyncStatusModal(this.plugin.app, this.plugin).open();
+      });
     });
 
     // 只读 / 手动同步模式指示（无模式开启且令牌正常时隐藏）
     // Read-only / manual sync mode indicator (hidden when no mode is on and the token is fine)
     this.statusBarModeItem = this.plugin.addStatusBarItem();
     this.statusBarModeItem.addClass("fns-hidden");
-    this.statusBarModeItem.addClass("mod-clickable");
     this.statusBarModeItem.addClass("fns-status-bar-mode-item");
     this.statusBarModeIcon = this.statusBarModeItem.createSpan("fns-status-bar-mode-icon");
     this.statusBarModeText = this.statusBarModeItem.createSpan("fns-status-bar-mode-text");
     // 点击弹出同步菜单，可原地切换模式 / Click opens the sync menu to toggle in place
-    this.statusBarModeItem.addEventListener("click", (evt: MouseEvent) => {
-      this.plugin.menuManager?.showRibbonMenu(evt);
+    this.bindButton(this.statusBarModeItem, (evt) => {
+      this.plugin.menuManager?.showRibbonMenu(evt, this.statusBarModeItem);
     });
 
     // Render badge count on init // 初始化时进行一次红点计数更新
@@ -151,6 +171,7 @@ export class StatusBarManager {
 
     if (labels.length === 0) {
       this.statusBarModeItem.addClass("fns-hidden");
+      this.statusBarModeItem.tabIndex = -1;
       this.statusBarModeItem.removeAttribute("aria-label");
       this.statusBarModeItem.removeAttribute("title");
       this.statusBarModeText.setText("");
@@ -158,6 +179,7 @@ export class StatusBarManager {
     }
 
     this.statusBarModeItem.removeClass("fns-hidden");
+    this.statusBarModeItem.tabIndex = 0;
     this.statusBarModeText.setText(labels.join(" · "));
     this.statusBarModeItem.setAttribute("aria-label", tooltips.join("\n"));
     // 用原生 title 提供轻量提示，避免 Obsidian 大黑气泡遮挡邻近图标
@@ -171,6 +193,9 @@ export class StatusBarManager {
    * 卸载时移除状态栏。
    */
   unload(): void {
+    this.resetProgress();
+    this.statusBarFailedBadge?.remove();
+    this.statusBarFailedBadge = null;
     if (this.statusBarItem) {
       this.statusBarItem.remove();
       this.statusBarItem = null;
@@ -188,31 +213,21 @@ export class StatusBarManager {
    * 更新状态栏上的未解决冲突数量角标，排重且未解决前绝对不会消失。
    */
   updateConflictBadge(): void {
-    if (!this.statusBarFailedBadge) return;
+    const badge = this.statusBarFailedBadge;
+    if (!badge) return;
     const count = this.plugin.syncState.conflictedPaths?.size || 0;
-    if (count > 0) {
-      this.statusBarFailedBadge.removeClass("fns-hidden");
-      this.statusBarFailedBadge.setText(count > 99 ? "99+" : String(count));
-      
-      // Use native HTML title attribute on the badge span itself so it triggers a lightweight hover popup and never covers other icons
-      // 在角标 span 自身上使用标准 title 属性，提供轻量级的原生提示，彻底防范 Obsidian 黑色气泡过大覆盖其它邻近按钮
+    badge.tabIndex = count ? 0 : -1;
+    if (count) {
+      badge.removeClass("fns-hidden");
+      badge.setText(count > 99 ? "99+" : String(count));
       const tooltip = $("ui.conflict.tooltip", { count });
-      this.statusBarFailedBadge.setAttribute("title", tooltip);
-
-      if (this.statusBarItem) {
-        this.statusBarItem.removeClass("fns-hidden");
-        this.statusBarItem.removeAttribute("aria-label");
-      }
+      badge.setAttribute("title", tooltip);
+      badge.setAttribute("aria-label", tooltip);
     } else {
-      this.statusBarFailedBadge.addClass("fns-hidden");
-      this.statusBarFailedBadge.setText("");
-      this.statusBarFailedBadge.removeAttribute("title");
-      if (this.statusBarItem) {
-        this.statusBarItem.removeAttribute("aria-label");
-        if (!this.isSyncStatusEnabled() || this.state === 'hidden') {
-          this.statusBarItem.addClass("fns-hidden");
-        }
-      }
+      badge.addClass("fns-hidden");
+      badge.setText("");
+      badge.removeAttribute("title");
+      badge.removeAttribute("aria-label");
     }
   }
 
@@ -236,6 +251,7 @@ export class StatusBarManager {
     if (!this.statusBarItem) return;
     if (!this.isSyncStatusEnabled()) return;
     this.statusBarItem.removeClass("fns-hidden");
+    this.statusBarItem.tabIndex = 0;
     this.statusBarItem.addClass("fns-status-bar-progress");
   }
 
@@ -244,6 +260,7 @@ export class StatusBarManager {
     if (!this.statusBarItem) return;
     if (!this.isSyncStatusEnabled() || this.state === 'hidden') {
       this.statusBarItem.addClass("fns-hidden");
+      this.statusBarItem.tabIndex = -1;
       return;
     }
     this.showItem();
@@ -263,6 +280,8 @@ export class StatusBarManager {
         ? "ui.status.stage_quick_search"
         : "ui.status.stage_full_search");
     }
+    if (phase === "upload") return $("ui.status.stage_upload");
+    if (phase === "download") return $("ui.status.stage_download");
     return $("ui.status.stage_syncing");
   }
 
@@ -276,9 +295,10 @@ export class StatusBarManager {
 
   private refreshAria(): void {
     if (!this.statusBarItem) return;
-    const label = this.state === 'syncing'
+    const status = this.state === 'syncing'
       ? this.progressText(this.lastPct) + (this.currentDetail ? ` · ${this.currentDetail}` : '')
       : this.currentText;
+    const label = status;
     if (label) {
       this.statusBarItem.setAttribute("aria-label", label);
       // Native title is keyboard/mouse-readable without replacing the visible number.
@@ -343,7 +363,7 @@ export class StatusBarManager {
       if (status === 'completed') this.showCompleted();
       else if (status === 'failed') this.showFailed();
       else if (status === 'partial') this.applyTerminal($("ui.log.summary.title_partial"));
-      else if (status === 'timeout') this.applyTerminal($("ui.status.stalled_gave_up"));
+      else if (status === 'timeout') this.applyTerminal($("ui.log.summary.title_timeout"));
       else this.applyTerminal($("ui.status.cancelled"));
       return;
     }
@@ -412,11 +432,9 @@ export class StatusBarManager {
     this.statusBarPct?.setText("");
     this.statusBarItem.removeClass("fns-status-bar-progress");
     this.refreshAria();
-    if ((this.plugin.syncState.conflictedPaths?.size || 0) > 0) {
-      this.updateConflictBadge();
-    } else {
-      this.statusBarItem.addClass("fns-hidden");
-    }
+    this.statusBarItem.addClass("fns-hidden");
+    this.statusBarItem.tabIndex = -1;
+    this.updateConflictBadge();
   }
 
   /**

@@ -1,3 +1,4 @@
+import { connectFixture } from "./ux-connection-transaction.test.mjs";
 // Cold-start / reconnect config guard:
 // - live SettingModify must not be blind-sent before this connection's first *clean config* round;
 //   edits made inside the startupDelay window are remembered and replayed afterwards;
@@ -57,7 +58,8 @@ const helpers = new Proxy({
   hashContent,
   hashContentAsync: async (s) => hashContent(s),
   hashFileAsync: async (_app, p) => `h:${currentDisk.get(p)?.content ?? ""}`,
-  hashArrayBuffer: async () => "h:bin",
+  // Mirror the real helper: hash the bytes actually passed in (never a constant).
+  hashArrayBuffer: async (buf) => `h:${new TextDecoder().decode(buf)}`,
   getPluginDir: () => ".obsidian/plugins/fast-note-sync",
   getFileName: (p) => p.split("/").pop(),
   getDirNameOrEmpty: (p) => p,
@@ -748,7 +750,7 @@ ops.cleanupConfigReloadTimer();
     retryQueue: { clear() {} },
     async saveAndReloadServices() {},
   };
-  await vaultName.updateVaultName(plugin, "New");
+  await vaultName.updateVaultName(connectFixture(plugin), "New");
   assert.equal(plugin.settings.vault, "New");
   assert.equal(state.deferredConfigModifies.size, 0, "vault switch clears deferred config edits");
   assert.equal(state.configSyncedThisConnection, false, "vault switch resets configSyncedThisConnection (cold start for new vault)");
@@ -773,7 +775,7 @@ ops.cleanupConfigReloadTimer();
   const operatorHelpers = new Proxy({
     dump: noop, dumpError: noop, showSyncNotice: noop, configIsPathExcluded: () => false,
     isPathInConfigSyncDirs: () => true, getConfigSyncCustomDirs: () => [],
-    hashContent, hashContentAsync: async (s) => hashContent(s), hashArrayBuffer: async () => "h",
+    hashContent, hashContentAsync: async (s) => hashContent(s), hashArrayBuffer: async (buf) => `h:${new TextDecoder().decode(buf)}`,
     isLargeBinarySyncRisk: () => false, getSafeCtime: () => 1, normalizeServerTimestamp: (v) => v,
     getPluginDir: () => ".obsidian/plugins/fast-note-sync", formatFileSize: () => "",
     yieldToMain: async () => {}, sleep: async () => {},
@@ -1011,6 +1013,24 @@ ops.cleanupConfigReloadTimer();
   assert.deepEqual(legacyUpdate.hashWrites.slice(-1), [[VL, hashContent("fresh-value"), 5200, "fresh-value".length, undefined]]);
   assert.equal(legacyUpdate.plugin.lastSyncMtime.get(VL), 5200, "legacy normal virtual update records lastSyncMtime");
   assert.deepEqual(legacyUpdate.completed, [["setting", 16]]);
+}
+
+{
+  const {plugin, disk, completed, sent} = makePlugin({hasSynced:true,baselineMode:true});
+  const path = '.obsidian/scope.json';
+  disk.set(path,{content:LOCAL_EDIT,mtime:2000,ctime:1});
+  plugin.pendingConfigModifies.set(path,hashContent(LOCAL_EDIT));
+  const original=conflictStore.storeSyncConflict;
+  let calls=0;
+  conflictStore.storeSyncConflict=async()=>{calls++;plugin.settings.api='other';return false};
+  try {
+    await ops.receiveConfigSyncModify({path,content:REMOTE,contentHash:hashContent(REMOTE),mtime:5000,revision:'stale'},plugin);
+    assert.equal(calls,1);assert.equal(plugin.configSyncTasks.failed,0);assert.equal(completed.length,0);
+    plugin.ignoredConfigFiles.clear();plugin.pendingConfigModifies.clear();
+    await ops.receiveConfigUpload({path,pageIndex:1},plugin);
+    assert.equal(calls,1,'a stale payload must not be retried for a new target');
+    assert.ok(!sent.some(x=>x.data.content===REMOTE));
+  } finally {conflictStore.storeSyncConflict=original}
 }
 
 // ── 11. protectUnsyncedConfigConflict failure: failed++ + completed once, no cursor, frozen upload retry, recoverable, scope-safe ──

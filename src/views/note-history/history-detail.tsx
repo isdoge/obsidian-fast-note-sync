@@ -1,6 +1,5 @@
 import * as React from "react";
 
-import { LucideIcon } from "./lucide-icon";
 import { $ } from "../../i18n/lang";
 
 
@@ -15,7 +14,9 @@ interface HistoryDetailProps {
 export const HistoryDetail: React.FC<HistoryDetailProps> = ({ content, diffs, showOnlyDiff, showOriginal, path }) => {
     // 处理差异数据，将其转换为行
     const renderLines = () => {
-        if (showOriginal) {
+        if (showOnlyDiff && !diffs.some(diff => diff.Type !== 0)) return $("ui.history.identical");
+        if (showOriginal || !diffs.length) {
+            if (content === "") return $("ui.history_detail.empty_content");
             // 只显示内容，不显示差异
             const contentLines = content.split('\n');
             return contentLines.map((line, index) => (
@@ -51,7 +52,7 @@ export const HistoryDetail: React.FC<HistoryDetailProps> = ({ content, diffs, sh
                     currentLine = { segments: [], hasChange: false };
                 }
 
-                if (text !== "" || textLines.length === 1) {
+                if (text !== "" || index < textLines.length - 1) {
                     currentLine.segments.push({ type, text });
                     if (type !== 'normal') {
                         currentLine.hasChange = true;
@@ -94,43 +95,12 @@ export const HistoryDetail: React.FC<HistoryDetailProps> = ({ content, diffs, sh
         });
     };
 
-    const [copied, setCopied] = React.useState(false);
-
-    const handleCopy = () => {
-        void navigator.clipboard.writeText(content).then(() => {
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 2000);
-        });
-    };
-
     return (
         <div className="history-detail-container">
-            <div className="history-detail-header">
-                <div className="header-title">
-                    <LucideIcon icon="file-text" size={16} className="icon" />
-                    {showOriginal ? $("ui.history.content_pre") : $("ui.history.diff")}
-                </div>
-                {!showOriginal && (
-                    <div className="header-tags">
-                        <span className="tag-add">{$("ui.history.added")}</span>
-                        <span className="tag-delete">{$("ui.history.deleted")}</span>
-                    </div>
-                )}
-            </div>
-            <div className="history-detail-content">
+            <div className="history-detail-content" tabIndex={0} role="region" aria-label={path}>
                 <div className="history-detail-path">
                     <span>{path}</span>
                 </div>
-                {showOriginal && (
-                    <button
-                        className={`content-copy-btn ${copied ? 'is-copied' : ''}`}
-                        onClick={handleCopy}
-                        title={$("ui.history.copy")}
-                    >
-                        <LucideIcon icon={copied ? "check" : "copy"} size={14} />
-                        {copied ? $("ui.history.copied") : $("ui.history.copy")}
-                    </button>
-                )}
                 {renderLines()}
             </div>
         </div>

@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 // #200: differentiate clipboard unavailable / read failed / invalid config,
-// and support manual JSON paste through the same parse/validate/save pipeline.
+// and support manual JSON paste through the same parse/validate/stage pipeline.
 const root = path.resolve(import.meta.dirname, "..");
 const sourcePath = path.join(root, "src", "views", "settings-view.tsx");
 const source = fs.readFileSync(sourcePath, "utf8");
@@ -81,7 +81,7 @@ function loadSettingsViewModule(navigatorValue = {}) {
     renderComponent(Component, props) {
       hookIndex = 0;
       refIndex = 0;
-      return Component(props);
+      return Component({ ...props, preparePaste: () => config => { props.plugin.staged = config; return true; } });
     },
   };
 }
@@ -209,16 +209,16 @@ for (const invalidText of [
     },
   });
   assert.equal(result.status, "success");
-  assert.equal(result.message, "setting.remote.paste_success");
-  assert.equal(plugin.settings.api, "https://sync.example.com");
-  assert.equal(plugin.settings.apiToken, "secret-token");
-  assert.equal(plugin.settings.vault, "Notes");
-  assert.equal(plugin.wsSettingChange, true);
-  assert.equal(plugin.clipboardReadTip, "setting.remote.paste_success");
-  assert.deepEqual(getCounts(), { saveCalls: 1, clearSyncTimeCalls: 1, refreshCalls: 1 });
+  assert.equal(result.message, "ui.connection_draft.pasted");
+  assert.equal(result.config.api, "https://sync.example.com");
+  assert.ok(result.config.apiToken === JSON.parse(validJson.trim()).apiToken);
+  assert.equal(result.config.vault, "Notes");
+  assert.equal(plugin.settings.api, "https://old.example.com");
+  assert.equal(plugin.wsSettingChange, false);
+  assert.deepEqual(getCounts(), { saveCalls: 0, clearSyncTimeCalls: 0, refreshCalls: 0 });
 }
 
-// 5. Manual paste uses the exact same importRemoteConfigFromText validation & save pipeline
+// 5. Manual paste uses the exact same importRemoteConfigFromText validation & staging pipeline
 {
   const { plugin, getCounts } = createPluginFixture();
   const invalidResult = await mod.importRemoteConfigFromText(plugin, "{bad json");
@@ -231,21 +231,21 @@ for (const invalidText of [
     JSON.stringify({ api: "https://manual.example.com", apiToken: "manual-token", vault: "ManualVault" })
   );
   assert.equal(validResult.status, "success");
-  assert.equal(validResult.message, "setting.remote.paste_success");
-  assert.equal(plugin.settings.api, "https://manual.example.com");
-  assert.equal(plugin.settings.apiToken, "manual-token");
-  assert.equal(plugin.settings.vault, "ManualVault");
-  assert.equal(plugin.wsSettingChange, true);
-  assert.deepEqual(getCounts(), { saveCalls: 1, clearSyncTimeCalls: 1, refreshCalls: 1 });
+  assert.equal(validResult.message, "ui.connection_draft.pasted");
+  assert.equal(validResult.config.api, "https://manual.example.com");
+  assert.equal(validResult.config.vault, "ManualVault");
+  assert.equal(plugin.settings.api, "https://old.example.com");
+  assert.equal(plugin.wsSettingChange, false);
+  assert.deepEqual(getCounts(), { saveCalls: 0, clearSyncTimeCalls: 0, refreshCalls: 0 });
 }
 
-// 6. SettingsView component UI flow: unavailable clipboard opens manual textarea, invalid keeps it open, valid applies & closes
+// 6. SettingsView component UI flow: unavailable clipboard opens masked field, invalid keeps it open, valid applies & closes
 {
   const ui = loadSettingsViewModule({});
   const { plugin, getCounts } = createPluginFixture();
 
   let tree = ui.renderComponent(ui.exports.SettingsView, { plugin });
-  assert.equal(findNodes(tree, n => n.type === "textarea").length, 0, "manual textarea is hidden initially");
+  assert.equal(findNodes(tree, n => n.type === "input" && n.props.type === "password").length, 0, "masked field is hidden initially");
 
   const pasteBtn = findNodes(tree, n => n.type === "button" && n.props?.className === "fns-premium-btn")[0];
   pasteBtn.props.onClick();
@@ -255,8 +255,8 @@ for (const invalidText of [
   const toast1 = findNodes(tree, n => typeof n.props?.className === "string" && n.props.className.includes("fns-paste-toast"))[0];
   assert.equal(toast1.props.children, "setting.remote.clipboard_unavailable");
   assert(toast1.props.className.includes("is-error"));
-  const textarea1 = findNodes(tree, n => n.type === "textarea")[0];
-  assert(textarea1, "manual textarea appears when clipboard API is unavailable");
+  const textarea1 = findNodes(tree, n => n.type === "input" && n.props.type === "password")[0];
+  assert(textarea1, "masked field appears when clipboard API is unavailable");
 
   // Type invalid JSON and click Apply -> keeps textarea open & shows invalid_config tip
   textarea1.props.onChange({ target: { value: "{\"api\": \"only-api\"}" } });
@@ -268,10 +268,10 @@ for (const invalidText of [
   tree = ui.renderComponent(ui.exports.SettingsView, { plugin });
   const toast2 = findNodes(tree, n => typeof n.props?.className === "string" && n.props.className.includes("fns-paste-toast"))[0];
   assert.equal(toast2.props.children, "setting.remote.invalid_config");
-  const textarea2 = findNodes(tree, n => n.type === "textarea")[0];
+  const textarea2 = findNodes(tree, n => n.type === "input" && n.props.type === "password")[0];
   assert.equal(textarea2.props.value, "{\"api\": \"only-api\"}", "manual input text is preserved on invalid config");
 
-  // Fix JSON and click Apply -> saves config, closes manual textarea, updates toast
+  // Fix JSON and click Apply -> stages config, closes masked field, updates toast
   textarea2.props.onChange({
     target: { value: JSON.stringify({ api: "https://ui.example.com", apiToken: "ui-tok", vault: "UiVault" }) },
   });
@@ -281,12 +281,13 @@ for (const invalidText of [
   await new Promise(resolve => setImmediate(resolve));
 
   tree = ui.renderComponent(ui.exports.SettingsView, { plugin });
-  assert.equal(findNodes(tree, n => n.type === "textarea").length, 0, "manual textarea closes after successful apply");
+  assert.equal(findNodes(tree, n => n.type === "input" && n.props.type === "password").length, 0, "masked field closes after successful apply");
   const toast3 = findNodes(tree, n => typeof n.props?.className === "string" && n.props.className.includes("fns-paste-toast"))[0];
-  assert.equal(toast3.props.children, "setting.remote.paste_success");
+  assert.equal(toast3.props.children, "ui.connection_draft.pasted");
   assert(!toast3.props.className.includes("is-error"));
-  assert.equal(plugin.settings.api, "https://ui.example.com");
-  assert.deepEqual(getCounts(), { saveCalls: 1, clearSyncTimeCalls: 1, refreshCalls: 1 });
+  assert.equal(plugin.staged.api, "https://ui.example.com");
+  assert.equal(plugin.settings.api, "https://old.example.com");
+  assert.deepEqual(getCounts(), { saveCalls: 0, clearSyncTimeCalls: 0, refreshCalls: 0 });
 }
 
 console.log("Settings clipboard paste: unavailable/denied/invalid distinction, manual import, and UI flow passed");

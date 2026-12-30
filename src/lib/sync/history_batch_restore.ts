@@ -200,15 +200,24 @@ export function sameVaultSignature(a?: VaultSignature | null, b?: VaultSignature
  * Reconstruct the content after this history version's modification (what the server
  * restore endpoint writes back after applying the patch): keep equal and inserted text.
  */
-export function historyRestoredContent(detail: Pick<NoteHistoryDetail, "content" | "diffs"> | null | undefined): string {
-  const content = typeof detail?.content === "string" ? detail.content : "";
-  const diffs = Array.isArray(detail?.diffs) ? detail.diffs : [];
+export function historyRestoredContent(
+  detail: Pick<NoteHistoryDetail, "content" | "diffs"> | null | undefined,
+  mode: "note" | "setting" = "note",
+): string {
+  // A missing field is never an empty snapshot. The note DTO carries the
+  // pre-image; the setting DTO carries the post-image. Check the corresponding
+  // side of the diff before returning a version, including a deletion to "".
+  if (typeof detail?.content !== "string" || !Array.isArray(detail.diffs)) throw Error("Invalid history");
+  const {content, diffs} = detail;
   if (diffs.length === 0) return content;
+  let before = "";
   let result = "";
   for (const diff of diffs) {
-    if (!diff) continue;
-    if ((diff.Type === 0 || diff.Type === 1) && typeof diff.Text === "string") result += diff.Text;
+    if (typeof diff?.Text !== "string" || ![-1, 0, 1].includes(diff.Type)) throw Error("Invalid history diff");
+    if (diff.Type !== 1) before += diff.Text;
+    if (diff.Type !== -1) result += diff.Text;
   }
+  if (content !== (mode === "note" ? before : result)) throw Error("Inconsistent history diff");
   return result;
 }
 
@@ -475,7 +484,8 @@ export async function previewBatchRestore(
         continue;
       }
       const detail = await service.getNoteHistoryDetail(target.id);
-      if (!detail || detail.id !== target.id) {
+      if (!detail || detail.id !== target.id || detail.version !== target.version || detail.path !== target.path
+          || detail.noteId !== target.noteId || detail.vaultId !== target.vaultId || detail.createdAt !== target.createdAt) {
         items.push({ path, status: "unavailable", reason: "error", localHash });
         continue;
       }
@@ -529,12 +539,16 @@ export function historyRestoreBackupPath(plugin: FastSync, batchId: string, path
 async function ensureAdapterDir(
   adapter: { exists(path: string): Promise<boolean>; mkdir(path: string): Promise<void> },
   dir: string,
+  guard?: () => void,
 ): Promise<void> {
   const parts = dir.split("/").filter(Boolean);
   let current = "";
   for (const part of parts) {
     current = current ? `${current}/${part}` : part;
-    if (!(await adapter.exists(current))) await adapter.mkdir(current);
+    if (!(await adapter.exists(current))) {
+      guard?.();
+      await adapter.mkdir(current);
+    }
   }
 }
 
@@ -543,10 +557,11 @@ async function ensureAdapterDir(
  * Write a local backup and verify by reading it back; a mismatch throws and the caller
  * must stop before restoring.
  */
-export async function writeHistoryRestoreBackup(plugin: FastSync, backupPath: string, content: string): Promise<void> {
+export async function writeHistoryRestoreBackup(plugin: FastSync, backupPath: string, content: string, guard?: () => void): Promise<void> {
   const adapter = plugin.app.vault.adapter;
   const slash = backupPath.lastIndexOf("/");
-  if (slash > 0) await ensureAdapterDir(adapter, backupPath.slice(0, slash));
+  if (slash > 0) await ensureAdapterDir(adapter, backupPath.slice(0, slash), guard);
+  guard?.();
   await adapter.write(backupPath, content);
   const verify = await adapter.read(backupPath);
   if (verify !== content) throw new Error("backup_verify_failed");
@@ -577,11 +592,12 @@ async function checkTargetStillSame(
   let detail: NoteHistoryDetail;
   try {
     detail = await service.getNoteHistoryDetail(item.target.id);
+    if (!detail || detail.id !== item.target.id || detail.noteId !== current.noteId || detail.path !== current.path
+        || detail.vaultId !== current.vaultId || historyRestoredContent(detail) !== item.previewContent) return false;
+    return historyDetailDigest(detail) === item.detailDigest;
   } catch {
     return false;
   }
-  if (!detail || detail.id !== item.target.id) return false;
-  return historyDetailDigest(detail) === item.detailDigest;
 }
 
 /**

@@ -61,6 +61,8 @@ export class SyncHealthModal extends Modal {
     row($("ui.health.retry_count"), String(snapshot.retryCount));
     row($("ui.health.conflict_count"), String(snapshot.conflictCount));
     row($("ui.health.failed_count"), String(snapshot.failedCount));
+    row($("ui.dashboard.failures"), String(snapshot.unreadCount));
+    row($("ui.health.unresolved"), String(snapshot.unresolvedCount));
 
     if (snapshot.repairPending > 0) {
       this.contentEl.createEl("p", {
@@ -94,7 +96,7 @@ export class SyncHealthModal extends Modal {
 
   private stateOf(snapshot: ReturnType<typeof readSyncHealthSnapshot>): string {
     if (!snapshot.cacheReady) return "checking";
-    if (snapshot.repairPending > 0 || snapshot.conflictCount > 0 || snapshot.failedCount > 0) return "risk";
+    if (snapshot.repairPending > 0 || snapshot.conflictCount > 0 || snapshot.unresolvedCount > 0) return "risk";
     return "healthy";
   }
 
@@ -104,7 +106,7 @@ export class SyncHealthModal extends Modal {
       ? $("ui.repair.running")
       : $("ui.health.status_repair_pending");
     if (snapshot.conflictCount > 0) return $("ui.health.status_conflicts");
-    if (snapshot.failedCount > 0) return $("ui.health.status_failures");
+    if (snapshot.unresolvedCount > 0) return $("ui.health.status_failures");
     return $("ui.health.status_healthy");
   }
 

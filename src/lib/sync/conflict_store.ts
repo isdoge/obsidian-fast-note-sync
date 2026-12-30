@@ -35,6 +35,8 @@ export const CONFLICT_REASON_BASELINE_UNVERIFIED = "baseline_unverified";
 export const CONFLICT_REASON_SERVER_MISSING = "server_missing";
 export const CONFLICT_REASON_REVISION_CHANGED = "revision_changed";
 
+// Resets wait for already-started adapter writes. Writers waiting for a reset are not yet registered.
+const writing = new WeakMap<FastSync, Set<Promise<void>>>();
 const KNOWN_KINDS = new Set<string>([CONFLICT_KIND_NOTE, CONFLICT_KIND_FILE, CONFLICT_KIND_SETTING, CONFLICT_KIND_FOLDER]);
 
 /** 冲突元数据（扩展阶段 B 的 ConflictBackupMeta）/ Conflict metadata extending stage-B's ConflictBackupMeta */
@@ -180,7 +182,14 @@ function pauseUploadsForPath(plugin: FastSync, path: string): void {
  * Returns false for an invalid payload (no path) or when the metadata could not be persisted;
  * callers must not account for it in either case.
  */
-export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise<boolean> {
+export async function storeSyncConflict(plugin: FastSync, raw: unknown, callerLogsFailure = false): Promise<boolean> {
+  const {api, apiToken, vault} = plugin.settings;
+  const endpoint = plugin.runApi;
+  const epoch = plugin.connectionTargetEpoch;
+  const logScope = SyncLogManager.getInstance().currentScope?.();
+  const current = () => !plugin.connectionTargetBlocked && !plugin.unloaded && epoch === plugin.connectionTargetEpoch &&
+    api === plugin.settings.api && apiToken === plugin.settings.apiToken && vault === plugin.settings.vault &&
+    endpoint === plugin.runApi && logScope === SyncLogManager.getInstance().currentScope?.();
   const conflict = normalizeConflict(raw);
   if (!conflict || conflict.path === "") {
     dump("[Conflict] Ignoring SyncConflict without a path", raw);
@@ -196,7 +205,13 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
   // An old-target conflict cleanup triggered by a scope change may still be running; await it so
   // the stale cleanup cannot interleave with this new record
   await awaitPendingConflictReset(plugin);
+  if (!current()) return false;
 
+  const writes = writing.get(plugin) ?? new Set<Promise<void>>();
+  writing.set(plugin, writes);
+  let release!: () => void;
+  const done = new Promise<void>(resolve => { release = resolve; });
+  writes.add(done);
   let metaPersisted = false;
   try {
     const adapter = plugin.app.vault.adapter;
@@ -224,23 +239,28 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
         if (kind === CONFLICT_KIND_SETTING) {
           const decoded = decodeConfigContent(conflict.serverContent);
           if (decoded.kind === "binary") {
+            if (!current()) return false;
             await adapter.writeBinary(remoteBackupPath, decoded.bytes);
             isBinary = true;
           } else {
+            if (!current()) return false;
             await adapter.write(remoteBackupPath, decoded.text);
           }
         } else {
+          if (!current()) return false;
           await adapter.write(remoteBackupPath, conflict.serverContent);
         }
         hasServerContent = true;
       } else if (!hashNamesContent) {
         // 空文本是合法的远端版本（哈希 "0"）：写一个空文件，绝不当成“没有内容”
         // An empty body is a legal remote version (hash "0"): write an empty file, never "absent"
+        if (!current()) return false;
         await adapter.write(remoteBackupPath, "");
         hasServerContent = true;
       }
     }
     if (!hasServerContent && await adapter.exists(remoteBackupPath)) {
+      if (!current()) return false;
       await adapter.remove(remoteBackupPath);
     }
 
@@ -248,8 +268,10 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
     // baseMissing=true 时清除任何残留 base
     // A real empty base is written as an empty file; baseMissing=true removes any stale base
     if (!conflict.baseMissing) {
+      if (!current()) return false;
       await adapter.write(baseBackupPath, conflict.baseContent);
     } else if (await adapter.exists(baseBackupPath)) {
+      if (!current()) return false;
       await adapter.remove(baseBackupPath);
     }
 
@@ -274,10 +296,14 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
         ? { localHashAtDetection }
         : (previous?.localHashAtDetection ? { localHashAtDetection: previous.localHashAtDetection } : {})),
     };
+    if (!current()) return false;
     await writeConflictMeta(plugin, path, meta);
     metaPersisted = true;
   } catch (error) {
     dumpError(`[Conflict] Failed to persist conflict metadata: ${path}`, error);
+  } finally {
+    writes.delete(done);
+    release();
   }
 
   // 元数据没落盘就不能进集合：否则启动自愈会把这条“没有 meta”的记录当成残留删掉，
@@ -285,10 +311,14 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
   // Without metadata the path must stay out of the set: startup self-heal would treat the record
   // as a leftover and drop it, while the badge and upload pause would linger until then.
   if (!metaPersisted) {
+    if (!callerLogsFailure && current()) {
+      SyncLogManager.getInstance().addLog("error", "ConflictBackupFailed", undefined, "error", path);
+    }
     dumpError(`[Conflict] Conflict metadata was not persisted; keeping the path out of the conflict list: ${path}`);
     return false;
   }
 
+  if (!current()) return false;
   plugin.syncState.conflictedPaths.add(path);
   plugin.syncState.newConflictedPathsThisRound.add(path);
   plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
@@ -299,14 +329,9 @@ export async function storeSyncConflict(plugin: FastSync, raw: unknown): Promise
   const type = conflictKindToSyncType(kind);
   counts?.set(type, (counts.get(type) ?? 0) + 1);
 
-  SyncLogManager.getInstance().addLog(
-    "receive",
-    "SyncConflict",
-    JSON.stringify({ kind, reason: conflict.reason, serverRevision: conflict.serverRevision, serverDeleted: conflict.serverDeleted }),
-    "error",
-    path,
-    plugin.settings.vault,
-  );
+  SyncLogManager.getInstance().recordConflict?.("SyncConflict", path, kind,
+    conflict.reason || (conflict.baseMissing ? CONFLICT_REASON_NO_BASELINE : CONFLICT_REASON_BOTH_MODIFIED),
+    conflict.serverRevision, logScope);
   return true;
 }
 
@@ -388,6 +413,8 @@ export async function pruneInvalidConflictRecords(plugin: FastSync): Promise<num
  * its retry flag on failure.
  */
 export async function resetConflictRecords(plugin: FastSync): Promise<boolean> {
+  const active = writing.get(plugin);
+  if (active?.size) await Promise.all([...active]);
   const paths = plugin.syncState.conflictedPaths;
   paths?.clear();
   plugin.localStorageManager.setConflictedPaths(new Set());
@@ -441,6 +468,9 @@ export async function awaitPendingConflictReset(plugin: FastSync): Promise<void>
 /** 清除一条冲突的记录状态（不动本地/远端内容）/ Clear the recorded state (does not touch content) */
 export function clearConflictState(plugin: FastSync, rawPath: string, options: { keepBackup?: boolean } = {}): void {
   const path = normalizePath(rawPath);
+  const logs = SyncLogManager.getInstance();
+  const entry = logs.latestForPath?.(path);
+  if (entry && plugin.syncState.conflictedPaths.has(path)) logs.resolveConflict(entry);
   plugin.syncState.conflictedPaths.delete(path);
   plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
   plugin.statusBarManager?.updateConflictBadge?.();

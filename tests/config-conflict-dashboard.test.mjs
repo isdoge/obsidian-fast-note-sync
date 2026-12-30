@@ -62,6 +62,7 @@ const { readDashboardSnapshot, formatDashboardTime } = loadModule("src/views/syn
     return { readSyncModes: settings => ({ readonly: settings.readonlySyncEnabled === true, manual: settings.manualSyncEnabled === true }) };
   }
   if (id === "../lib/sync/sync_log_manager") return {};
+  if (id === "../lib/ui/log_rows") return {};
   throw new Error(`Unexpected dashboard dependency: ${id}`);
 });
 

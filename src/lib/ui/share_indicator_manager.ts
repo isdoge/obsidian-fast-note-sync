@@ -119,7 +119,20 @@ export class ShareIndicatorManager {
         });
     }
 
+    /** Called under the connection write lock. The new file already has an empty cache. */
+    resetForConnection(): void {
+        this.sharedPaths.clear();
+        this.plugin.settings.sharedPaths = [];
+        if (this._isFilterActive) {
+            this._isFilterActive = false;
+            activeDocument.body.removeClass('fns-filter-active');
+        }
+        this.updateAllElements();
+        this.plugin.menuManager?.updateShareIconColor();
+    }
+
     updateSharedPaths(paths: string[]): void {
+        if (this.plugin.unloaded || this.plugin.connectionTargetBlocked) return;
         this.sharedPaths = new Set(paths);
         this.plugin.settings.sharedPaths = paths;
         void this.plugin.saveSettings();
@@ -135,15 +148,18 @@ export class ShareIndicatorManager {
             // 新增：仅在 WebSocket 认证通过（确保服务端连通）时才获取分享列表
             if (!this.plugin.websocket.isAuth) return;
 
+            const epoch = this.plugin.connectionTargetEpoch;
+            const endpoint = this.plugin.runApi;
             const paths = await this.plugin.api.getSharePaths();
-            if (paths === null) return;
+            if (paths === null || this.plugin.unloaded || this.plugin.connectionTargetBlocked ||
+                epoch !== this.plugin.connectionTargetEpoch || endpoint !== this.plugin.runApi) return;
 
             const newSet = new Set(paths);
             if (this.sharedPaths.size === newSet.size && paths.every(p => this.sharedPaths.has(p))) return;
 
             this.sharedPaths = newSet;
             this.plugin.settings.sharedPaths = paths;
-            await this.plugin.saveData(this.plugin.settings);
+            await this.plugin.saveSettings();
             this.updateAllElements();
         } finally {
             this.isSyncing = false;
@@ -151,17 +167,19 @@ export class ShareIndicatorManager {
     }
 
     async addSharedPath(path: string): Promise<void> {
+        if (this.plugin.unloaded || this.plugin.connectionTargetBlocked) return;
         this.sharedPaths.add(path);
         this.plugin.settings.sharedPaths = Array.from(this.sharedPaths);
-        await this.plugin.saveData(this.plugin.settings);
+        await this.plugin.saveSettings();
         this.updateAllElements();
         this.plugin.menuManager?.updateShareIconColor();
     }
 
     async removeSharedPath(path: string): Promise<void> {
+        if (this.plugin.unloaded || this.plugin.connectionTargetBlocked || !this.sharedPaths.has(path)) return;
         this.sharedPaths.delete(path);
         this.plugin.settings.sharedPaths = Array.from(this.sharedPaths);
-        await this.plugin.saveData(this.plugin.settings);
+        await this.plugin.saveSettings();
         this.updateAllElements();
         this.plugin.menuManager?.updateShareIconColor();
         

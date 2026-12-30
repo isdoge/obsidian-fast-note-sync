@@ -26,6 +26,10 @@ const helpers = new Proxy({ configIsPathExcluded: p => p.includes('/excluded/'),
   isPathInConfigSyncDirs: () => true, isInWhitelist: () => false,
   getFileName: p => p.split('/').pop(), getDirNameOrEmpty: p => p,
   isLargeBinarySyncRisk: size => size > 50 * 1024 * 1024,
+  hashArrayBuffer: async buffer => {
+    assert.equal(buffer, bytes.buffer, 'hash the same bytes as the uploaded dictionary');
+    return 'dictionary-hash';
+  },
   hashFileAsync: async () => 'dictionary-hash', hashContent: text => `hash:${text}`,
   getSafeCtime: stat => stat.mtime,
 }, { get: (t, k) => t[k] ?? noop });

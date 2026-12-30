@@ -470,5 +470,102 @@ const ops = loadModule("src/lib/sync/operator_note.ts", (id) => {
       assert.equal(cfgMgr.takeResolvedSubmit(".obsidian/c.json"), null, "storeSyncConflict: 530 clears setting resolvedSubmit");
     }
   }
+
+  // B1-01f 回归：当已有更新的 v2 在途时，迟到的 v1 ACK（contentHash 不匹配）必须被忽略
+  // 不触发重复补传、不改写基线/哈希、不清 pending、不消费 resolvedSubmit 或页号、不释放槽位/记完成
+  for (const baselineMode of [true, false]) {
+    const label = baselineMode ? "baseline" : "legacy";
+    // Note
+    {
+      const sent = [];
+      let released = 0;
+      let completed = 0;
+      const content = "V2 BODY";
+      const v2Hash = `h:${content}`;
+      const file = new MockTFile("notes/stale.md", { size: content.length, mtime: 20, ctime: 1 });
+      const manager = fresh(FileHashManager);
+      manager.setConfirmedBaseline("notes/stale.md", "h:V1", "rev-1", 10, 2);
+      manager.recordResolvedSubmit("notes/stale.md", v2Hash, "rev-1");
+      const plugin = {
+        settings: { ...settings, syncEnabled: true, readonlySyncEnabled: false, vault: "v" },
+        app: { vault: { getFileByPath: (p) => (p === file.path ? file : null), read: async () => content, modify: async () => undefined } },
+        lockManager: { withLock: async (_k, fn) => fn() },
+        websocket: { SendMessage: async (action, data) => { sent.push([action, data]); } },
+        syncState: { conflictedPaths: new Set(), newConflictedPathsThisRound: new Set(), newUnalignedPathsThisRound: new Set(), pendingNotePushPageIndex: new Map([["notes/stale.md", 3]]) },
+        fileHashManager: manager, lastSyncMtime: new Map(), lastSyncPathDeleted: new Set(),
+        pendingNoteModifies: new Map([["notes/stale.md", v2Hash]]), pendingNoteDeleteAcks: new Set(),
+        localStorageManager: { getMetadata: () => 0, setMetadata: noop, savePending: noop },
+        concurrencyLimiter: { waitForSlot: async () => true, releaseSlot: () => { released++; } },
+        addIgnoredFile: noop, removeIgnoredFile: noop, isIgnoredFile: () => false,
+        recordSyncCompleted: () => { completed++; },
+        isSyncBaselineModeEnabled: () => baselineMode,
+      };
+      await ops.receiveNoteModifyAck({ path: "notes/stale.md", contentHash: "h:V1", revision: "rev-1", lastTime: 100 }, plugin);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(sent.length, 0, `note(${label}): stale v1 ACK must not schedule follow-up upload`);
+      assert.equal(plugin.pendingNoteModifies.get("notes/stale.md"), v2Hash, `note(${label}): pending v2 kept`);
+      assert.equal(manager.getBaselineRevision("notes/stale.md"), "rev-1", `note(${label}): baseline unchanged`);
+      assert.equal(manager.getPathHash("notes/stale.md"), "h:V1", `note(${label}): hash must not jump to v2 on stale v1 ACK`);
+      assert.equal(plugin.syncState.pendingNotePushPageIndex.get("notes/stale.md"), 3, `note(${label}): push page index kept`);
+      assert.equal(released, 0, `note(${label}): slot must not be released early`);
+      assert.equal(completed, 0, `note(${label}): completion must not be counted early`);
+
+      await ops.receiveNoteModifyAck({ path: "notes/stale.md", contentHash: v2Hash, revision: "rev-2", lastTime: 200 }, plugin);
+      assert.equal(plugin.pendingNoteModifies.has("notes/stale.md"), false, `note(${label}): matching v2 ACK clears pending`);
+      assert.equal(released, 1, `note(${label}): matching v2 ACK releases slot`);
+      assert.equal(completed, 1, `note(${label}): matching v2 ACK records completion`);
+    }
+
+    // Config
+    {
+      const sent = [];
+      let released = 0;
+      let completed = 0;
+      const cfgPath = ".obsidian/stale.json";
+      const diskBody = '{"v":2}';
+      const v2Hash = "h:disk";
+      const manager = fresh(ConfigHashManager);
+      manager.setConfirmedBaseline(cfgPath, "h:V1", "rev-1", 10, 7);
+      manager.recordResolvedSubmit(cfgPath, v2Hash, "rev-1");
+      const plugin = {
+        settings: { ...settings, syncEnabled: true, configSyncEnabled: true, readonlySyncEnabled: false, vault: "v" },
+        app: {
+          vault: {
+            adapter: {
+              exists: async () => true,
+              stat: async () => ({ mtime: 20, size: diskBody.length }),
+              read: async () => diskBody,
+              readBinary: async () => new TextEncoder().encode(diskBody).buffer,
+            },
+            getName: () => "v",
+          },
+        },
+        lockManager: { withLock: async (_k, fn) => fn() },
+        websocket: { SendMessage: async (action, data) => { sent.push([action, data]); } },
+        syncState: { conflictedPaths: new Set(), pendingConfigPushPageIndex: new Map([[cfgPath, 4]]) },
+        localStorageManager: { syncPathPrefix: "virtual:", getMetadata: () => 0, setMetadata: noop, savePending: noop, loadPending: () => new Map() },
+        concurrencyLimiter: { waitForSlot: async () => true, releaseSlot: () => { released++; } },
+        addIgnoredConfigFile: noop, removeIgnoredConfigFile: noop,
+        recordSyncCompleted: () => { completed++; },
+        pendingConfigModifies: new Map([[cfgPath, v2Hash]]), pendingConfigDeleteAcks: new Set(),
+        configHashManager: manager,
+        isSyncBaselineModeEnabled: () => baselineMode,
+      };
+      await configOps.receiveConfigModifyAck({ path: cfgPath, contentHash: "h:V1", revision: "rev-1", lastTime: 100 }, plugin);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(sent.length, 0, `config(${label}): stale v1 ACK must not schedule follow-up upload`);
+      assert.equal(plugin.pendingConfigModifies.get(cfgPath), v2Hash, `config(${label}): pending v2 kept`);
+      assert.equal(manager.getBaselineRevision(cfgPath), "rev-1", `config(${label}): baseline unchanged`);
+      assert.equal(manager.getPathHash(cfgPath), "h:V1", `config(${label}): hash must not jump to v2 on stale v1 ACK`);
+      assert.equal(plugin.syncState.pendingConfigPushPageIndex.get(cfgPath), 4, `config(${label}): push page index kept`);
+      assert.equal(released, 0, `config(${label}): slot must not be released early`);
+      assert.equal(completed, 0, `config(${label}): completion must not be counted early`);
+
+      await configOps.receiveConfigModifyAck({ path: cfgPath, contentHash: v2Hash, revision: "rev-2", lastTime: 200 }, plugin);
+      assert.equal(plugin.pendingConfigModifies.has(cfgPath), false, `config(${label}): matching v2 ACK clears pending`);
+      assert.equal(released, 1, `config(${label}): matching v2 ACK releases slot`);
+      assert.equal(completed, 1, `config(${label}): matching v2 ACK records completion`);
+    }
+  }
 }
 console.log("baseline-ack-race.test.mjs: late-Ack snapshot confirmation, follow-up upload, remote-scope isolation and no-change conflict-resolution acks passed");

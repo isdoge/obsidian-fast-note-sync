@@ -26,6 +26,7 @@ for (const file of localeFiles) locales.set(file, loadLocale(file));
 const en = locales.get("en.ts");
 
 const isNewUiKey = key =>
+  key.startsWith("ui.connection_draft.") ||
   key.startsWith("ui.setup.") ||
   key.startsWith("ui.tools.test") ||
   key.startsWith("setting.support.copy_fault_diagnostics") ||
@@ -88,13 +89,14 @@ for (const localeName of ["en", "zh-cn", "zh-tw", "ja", "ko"]) {
 // Every literal translation key referenced by the new UI code must exist in all locales.
 const uiSources = [
   "src/views/setup-guide.ts",
+  "src/views/settings-view.tsx",
   "src/lib/ui/connection_test.ts",
   "src/lib/utils/fault_diagnostics.ts",
   "src/lib/settings/setup_apply.ts",
   "src/setting.tsx",
   "src/main.ts",
 ];
-const keyPattern = /["']((?:ui\.setup\.[A-Za-z0-9_]+|ui\.tools\.test[A-Za-z0-9_]+|setting\.support\.(?:copy_fault_diagnostics(?:_desc|_failed)?|fault_diagnostics_copied)|setting\.remote\.connection_tools(?:_desc)?))["']/g;
+const keyPattern = /["']((?:ui\.(?:setup|connection_draft)\.[A-Za-z0-9_]+|ui\.tools\.test[A-Za-z0-9_]+|setting\.support\.(?:copy_fault_diagnostics(?:_desc|_failed)?|fault_diagnostics_copied)|setting\.remote\.connection_tools(?:_desc)?))["']/g;
 const referenced = new Set();
 for (const relative of uiSources) {
   const source = fs.readFileSync(path.join(root, relative), "utf8");

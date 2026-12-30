@@ -1,6 +1,7 @@
 import { Modal, Setting, requestUrl } from "obsidian";
 
 import type FastSync from "../main";
+import { ConfirmModal } from "./confirm-modal";
 import { $ } from "../i18n/lang";
 import {
     SETUP_GUIDE_SEEN_KEY,
@@ -54,11 +55,12 @@ export class SetupGuideModal extends Modal {
     private saving = false;
     private generation = 0;
     private result: SetupApplyResult | null = null;
+    private closing = false;
 
     constructor(private plugin: FastSync) {
         super(plugin.app);
         const current = this.currentState();
-        this.guidanceOnly = hasExistingSetupConfig(current);
+        this.guidanceOnly = plugin.connectionTargetBlocked || hasExistingSetupConfig(current);
         if (!this.guidanceOnly) {
             this.api = (current.api || "").trim();
             this.token = (current.apiToken || "").trim();
@@ -80,6 +82,19 @@ export class SetupGuideModal extends Modal {
         this.page = 0;
         this.error = "";
         this.render();
+    }
+
+    close() {
+        if (this.saving || this.closing) return;
+        if (!this.guidanceOnly && !this.result && !this.plugin.unloaded && (this.api || this.token)) {
+            this.closing = true;
+            new ConfirmModal(this.plugin.app, $("ui.connection_draft.unsaved"), $("ui.connection_draft.close_wizard"), () => {
+                this.closing = false;
+                super.close();
+            }, $("ui.connection_draft.discard"), $("ui.button.cancel"), true, () => { this.closing = false; }).open();
+            return;
+        }
+        super.close();
     }
 
     onClose() {
@@ -295,14 +310,14 @@ export class SetupGuideModal extends Modal {
                 });
             });
 
+        let tokenInput: HTMLInputElement;
         new Setting(form)
             .setName($("ui.setup.token"))
             .setDesc($("ui.setup.token_help"))
             .addText((text) => {
-                text
-                    .setPlaceholder($("ui.setup.token_placeholder"))
-                    .setValue(this.token);
-                text.inputEl.type = "password";
+                tokenInput = text.inputEl;
+                tokenInput.type = "password";
+                text.setPlaceholder($("ui.setup.token_placeholder")).setValue(this.token);
                 text.inputEl.autocomplete = "off";
                 text.inputEl.spellcheck = false;
                 text.inputEl.disabled = this.verifying;
@@ -311,6 +326,17 @@ export class SetupGuideModal extends Modal {
                     this.token = value;
                     this.invalidateVerification();
                 });
+            })
+            .addButton(button => {
+                const mask = (hidden: boolean) => {
+                    tokenInput.type = hidden ? "password" : "text";
+                    const label = $(hidden ? "ui.connection_draft.show" : "ui.connection_draft.hide");
+                    button.setIcon(hidden ? "eye" : "eye-off").setTooltip(label);
+                    button.buttonEl.setAttribute("aria-label", label);
+                    button.buttonEl.setAttribute("aria-pressed", String(!hidden));
+                };
+                mask(true);
+                button.setDisabled(this.verifying).onClick(() => mask(tokenInput.type !== "password"));
             });
 
         const preview = form.createDiv({ cls: "fns-wizard-client-preview" });
@@ -356,7 +382,12 @@ export class SetupGuideModal extends Modal {
     }
 
     private async runVerification() {
-        if (this.guidanceOnly) return;
+        if (this.guidanceOnly || this.plugin.connectionTargetBlocked || this.plugin.changingConnection ||
+            hasExistingSetupConfig(this.currentState())) {
+            this.error = $("ui.connection_draft.stale");
+            this.render();
+            return;
+        }
         let endpoint: string;
         try {
             endpoint = normalizeSetupEndpointForEdit(this.api, this.plugin.settings.api || "");
@@ -382,7 +413,8 @@ export class SetupGuideModal extends Modal {
         try {
             const verification = await verifySetupConnection(endpoint, token, {
                 timeoutMs: 12000,
-                isActive: () => generation === this.generation,
+                isActive: () => generation === this.generation && !this.plugin.connectionTargetBlocked &&
+                    !this.plugin.unloaded && !this.plugin.changingConnection && !hasExistingSetupConfig(this.currentState()),
                 request: (options) => this.request(options),
             });
             if (generation !== this.generation) return;
@@ -600,6 +632,11 @@ export class SetupGuideModal extends Modal {
 
     private async submit() {
         if (this.saving) return;
+        if (!this.guidanceOnly && (this.plugin.connectionTargetBlocked || hasExistingSetupConfig(this.currentState()))) {
+            this.error = $("ui.connection_draft.stale");
+            this.render();
+            return;
+        }
         if (this.guidanceOnly) {
             this.error = "";
             this.page = 0;
@@ -618,15 +655,19 @@ export class SetupGuideModal extends Modal {
         }
 
         this.saving = true;
+        const generation = ++this.generation;
         this.render();
         try {
-            this.result = await applySetupPlan(this.plugin, plan);
+            const result = await applySetupPlan(this.plugin, plan);
+            if (generation !== this.generation) return;
+            this.result = result;
             this.saving = false;
             this.page = 4;
             this.render();
         } catch {
+            if (generation !== this.generation) return;
             this.saving = false;
-            this.error = $("ui.setup.save_failed");
+            this.error = $(this.plugin.connectionTargetBlocked ? "ui.connection_draft.blocked" : "ui.setup.save_failed");
             this.render();
         }
     }

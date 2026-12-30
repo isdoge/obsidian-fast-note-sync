@@ -1,7 +1,22 @@
 import { App, MarkdownRenderer, Component, Platform } from "obsidian";
 import { PathSuggest, PathSuggestOptions } from "./path-suggest";
-import { SyncRule } from "../lib/utils/helpers";
+import { type SyncRule, showSyncNotice, isPathMatch } from "../lib/utils/helpers";
 import { $ } from "../i18n/lang";
+
+// isPathMatch treats patterns as prefix regexes. Escape metacharacters and anchor the
+// end so a suggestion for workspace.json cannot accidentally hide workspace.json.bak.
+export function exclusionSuggestions(dir: string, rules: readonly SyncRule[]) {
+  const groups = [
+    ["layout", [dir + "/workspace.json", dir + "/workspace-mobile.json"]],
+    ["system", [".DS_Store", "Thumbs.db", "desktop.ini", dir + "/.DS_Store", dir + "/Thumbs.db"]],
+    ["device", [dir + "/hotkeys.json", dir + "/appearance.json"]],
+  ] as const;
+  return groups.map(([kind, paths]) => ({ kind, entries: paths.flatMap(path => {
+    const pattern = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$";
+    const covered = rules.some(rule => !!rule.pattern?.trim() && isPathMatch(path, rule.pattern, rule.caseSensitive));
+    return covered ? [] : [{ path, pattern }];
+  }) })).filter(group => group.entries.length);
+}
 
 export class RuleEditor {
   private containerEl: HTMLElement;
@@ -18,6 +33,11 @@ export class RuleEditor {
   private pathSuggestOptions: PathSuggestOptions;
   private saveTimer: number | null = null;
   private lastSavedJson: string = "";
+  private revision = 0;
+  private disposed = false;
+  private generation = 0;
+  private suggests: PathSuggest[] = [];
+  private timers = new Set<number>();
 
   constructor(
     containerEl: HTMLElement,
@@ -35,8 +55,8 @@ export class RuleEditor {
     this.containerEl = containerEl;
     this.app = app;
     this.title = title;
-    this.description = description;
-    this.rules = [...rules];
+    this.description = description.replace(/\$\{configDir\}/g, () => app.vault.configDir);
+    this.rules = rules.map(rule => ({...rule}));
     this.onSave = onSave;
     this.showCaseSensitive = showCaseSensitive;
     this.addButtonText = addButtonText || $("ui.button.add_rule") || "Add Rule";
@@ -56,7 +76,18 @@ export class RuleEditor {
       .map((r: SyncRule) => ({ ...r }));
   }
 
+  private releaseRows() {
+    this.generation++;
+    for (const timer of Array.from(this.timers)) window.clearTimeout(timer);
+    this.timers.clear();
+    this.suggests.splice(0).forEach(suggest => suggest.dispose());
+  }
+
   render() {
+    if (this.disposed) return;
+    this.releaseRows();
+    const generation = this.generation;
+    const active = () => !this.disposed && generation === this.generation;
     const { containerEl } = this;
     containerEl.empty();
     containerEl.addClass("fns-rule-editor");
@@ -76,7 +107,7 @@ export class RuleEditor {
         const inputEl = rowEl.createEl("textarea", {
           cls: "fns-rule-input fns-rule-textarea",
           placeholder: this.inputPlaceholder,
-          attr: { rows: "1", wrap: "off" }
+          attr: { rows: "1", wrap: "off", "aria-label": this.inputPlaceholder }
         });
         inputEl.value = rule.pattern;
 
@@ -95,6 +126,7 @@ export class RuleEditor {
         };
 
         const handleInput = () => {
+          if (!active()) return;
           const val = inputEl.value;
           this.rules[index].pattern = val;
           updateHeight(inputEl, true);
@@ -107,22 +139,25 @@ export class RuleEditor {
         inputEl.addEventListener("focus", () => {
           updateHeight(inputEl, true);
           if (Platform.isMobile) {
-            window.setTimeout(() => {
-              inputEl.scrollIntoView({ behavior: "smooth", block: "center" });
+            const timer = window.setTimeout(() => {
+              this.timers.delete(timer);
+              if (active() && inputEl.ownerDocument.activeElement === inputEl) inputEl.scrollIntoView({ block: "nearest" });
             }, 300);
+            this.timers.add(timer);
           }
         });
 
         inputEl.addEventListener("blur", () => {
+          if (!active()) return;
           updateHeight(inputEl, false);
           // 失去焦点时，如果有变更且计时器在跑，立即执行保存 / Save immediately on blur if there are changes and timer is running
           this.save(true);
         });
 
         inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-          if (e.key === "Enter") {
+          if (active() && !e.isComposing && e.key === "Enter") {
             // 如果建议菜单没打开，才执行失去焦点逻辑 / Only execute blur logic if the suggestion menu is not open
-            const suggestContainer = activeDocument.querySelector(".suggestion-container");
+            const suggestContainer = inputEl.ownerDocument.querySelector(".suggestion-container");
             const isSuggestVisible = suggestContainer && (suggestContainer as HTMLElement).style.display !== "none";
             
             if (!isSuggestVisible) {
@@ -133,14 +168,15 @@ export class RuleEditor {
         });
 
         // 初始高度调整 / Initial height adjustment
-        window.setTimeout(() => updateHeight(inputEl, false), 50);
+        updateHeight(inputEl, false);
 
         if (this.usePathSuggest) {
-          new PathSuggest(this.app, inputEl, (val) => {
+          this.suggests.push(new PathSuggest(this.app, inputEl, (val) => {
+            if (!active()) return;
             this.rules[index].pattern = val;
             updateHeight(inputEl, true);
             this.save(true); // 补全选择后立即保存比较好 / Better to save immediately after completion selection
-          }, this.pathSuggestOptions);
+          }, this.pathSuggestOptions));
         }
 
         // 大小写敏感开关 (Aa) / Case sensitive toggle (Aa)
@@ -148,10 +184,13 @@ export class RuleEditor {
           const caseBtn = rowEl.createEl("button", {
             text: "Aa",
             cls: "fns-case-toggle" + (rule.caseSensitive ? " is-active" : ""),
-            title: "Case sensitive"
+            title: $("ui.rule_preview.case"),
+            attr: { type: "button", "aria-label": $("ui.rule_preview.case"), "aria-pressed": String(!!rule.caseSensitive) }
           });
           caseBtn.onclick = () => {
+            if (!active()) return;
             this.rules[index].caseSensitive = !this.rules[index].caseSensitive;
+            caseBtn.setAttribute("aria-pressed", String(this.rules[index].caseSensitive));
             caseBtn.toggleClass("is-active", this.rules[index].caseSensitive);
             this.save(true); // 切换开关立即保存 / Save immediately after toggling
           };
@@ -164,6 +203,7 @@ export class RuleEditor {
           title: $("ui.button.delete")
         });
         deleteBtn.onclick = () => {
+          if (!active()) return;
           this.rules.splice(index, 1);
           this.save(true); // 删除后立即保存 / Save immediately after deletion
           this.render();
@@ -178,56 +218,85 @@ export class RuleEditor {
       cls: "fns-rule-add"
     });
     addBtn.onclick = () => {
+      if (!active()) return;
       this.rules.push({ pattern: "", caseSensitive: false });
       this.render();
     };
 
-    // 确保打开时不自动聚焦输入框，防止移动端键盘弹出 / Ensure no auto-focus on opening to prevent mobile keyboard from popping up
-    const preventAutoFocus = () => {
-      const activeEl = activeDocument.activeElement;
-      if ((activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) && containerEl.contains(activeEl)) {
-        (activeEl as HTMLElement).blur();
+    if (this.pathSuggestOptions.exclusionPreview) this.renderPreview(active);
+  }
+
+  private renderPreview(active: () => boolean) {
+    const preview = this.containerEl.createEl("details", { cls: "fns-rule-preview" });
+    preview.createEl("summary", { text: $("ui.rule_preview.title") });
+    const body = preview.createDiv();
+    preview.ontoggle = () => {
+      if (!active() || !preview.open) return;
+      body.empty();
+      const groups = exclusionSuggestions(this.app.vault.configDir, this.rules);
+      body.createEl("p", { text: $(groups.length ? "ui.rule_preview.help" : "ui.rule_preview.done") });
+      if (!groups.length) return;
+      const chosen = new Set<string>();
+      for (const {kind, entries} of groups) {
+        const group = body.createEl("fieldset");
+        group.createEl("legend", { text: $(`ui.rule_preview.${kind}`) });
+        for (const {path, pattern} of entries) {
+          const label = group.createEl("label");
+          const box = label.createEl("input", { type: "checkbox" });
+          label.createSpan({ text: path });
+          box.onchange = () => {
+            if (box.checked) chosen.add(pattern); else chosen.delete(pattern);
+            confirm.disabled = !chosen.size;
+          };
+        }
       }
+      const confirm = body.createEl("button", { text: $("ui.rule_preview.add"), attr: { type: "button" } });
+      confirm.disabled = true;
+      confirm.onclick = () => {
+        if (!active() || !preview.open || !body.contains(confirm) || !chosen.size) return;
+        const available = exclusionSuggestions(this.app.vault.configDir, this.rules);
+        for (const {entries} of available) {
+          for (const {pattern} of entries) if (chosen.has(pattern)) this.rules.push({pattern, caseSensitive: true});
+        }
+        this.save(true);
+        this.render();
+      };
     };
-    
-    preventAutoFocus();
-    // 延迟执行一次，捕获某些组件初始化后的自动聚焦行为 / Execute once with delay to catch auto-focus behavior after some components initialize
-    window.setTimeout(preventAutoFocus, 50);
-    window.setTimeout(preventAutoFocus, 150);
   }
 
-  private save(immediate: boolean = false) {
-    const rulesToSave = this.getFilteredRules();
-    const currentJson = JSON.stringify(rulesToSave);
-    
-    // 如果没有实质性修改，不执行保存
-    if (currentJson === this.lastSavedJson) {
-      return;
-    }
-
-    if (this.saveTimer) {
-      window.clearTimeout(this.saveTimer);
+  private save(immediate = false) {
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    const snapshot = this.getFilteredRules();
+    const json = JSON.stringify(snapshot);
+    if (json === this.lastSavedJson) return;
+    const commit = () => {
+      if (this.disposed) return;
       this.saveTimer = null;
-    }
-
-    const performSave = () => {
-      this.lastSavedJson = currentJson;
-      void this.onSave(rulesToSave);
-      this.saveTimer = null;
+      const revision = ++this.revision;
+      this.lastSavedJson = json;
+      // The settings callback updates the in-memory rules synchronously and serializes the disk write.
+      const failed = () => {
+        if (revision !== this.revision) return;
+        this.lastSavedJson = "";
+        showSyncNotice($("ui.rule_preview.save_failed"));
+      };
+      try { void Promise.resolve(this.onSave(snapshot)).catch(failed); } catch { failed(); }
     };
-
-    if (immediate) {
-      performSave();
-    } else {
-      this.saveTimer = window.setTimeout(performSave, 2000); // 延时 2s 保存
-    }
+    if (immediate) commit();
+    else this.saveTimer = window.setTimeout(commit, 2000);
   }
-  
+
   load() {
+    this.disposed = false;
     this.component.load();
   }
-  
+
   unload() {
+    if (this.disposed) return;
+    this.save(true);
+    this.disposed = true;
+    this.releaseRows();
     this.component.unload();
   }
 }

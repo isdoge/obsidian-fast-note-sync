@@ -1,6 +1,6 @@
 import { normalizePath } from "obsidian";
 
-import { dump, dumpError, hashContent, hashContentAsync, hashFileAsync } from "../utils/helpers";
+import { archiveAttachmentConflict, COMPLETE_SAMPLE_LIMIT, dump, dumpError, hashArrayBuffer, hashContent, hashContentAsync, hashFileAsync, showSyncNotice } from "../utils/helpers";
 import { CONFLICT_REASON_SERVER_MISSING, CONFLICT_KIND_FOLDER, CONFLICT_KIND_NOTE, CONFLICT_KIND_SETTING, readUnifiedConflictMeta, clearConflictState } from "./conflict_store";
 import { conflictBackupPaths, noteDeleteByPath, noteModify } from "./operator_note";
 import { fileDeleteByPath, fileModify } from "./operator_file";
@@ -488,6 +488,49 @@ async function resolveSetting(plugin: FastSync, path: string, mode: ConflictReso
   return { path, ok: true };
 }
 
+// 同采样时不能复制一份本地文件后再覆盖远端：那会留下两份本地内容，丢失远端原件。
+async function preserveRemoteAttachment(
+  plugin: FastSync, path: string, meta: NonNullable<Awaited<ReturnType<typeof readUnifiedConflictMeta>>>,
+  visible: boolean, current: () => boolean,
+): Promise<boolean> {
+  const { HttpApiService } = await import("../api/http_api_service");
+  const api = new HttpApiService(plugin);
+  const inspect = async () => {
+    if (!current()) return null;
+    const info = await api.getFileInfo(path);
+    if (!current() || !info || info.path !== path || info.isRecycle || !info.revision) return null;
+    if (info.revision === meta.serverRevision && info.contentHash === meta.serverHash) return info;
+    // 远端已换版：只刷新冲突，绝不把用户对旧版的选择套到新版本上。
+    const { storeSyncConflict } = await import("./conflict_store");
+    if (current()) await storeSyncConflict(plugin, {
+      kind: "file", path, pathHash: hashContent(path), reason: "revision_changed",
+      baseHash: meta.baseHash, baseMissing: meta.baseMissing,
+      serverHash: info.contentHash, serverRevision: info.revision, serverDeleted: false,
+    });
+    return null;
+  };
+  const info = await inspect();
+  if (!info || !current()) return false;
+  const bytes = await api.readMirrorAttachment(path, info.size);
+  if (bytes.byteLength !== info.size || await hashArrayBuffer(bytes) !== info.contentHash ||
+      !(await inspect()) || !current()) return false;
+  const vault = plugin.app.vault;
+  let target: string;
+  if (visible) {
+    target = await pickVisibleCopyPath(plugin, path, ".remote");
+    if (!current()) return false;
+    await vault.createBinary(target, bytes);
+  } else {
+    target = await archiveAttachmentConflict(plugin, path, bytes, "remote");
+  }
+  if (!current()) return false;
+  const stored = new Uint8Array(await vault.adapter.readBinary(target));
+  const original = new Uint8Array(bytes);
+  if (stored.length !== original.length) return false;
+  for (let i = 0; i < original.length; i++) if (stored[i] !== original[i]) return false;
+  return current();
+}
+
 async function resolveFile(plugin: FastSync, path: string, mode: ConflictResolveMode, meta: NonNullable<Awaited<ReturnType<typeof readUnifiedConflictMeta>>>): Promise<ConflictResolveResult> {
   const adapter = plugin.app.vault.adapter;
   const { localBackupPath } = conflictBackupPaths(plugin, path);
@@ -519,10 +562,20 @@ async function resolveFile(plugin: FastSync, path: string, mode: ConflictResolve
     return { path, ok: true };
   }
 
-  if (meta.localHashAtDetection) {
-    const diskHash = await hashFileAsync(plugin.app, fullPath).catch(() => null);
-    if (diskHash !== null && diskHash !== meta.localHashAtDetection) return { path, ok: false, reason: "new_edit" };
+  const largeSubmit = mode !== "remote" && !meta.serverDeleted && file.stat?.size > COMPLETE_SAMPLE_LIMIT;
+  const epoch = plugin.connectionTargetEpoch;
+  const { api, apiToken, vault } = plugin.settings;
+  const current = () => epoch === plugin.connectionTargetEpoch && !plugin.connectionTargetBlocked &&
+    plugin.settings.api === api && plugin.settings.apiToken === apiToken && plugin.settings.vault === vault &&
+    plugin.app.vault.adapter === adapter && !readonlyResolutionBlocked(plugin);
+  if (largeSubmit && readonlyResolutionBlocked(plugin)) return readonlyResult(path);
+  const diskHash = meta.localHashAtDetection || largeSubmit
+    ? await hashFileAsync(plugin.app, fullPath).catch(() => null) : null;
+  if (meta.localHashAtDetection && diskHash !== null && diskHash !== meta.localHashAtDetection) {
+    return { path, ok: false, reason: "new_edit" };
   }
+  if (largeSubmit && (!diskHash || !current())) return { path, ok: false, reason: "error" };
+  const sameSample = largeSubmit && (!meta.serverHash || diskHash === meta.serverHash);
 
   if (mode === "remote") {
     if (meta.serverDeleted) {
@@ -558,21 +611,40 @@ async function resolveFile(plugin: FastSync, path: string, mode: ConflictResolve
   // mode, and gate before creating the local copy
   if (readonlyResolutionBlocked(plugin)) return readonlyResult(path);
 
-  if (mode === "both") {
+  if (sameSample) {
+    const { $ } = await import("../../i18n/lang");
+    if (!current() || plugin.syncState.largeFileConflictUpload !== true || !plugin.isSyncBaselineModeEnabled?.() ||
+        !meta.serverRevision || !meta.serverHash) {
+      showSyncNotice($("ui.conflict.large_file_unsupported"), 10000);
+      return { path, ok: false, reason: "unsupported" };
+    }
+    const saved = await preserveRemoteAttachment(plugin, path, meta, mode === "both", current).catch(error => {
+      dumpError(`[Conflict] Cannot preserve remote attachment: ${path}`, error);
+      return false;
+    });
+    if (!saved || !current()) {
+      showSyncNotice($("ui.conflict.large_file_backup_failed"), 10000);
+      return { path, ok: false, reason: "error" };
+    }
+  } else if (mode === "both") {
     const bytes = await adapter.readBinary(fullPath);
     const copyPath = await pickVisibleCopyPath(plugin, path, ".local");
     await adapter.writeBinary(normalizePath(copyPath), bytes);
   }
 
-  clearConflictState(plugin, path);
+  if (!sameSample) clearConflictState(plugin, path);
   // 条件提交以用户在冲突窗口核对过的远端版本为准，内容基线同样取那一刻的远端哈希（见 resolvedSubmitBaseline）。
   // The conditional submit is anchored to the remote version the user verified in the conflict
   // window; the content baseline comes from that same moment (see resolvedSubmitBaseline).
-  await fileModify(file, plugin, true, true, {
+  const sent = await fileModify(file, plugin, true, true, {
     isConflictResolved: true,
     baseRevision: meta.serverRevision || "",
     baseline: resolvedSubmitBaseline(meta),
   });
+  if (sameSample) {
+    if (sent !== true || !current()) return { path, ok: false, reason: "error" };
+    clearConflictState(plugin, path);
+  }
   return { path, ok: true };
 }
 

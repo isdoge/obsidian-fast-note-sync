@@ -1,3 +1,4 @@
+import { connectFixture } from "./ux-connection-transaction.test.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -41,15 +42,16 @@ const plugin = {
       clearCount += 1;
     },
   },
-  async saveAndReloadServices() {
-    saveCount += 1;
-  },
+
 };
 
+connectFixture(plugin);
+const save = plugin.saveData;
+plugin.saveData = async data => { saveCount++; await save(data); };
 await updateVaultName(plugin, "New Vault");
 
 assert.equal(plugin.settings.vault, "New Vault");
-assert.equal(plugin.wsSettingChange, true);
+assert.deepEqual(plugin.steps, ["file", "disconnect", "time", "metadata", "backups", "register"]);
 assert.equal(clearCount, 1);
 assert.equal(saveCount, 1);
 

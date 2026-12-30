@@ -294,6 +294,13 @@ function redactCredentialText(text: string): string {
         .replace(KEY_VALUE_RE, "$1=[redacted]");
 }
 
+/** A local relative path may legitimately contain the vault name. Export redaction is stricter. */
+export function isDisplayableLogPath(path: string | undefined): path is string {
+    if (!path || /[\r\n]/.test(path) || /^\s*[[{]/.test(path) && /[\]}]\s*$/.test(path) ||
+        /^(?:[a-z]+:\/\/|[a-z]:[\\/]|[\\/])/i.test(path) || path.split("/").some(part => !part || part === "." || part === "..")) return false;
+    return redactCredentialText(path) === path;
+}
+
 function redactDiagnosticTextWithContext(text: string, context: DiagnosticRedactionContext | null): string {
     if (typeof text !== "string") return text;
     return redactWithContext(redactCredentialText(text), context);

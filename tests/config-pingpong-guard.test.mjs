@@ -14,6 +14,7 @@ const windowStub = {
 
 const cache = new Map();
 let diskHashes = new Map();
+let currentDisk;
 function loadUtil(name) {
   if (cache.has(name)) return cache.get(name);
   const module = { exports: {} };
@@ -41,6 +42,11 @@ function load(name) {
         configAddPathExcluded: noop, getConfigSyncCustomDirs: () => [], getPluginDir: () => ".obsidian/plugins/fast-note-sync",
         isLargeBinarySyncRisk: () => false,
         hashFileAsync: async (_app, p) => diskHashes.get(p) ?? "hash-default",
+        // #35 hashes the actual buffer, not the path. Keep this fixture's version labels.
+        hashArrayBuffer: async bytes => {
+          assert.equal(new TextDecoder().decode(bytes), currentDisk.get(".obsidian/app.json").content);
+          return diskHashes.get(".obsidian/app.json");
+        },
         hashContent: s => `h:${s}`,
         getSafeCtime: s => s.ctime ?? 1,
       }, { get: (t, k) => t[k] ?? noop })
@@ -61,6 +67,7 @@ const { ConfigManager } = load("config_manager");
 function makeFixture() {
   timers.length = 0;
   const disk = new Map([[".obsidian/app.json", { content: '{"tabSize":2}', mtime: 1000, ctime: 1 }]]);
+  currentDisk = disk;
   diskHashes = new Map([[".obsidian/app.json", "hash-v1"]]);
   const sent = [];
   const configHashStore = new Map([[".obsidian/app.json", { hash: "hash-v1", mtime: 1000, size: 13 }]]);

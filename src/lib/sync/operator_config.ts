@@ -1,6 +1,6 @@
 import { normalizePath, App } from "obsidian";
 
-import { hashContent, hashContentAsync, dump, dumpError, configIsPathExcluded, getSafeCtime, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, hashFileAsync, hashArrayBuffer, checkAndNotifyCaseConflict, isLargeBinarySyncRisk, normalizeServerTimestamp } from "../utils/helpers";
+import { hashContent, hashContentAsync, dump, dumpError, configIsPathExcluded, getSafeCtime, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, hashFileAsync, hashArrayBuffer, fullContentDigest, COMPLETE_SAMPLE_LIMIT, checkAndNotifyCaseConflict, isLargeBinarySyncRisk, normalizeServerTimestamp } from "../utils/helpers";
 import { decodeConfigContent, encodeConfigContent } from "../utils/config_codec";
 import { SyncLogManager } from "./sync_log_manager";
 import { advanceLiveSyncTime } from "./sync_state";
@@ -81,6 +81,76 @@ const PLUGIN_CODE_FILES = ["main.js", "manifest.json", "styles.css"]
 
 let reloadTimer: number | null = null
 const pendingConfigUpdates: Map<string, string> = new Map()
+// >15MiB 三段采样存在未覆盖间隙；发送时记录完整摘要与字节数，回执时据此核对磁盘仍是发送快照（仅本地判定，不进 wire）
+// Sampling leaves gaps above 15MiB: record the full digest and byte length at send time so Ack
+// handling can verify disk still holds the sent snapshot (local-only check, never sent on wire).
+const COMPLETE_SAMPLE_LIMIT_BYTES = typeof COMPLETE_SAMPLE_LIMIT === "number" ? COMPLETE_SAMPLE_LIMIT : 15 * 1024 * 1024
+// 最近一次上行快照的完整摘要（仅本地核对用，不进 wire）：>15MiB 采样哈希不足以证明磁盘仍是发送时的字节。
+// 条目绑定远端作用域：切换目标后旧快照绝不能拿来核对新目标的回执。每次回执核对即消费并移除。
+// Full digest of the latest uploaded snapshot, for local checks only (never on wire): above 15MiB
+// the sampled wire hash alone cannot prove disk still holds the sent bytes. Entries are bound to
+// the remote scope so a target switch never lets an old snapshot vouch for a new target's Ack.
+// Each Ack check consumes and removes the entry.
+type SentConfigSnapshot = { scope: string; hash: string; digest?: string; size: number }
+const lastSentConfigSnapshots: Map<string, SentConfigSnapshot> = new Map()
+
+async function computeFullDigestSafe(buffer: ArrayBuffer): Promise<string | undefined> {
+    if (buffer.byteLength <= COMPLETE_SAMPLE_LIMIT_BYTES || typeof fullContentDigest !== "function") return undefined
+    return fullContentDigest(buffer)
+}
+
+function recordSentConfigSnapshot(plugin: FastSync, path: string, hash: string, digest: string | undefined, size: number): void {
+    if (size > COMPLETE_SAMPLE_LIMIT_BYTES && digest !== undefined) {
+        lastSentConfigSnapshots.set(path, { scope: currentConfigProtectionScope(plugin), hash, digest, size })
+    } else {
+        // 没有完整摘要就没有可核对的凭据：不能留下会让后续回执“看起来已核对”的条目
+        // Without a full digest there is nothing to verify against; never leave an entry that
+        // could make a later Ack look verified
+        lastSentConfigSnapshots.delete(path)
+    }
+}
+
+/**
+ * 用发送时记录的完整摘要核对磁盘是否仍是发送快照。
+ * - true：磁盘字节与发送快照一致；
+ * - false：证实不一致（磁盘已变）；
+ * - null：本机有这条路径的发送快照，但没有可比对的凭据——作用域已变、或磁盘摘要不可用。
+ *         调用方必须按“无法确认”保守处理，不得仅凭采样哈希确认磁盘、回写 mtime 或清 pending；
+ * - undefined：本机没有这条路径的发送快照，同样无法确认。
+ * 命中后条目即被消费移除，同一快照不会被多次回执重复使用。
+ *
+ * Verify disk still holds the sent snapshot using the digest recorded at send time.
+ * true = identical; false = proven different; null = a snapshot exists for this path but no
+ * comparable credential (scope changed since, or disk digest unavailable) — callers must treat
+ * this as "cannot confirm" and never confirm disk, rewrite mtime or clear pending on sampled
+ * equality alone; undefined = no snapshot for this path (e.g. content pushed from another
+ * device), which cannot establish equality either. A hit consumes the entry so one snapshot never
+ * vouches for two Acks.
+ */
+function compareWithSentConfigSnapshot(plugin: FastSync, path: string, expectedHash: string, currentDigest: string | undefined, currentByteLength: number): boolean | null | undefined {
+    const sent = lastSentConfigSnapshots.get(path)
+    if (!sent) return undefined
+    lastSentConfigSnapshots.delete(path)
+    if (currentDigest === undefined) return null
+    if (sent.scope !== currentConfigProtectionScope(plugin) || sent.hash !== expectedHash || sent.digest === undefined) return null
+    return sent.digest === currentDigest && sent.size === currentByteLength
+}
+
+// Ack 前核对磁盘：>15MiB 从同一 buffer 算采样哈希与完整摘要，避免二次读取分裂；小文件保持 hashFileAsync 原路径。
+async function inspectDiskConfigForConfirm(plugin: FastSync, path: string): Promise<{ hash: string | null; digest?: string; mtime: number; size: number }> {
+    const filePath = normalizePath(path)
+    const stat = await plugin.app.vault.adapter.stat(filePath)
+    const mtime = stat?.mtime || 0
+    const size = stat?.size || 0
+    if (!stat) return { hash: null, mtime, size }
+    if (size > COMPLETE_SAMPLE_LIMIT_BYTES) {
+        const bytes = await plugin.app.vault.adapter.readBinary(filePath)
+        const hash = await hashArrayBuffer(bytes)
+        const digest = await computeFullDigestSafe(bytes)
+        return { hash, digest, mtime, size: bytes.byteLength }
+    }
+    return { hash: await hashFileAsync(plugin.app, filePath), mtime, size }
+}
 
 /**
  * 清理模块级 reloadTimer（插件卸载时调用，避免定时器在插件卸载后仍触发回调）
@@ -93,6 +163,7 @@ export const cleanupConfigReloadTimer = function (): void {
         reloadTimer = null
     }
     pendingConfigUpdates.clear()
+    lastSentConfigSnapshots.clear()
     downgradeBlockedPlugins.clear()
     pluginCodeBackups.clear()
 }
@@ -754,7 +825,7 @@ async function freezeNeedUploadProbeAsServerDeleted(
             baseMissing: true,
             baseContent: "",
             serverContent: "",
-        })
+        }, true)
     } catch {
         stored = false
     }
@@ -799,7 +870,7 @@ async function inspectLocalConfigPresence(plugin: FastSync, path: string): Promi
     }
 }
 
-export const configModify = async function (path: string, plugin: FastSync, eventEnter: boolean = false, content?: string, forceUpload: boolean = false, options?: { isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord }) {
+export const configModify = async function (path: string, plugin: FastSync, eventEnter: boolean = false, content?: string, forceUpload: boolean = false, options?: { isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord; onSent?: () => void; canSend?: () => boolean }) {
     if (plugin.settings.configSyncEnabled == false || plugin.settings.readonlySyncEnabled) return
     if (!isPathInConfigSyncDirs(path, plugin)) return
     if (eventEnter && plugin.ignoredConfigFiles.has(path)) return
@@ -855,6 +926,8 @@ export const configModify = async function (path: string, plugin: FastSync, even
 
     let contentStr = content || ""
     let contentHash = ""
+    let fullDigest: string | undefined
+    let contentByteLength = -1
     let mtime = 0
     let ctime = 0
     let size = -1
@@ -877,11 +950,13 @@ export const configModify = async function (path: string, plugin: FastSync, even
                         return
                     }
                     // contentHash 始终针对磁盘原始字节；content 用 fns-bin-v1 信封承载二进制
-                    // contentHash always hashes the raw on-disk bytes; content wraps binary in
-                    // the fns-bin-v1 envelope
-                    contentHash = await hashFileAsync(plugin.app, filePath)
+                    // 同一 buffer 计算 hashArrayBuffer 与编码，避免两次读取之间文件变化导致哈希与正文不一致
+                    // Hash and encode the same buffer so a change between two reads cannot split hash from body.
                     const contentBuf = await plugin.app.vault.adapter.readBinary(filePath)
+                    contentHash = await hashArrayBuffer(contentBuf)
                     contentStr = encodeConfigContent(contentBuf)
+                    fullDigest = await computeFullDigestSafe(contentBuf)
+                    contentByteLength = contentBuf.byteLength
                     mtime = stat.mtime
                     ctime = getSafeCtime(stat)
                     size = stat.size
@@ -992,11 +1067,33 @@ export const configModify = async function (path: string, plugin: FastSync, even
         dump(`Config modify deferred after slot wait (connection changed): ${path}`)
         return
     }
+    const abortRetry = () => !options?.canSend?.() || configIsPathExcluded(path, plugin) || isConfigProtectionFailed(plugin, path)
+        || plugin.syncState.configSyncedThisConnection !== true || !plugin.settings.configSyncEnabled
+    const rememberSent = () => {
+        plugin.pendingConfigDeleteAcks.delete(path)
+        plugin.pendingConfigModifies.set(path, contentHash)
+        if (contentByteLength >= 0) recordSentConfigSnapshot(plugin, path, contentHash, fullDigest, contentByteLength)
+        else lastSentConfigSnapshots.delete(path)
+        plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
+    }
+    if (options?.canSend) {
+        let sent = false
+        try {
+            if (abortRetry()) return
+            await plugin.websocket.SendMessage("SettingModify", data, abortRetry, () => {
+                sent = true
+                options.onSent?.()
+                rememberSent()
+            })
+        } finally {
+            if (!sent) releaseOwnedSlot()
+            plugin.removeIgnoredConfigFile(path)
+        }
+        return
+    }
     // 将 hash 暂存到 pending map，等待服务端 SettingModifyAck 后再写入 configHashManager
     // Temporarily store hash in pending map, update configHashManager only after server SettingModifyAck
-    plugin.pendingConfigDeleteAcks.delete(path)
-    plugin.pendingConfigModifies.set(path, contentHash)
-    plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
+    rememberSent()
     // 冲突解决提交记下依据的远端版本：采用远端时内容与远端相同，服务端按“内容未变”回执，
     // 不带哈希与版本号，回执处理据此刷新基线（见 receiveConfigModifyAck）
     // A conflict-resolution submit records the remote revision it is anchored to: adopting the
@@ -1152,6 +1249,8 @@ async function protectUnsyncedConfigConflict(
     failurePageIndex: number | undefined = data.pageIndex,
     onFailure?: () => void,
 ): Promise<boolean> {
+    const target = currentConfigProbeScope(plugin).epoch
+    const epoch = plugin.connectionTargetEpoch
     const rawRevision = (data as { revision?: unknown }).revision
     const rawPathHash = (data as { pathHash?: unknown }).pathHash
     const reason = trustedBaseHash === null ? CONFLICT_REASON_NO_BASELINE : CONFLICT_REASON_BOTH_MODIFIED
@@ -1171,11 +1270,13 @@ async function protectUnsyncedConfigConflict(
             baseMissing: true,
             baseContent: "",
             serverContent: data.content ?? "",
-        })
+        }, true)
     } catch (error) {
         stored = false
         writeError = error
     }
+    if (target !== currentConfigProbeScope(plugin).epoch || plugin.connectionTargetEpoch !== epoch
+        || plugin.connectionTargetBlocked || plugin.unloaded) return false
     if (stored) {
         clearConfigProtectionFailed(plugin, data.path)
         dump(`[FastSync] Config conflict protected, kept both local and remote: ${data.path}`)
@@ -1228,6 +1329,8 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         return
     }
 
+    const logger = SyncLogManager.getInstance()
+    const logScope = logger.currentScope?.()
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix)
 
     if (configIsPathExcluded(data.path, plugin)) {
@@ -1364,7 +1467,9 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
                 || (trustedBaseHash === null && localContentHash !== remoteContentHash)
             )
             if (hasPendingLocalEdit || hasDivergedSinceLastSync) {
+                if (currentConfigProbeScope(plugin).epoch !== scopeAtEntry.epoch || logScope !== logger.currentScope?.()) return
                 const protectedStored = await protectUnsyncedConfigConflict(plugin, data, trustedBaseHash, data.pageIndex, settleFailed)
+                if (currentConfigProbeScope(plugin).epoch !== scopeAtEntry.epoch || logScope !== logger.currentScope?.()) return
                 plugin.removeIgnoredConfigFile(data.path)
                 // 冲突落盘失败：保护函数不计失败，由传入的 settleFailed 统一出口先校验轮次、再 failed++、最后把
                 // 全部原请求（含探测页）各结账恰一次——失败只计一次、结账只在 failed++ 之后，旧轮次失败不记到新轮次；
@@ -1407,6 +1512,7 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
             }
             clearConfigProtectionFailed(plugin, data.path)
             if (await plugin.localStorageManager.handleReceivedUpdate(data.path, data.content)) {
+                logger.recordWrite?.("SettingSyncModify", data, logScope, "saved")
                 // 服务端已落盘虚拟配置：建立/前移可信基线（含 revision）；旧端无 revision 时
                 // 同样写入普通基线哈希与 lastSyncMtime。
                 // The server landed the virtual config: establish/advance the trusted baseline
@@ -1485,7 +1591,9 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
             // Protect local and stash the remote body as a unified resolvable conflict (also for
             // legacy non-baseline servers): freeze automatic uploads so replay/scanning skip it
             // until the user resolves, preventing both local overwrite and write-back.
+            if (currentConfigProbeScope(plugin).epoch !== scopeAtEntry.epoch || logScope !== logger.currentScope?.()) return
             const protectedStored = await protectUnsyncedConfigConflict(plugin, data, trustedBaseHash, data.pageIndex, settleFailed)
+            if (currentConfigProbeScope(plugin).epoch !== scopeAtEntry.epoch || logScope !== logger.currentScope?.()) return
             plugin.removeIgnoredConfigFile(data.path)
             // 冲突落盘失败：保护函数不计失败，由传入的 settleFailed 统一出口先校验轮次、再 failed++、最后把
             // 全部原请求（含探测页）各结账恰一次——失败只计一次、结账只在 failed++ 之后，旧轮次失败不记到新轮次；
@@ -1539,12 +1647,14 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         const ctime = normalizeServerTimestamp(data.ctime)
         // fns-bin-v1:b64 信封还原为原始字节写盘；普通文本仍走 write，保持零变化
         // Restore fns-bin-v1:b64 envelopes to raw bytes; plain text still goes through write
+        if (currentConfigProbeScope(plugin).epoch !== scopeAtEntry.epoch || logScope !== logger.currentScope?.()) return
         if (decodedContent?.kind === "binary") {
             await plugin.app.vault.adapter.writeBinary(filePath, decodedContent.bytes, { ...(ctime > 0 && { ctime }), ...(mtime > 0 && { mtime }) })
         } else {
             await plugin.app.vault.adapter.write(filePath, decodedContent?.text ?? "", { ...(ctime > 0 && { ctime }), ...(mtime > 0 && { mtime }) })
         }
 
+        logger.recordWrite?.("SettingSyncModify", data, logScope, "saved")
         // 游标推进放在写盘成功之后：写盘失败走 catch，不应越过本条（service#101）
         // Advance only after the write succeeded: a failure takes the catch path and must
         // not skip this item (service#101)
@@ -1552,7 +1662,7 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
     } catch (e) {
         dumpError("[writeConfigFile] error:", e)
         if (!checkAndNotifyCaseConflict(e, data.path, plugin, 'ConfigModify')) {
-            SyncLogManager.getInstance().addLog('receive', 'ConfigModify', e instanceof Error ? e.message : String(e), 'error', data.path);
+            logger.recordWrite?.("ConfigModify", data, logScope, "failed");
         }
         // 写盘异常：先经 settleFailed 计 failed++，再把探测页与本条原请求各结账恰一次（统一出口，
         // 不再与下方的正常收尾重复结账）；写盘失败后不得继续按成功路径重载配置或吸收远端基线
@@ -1705,6 +1815,7 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
     let contentStr = "";
     let contentHash = "";
     let contentBuf: ArrayBuffer | null = null;
+    let fullDigest: string | undefined;
     let mtime = 0;
     let ctime = 0;
 
@@ -1718,10 +1829,10 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
                     plugin.recordSyncCompleted('setting', data.pageIndex);
                     return;
                 }
-                contentHash = await hashFileAsync(plugin.app, filePath);
-                const contentBufRead = await plugin.app.vault.adapter.readBinary(filePath);
-                contentStr = encodeConfigContent(contentBufRead);
-                contentBuf = contentBufRead; // 保持兼容性逻辑
+                contentBuf = await plugin.app.vault.adapter.readBinary(filePath);
+                contentHash = await hashArrayBuffer(contentBuf);
+                contentStr = encodeConfigContent(contentBuf);
+                fullDigest = await computeFullDigestSafe(contentBuf);
                 mtime = stat.mtime;
                 ctime = getSafeCtime(stat);
             }
@@ -1768,6 +1879,7 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
     // 将 hash 暂存到 pending map，等待服务端 SettingModifyAck 后再写入 configHashManager
     // Temporarily store hash in pending map, update configHashManager only after server SettingModifyAck
     plugin.pendingConfigModifies.set(data.path, contentHash)
+    recordSentConfigSnapshot(plugin, data.path, contentHash, fullDigest, contentBuf.byteLength)
     plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
     // NeedPush 驱动的上传-回执往返：SettingModifyAck 本身不带 pageIndex，按 path 记下所属页供 Ack 归账
     // （见 sync_state.ts pendingConfigPushPageIndex 注释）
@@ -1838,18 +1950,30 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage,
     const ctime = normalizeServerTimestamp(data.ctime)
     try {
         if (await plugin.app.vault.adapter.exists(filePath)) {
+            const statBefore = await plugin.app.vault.adapter.stat(filePath)
             const content = await plugin.app.vault.adapter.readBinary(filePath)
-            // 内容一致确认：只有本地仍是消息内容时才建立可信基线（设计稿 §5.2 第 3 条）
-            // Content-equality confirmation: only when local content is still the message's content
+            // 大配置的时间同步也会重写文件。缺少本次发送凭据时，不能凭采样值确认或回写。
             const msgHash = typeof data.contentHash === "string" && data.contentHash !== "" ? data.contentHash : "";
             const revision = typeof data.revision === "string" && data.revision !== "" ? data.revision : "";
-            if (msgHash !== "" && revision !== "" && plugin.configHashManager?.setConfirmedBaseline) {
-                const localHash = await hashArrayBuffer(content)
-                if (localHash === msgHash) {
-                    plugin.configHashManager.setConfirmedBaseline(data.path, msgHash, revision, mtime || 0, content.byteLength)
-                }
+            const sameHash = msgHash !== "" && (await hashArrayBuffer(content)) === msgHash
+            const large = content.byteLength > COMPLETE_SAMPLE_LIMIT_BYTES
+            const confirmable = sameHash && (!large || compareWithSentConfigSnapshot(
+                plugin, data.path, msgHash, await computeFullDigestSafe(content), content.byteLength,
+            ) === true)
+            // 读盘与哈希期间若用户又改了文件，不能把旧快照回写覆盖新编辑，也不能确认基线。
+            // If disk changed while hashing, never write the stale snapshot back over the newer edit.
+            const statNow = await plugin.app.vault.adapter.stat(filePath)
+            if (!statBefore || !statNow || statNow.mtime !== statBefore.mtime || statNow.size !== statBefore.size) {
+                plugin.removeIgnoredConfigFile(data.path)
+                plugin.recordSyncCompleted('setting', data.pageIndex)
+                return
             }
-            await plugin.app.vault.adapter.writeBinary(filePath, content, { ...(ctime > 0 && { ctime }), ...(mtime > 0 && { mtime }) })
+            if (!large || confirmable) {
+                await plugin.app.vault.adapter.writeBinary(filePath, content, { ...(ctime > 0 && { ctime }), ...(mtime > 0 && { mtime }) })
+            }
+            if (confirmable && revision !== "" && plugin.configHashManager?.setConfirmedBaseline) {
+                plugin.configHashManager.setConfirmedBaseline(data.path, msgHash, revision, mtime || 0, content.byteLength)
+            }
         }
 
         // 游标推进放在写盘成功之后：失败走 catch，不应越过本条（service#101）
@@ -2056,9 +2180,14 @@ export const receiveConfigSyncClear = async function (data: unknown, plugin: Fas
  * Receive SettingModifyAck, move pending hash to formal configHashManager and update lastConfigSyncTime
  */
 export const receiveConfigModifyAck = async function (data: { lastTime?: number; path?: string; contentHash?: string; revision?: string }, plugin: FastSync, outsideRound = false) {
+    const epoch = plugin.connectionTargetEpoch
     if (data.path) {
         const pendingHash = plugin.pendingConfigModifies.get(data.path)
         const ackHash = typeof data.contentHash === "string" && data.contentHash !== "" ? data.contentHash : undefined
+        if (pendingHash !== undefined && ackHash !== undefined && pendingHash !== ackHash) {
+            dump(`[Baseline] Ignore stale SettingModifyAck (${ackHash}) while newer edit (${pendingHash}) is pending: ${data.path}`)
+            return
+        }
         const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix)
         // 冲突解决提交的登记：回执带版本号时用回执（更准），缺失时（服务端判定内容未变）才用登记值
         // The recorded conflict-resolution submit: used only when the ack lacks a revision
@@ -2071,6 +2200,7 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
             // verified at submit time. Refresh only while the local content is still the submitted one;
             // an edit made meanwhile stays pending and the follow-up upload uses the refreshed baseline.
             let diskHash: string | null = null
+            let diskDigest: string | undefined
             let mtime = 0, size = 0
             try {
                 if (isVirtual) {
@@ -2079,24 +2209,40 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
                     mtime = Date.now()
                     size = value?.length || 0
                 } else {
-                    const stat = await plugin.app.vault.adapter.stat(normalizePath(data.path))
-                    mtime = stat?.mtime || 0
-                    size = stat?.size || 0
-                    if (stat) diskHash = await hashFileAsync(plugin.app, normalizePath(data.path))
+                    const info = await inspectDiskConfigForConfirm(plugin, data.path)
+                    diskHash = info.hash
+                    diskDigest = info.digest
+                    mtime = info.mtime
+                    size = info.size
                 }
             } catch { diskHash = null }
-            if (diskHash === resolvedSubmit.hash) {
-                plugin.configHashManager.setConfirmedBaseline(data.path, resolvedSubmit.hash, resolvedSubmit.revision, mtime, size)
+            // >15MiB 必须有完整摘要凭据才能确认磁盘仍是提交快照。
+            // 凭据齐全且一致 → 刷新基线到 resolvedSubmit 版本并清 pending；
+            // 无凭据或已证实改变 → 基线与 pending 都不动：本地无法证明持有 rev-R 对应的字节，
+            //   推进 revision 会让后续上传把未证实的字节当作基于 rev-R 的修改，掩盖冲突。
+            // Above 15MiB a full-digest credential is required. Credential and match → refresh the
+            // baseline to the resolvedSubmit revision and clear pending. No credential, or proven
+            // changed → leave both baseline and pending untouched: local cannot prove it holds the
+            // bytes rev-R names, and advancing the revision would let a later upload present
+            // unverified bytes as a change on top of rev-R, hiding the conflict.
+            const largeVerified = isVirtual || size <= COMPLETE_SAMPLE_LIMIT_BYTES
+                ? true
+                : compareWithSentConfigSnapshot(plugin, data.path, resolvedSubmit.hash, diskDigest, size)
+            if (diskHash !== null && diskHash === resolvedSubmit.hash && largeVerified === true) {
+                plugin.configHashManager.setConfirmedBaseline(data.path, resolvedSubmit.hash, resolvedSubmit.revision, mtime, size, true)
                 if (pendingHash === resolvedSubmit.hash) {
                     plugin.pendingConfigModifies.delete(data.path)
                     plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
                 }
+            } else if (diskHash !== null && diskHash === resolvedSubmit.hash) {
+                dump(`[Baseline] Config no-hash Ack for ${resolvedSubmit.hash} without a disk credential; baseline and pending kept`, data.path)
             }
         } else if (ackHash && plugin.isSyncBaselineModeEnabled?.() === true && plugin.configHashManager?.setConfirmedBaseline) {
             // 回执只确认发送时的快照；上传途中被继续编辑时绝不能把新内容标为已同步（设计稿 §5.2）
             // The Ack confirms only the sent snapshot; edits made during the upload are never
             // marked as synced (design §5.2)
             let diskHash: string | null = null
+            let diskDigest: string | undefined
             let mtime = 0, size = 0
             try {
                 if (isVirtual) {
@@ -2105,41 +2251,85 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
                     mtime = Date.now()
                     size = value?.length || 0
                 } else {
-                    const stat = await plugin.app.vault.adapter.stat(normalizePath(data.path))
-                    mtime = stat?.mtime || 0
-                    size = stat?.size || 0
-                    if (stat) diskHash = await hashFileAsync(plugin.app, normalizePath(data.path))
+                    const info = await inspectDiskConfigForConfirm(plugin, data.path)
+                    diskHash = info.hash
+                    diskDigest = info.digest
+                    mtime = info.mtime
+                    size = info.size
                 }
             } catch { diskHash = null }
+            // >15MiB 采样哈希相同时，必须用完整摘要凭据证实磁盘仍是发送快照：
+            // - true：完整确认，刷新缓存并清 pending；
+            // - false：证实已变，按在途编辑保留 pending 并补传；
+            // - null / undefined：没有凭据（无发送快照 / 作用域已变 / 摘要不可用）——不能仅凭采样确认磁盘。
+            //   只记录服务端确认的基线（不写本地缓存），保留 pending，不回写 mtime，也不安排立即补传
+            //   （无凭据时补传只会空转循环；交由下一轮常规扫描重新读盘判定）。
+            // Above 15MiB, sampled equality needs a full-digest credential before disk is confirmed:
+            // true = fully confirmed; false = proven changed, keep pending and re-upload;
+            // null/undefined = no credential — record only the server-confirmed baseline, keep pending,
+            // do not rewrite mtime and do not schedule a re-upload (it would only spin; the next regular
+            // scan re-reads disk).
+            const sampledMatchesAck = diskHash !== null && diskHash === ackHash
+            const fullDigestCmp = !isVirtual && sampledMatchesAck && size > COMPLETE_SAMPLE_LIMIT_BYTES
+                ? compareWithSentConfigSnapshot(plugin, data.path, ackHash, diskDigest, size)
+                : null
+            const diskConfirmed = sampledMatchesAck && (isVirtual || size <= COMPLETE_SAMPLE_LIMIT_BYTES || fullDigestCmp === true)
+            const diskProvenChanged = !sampledMatchesAck && diskHash !== null || fullDigestCmp === false
+            // 基线始终记录服务端确认的 ackHash；只有证实磁盘仍是该快照时才刷新本地磁盘哈希缓存（防 getValidHash 误命中新编辑）
             plugin.configHashManager.setConfirmedBaseline(data.path, ackHash,
-                typeof data.revision === "string" ? data.revision : "", mtime, size)
-            if (pendingHash === ackHash) {
+                typeof data.revision === "string" ? data.revision : "", mtime, size, isVirtual || diskConfirmed)
+            if (diskConfirmed && pendingHash === ackHash) {
                 plugin.pendingConfigModifies.delete(data.path)
                 plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
             }
-            if (diskHash !== null && diskHash !== ackHash) {
+            if (diskProvenChanged && diskHash !== null) {
                 // 上传途中的新编辑：保留 pending 并立即安排携带新基线的后续上传
                 // New edit during upload: keep pending and schedule a follow-up upload with the new baseline
                 dump(`[Baseline] Config Ack confirmed ${ackHash}, disk changed to ${diskHash}; scheduling follow-up upload`, data.path)
                 plugin.pendingConfigModifies.set(data.path, diskHash)
                 plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
-                window.setTimeout(() => { void configModify(data.path as string, plugin, true) }, 0)
+                window.setTimeout(() => {
+                    if (plugin.connectionTargetBlocked || plugin.unloaded || epoch !== plugin.connectionTargetEpoch) return
+                    void configModify(data.path as string, plugin, true)
+                }, 0)
+            } else if (!diskConfirmed && diskHash !== null && !diskProvenChanged) {
+                dump(`[Baseline] Config Ack confirmed ${ackHash}, disk sampled-equal but no full-digest credential; keeping pending`, data.path)
             }
         } else if (pendingHash !== undefined) {
-            if (plugin.configHashManager && plugin.configHashManager.isReady()) {
-                let mtime = 0, size = 0
-                if (isVirtual) {
-                    mtime = Date.now() // LocalStorage 虚拟时间
-                    size = plugin.localStorageManager.getItemValue(plugin.localStorageManager.pathToKey(data.path) || "")?.length || 0
-                } else {
-                    const stat = await plugin.app.vault.adapter.stat(normalizePath(data.path));
-                    mtime = stat?.mtime || 0
-                    size = stat?.size || 0
+            let mtime = 0, size = 0
+            // 三态：true 已证实未变；false 已证实改变；null 无凭据（>15MiB 且没有可比对的完整摘要）
+            // Tri-state: true = proven unchanged; false = proven changed; null = no credential (>15MiB without a comparable digest)
+            let diskState: boolean | null = true
+            if (isVirtual) {
+                mtime = Date.now() // LocalStorage 虚拟时间
+                size = plugin.localStorageManager.getItemValue(plugin.localStorageManager.pathToKey(data.path) || "")?.length || 0
+            } else {
+                const stat = await plugin.app.vault.adapter.stat(normalizePath(data.path));
+                mtime = stat?.mtime || 0
+                size = stat?.size || 0
+                if (stat && size > COMPLETE_SAMPLE_LIMIT_BYTES) {
+                    const info = await inspectDiskConfigForConfirm(plugin, data.path)
+                    const cmp = compareWithSentConfigSnapshot(plugin, data.path, pendingHash, info.digest, info.size)
+                    diskState = info.hash === null ? false : cmp === undefined ? null : cmp
                 }
-                plugin.configHashManager.setFileHash(data.path, pendingHash, mtime, size)
             }
-            plugin.pendingConfigModifies.delete(data.path)
-            plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
+            if (diskState === true) {
+                if (plugin.configHashManager && plugin.configHashManager.isReady()) {
+                    plugin.configHashManager.setFileHash(data.path, pendingHash, mtime, size)
+                }
+                plugin.pendingConfigModifies.delete(data.path)
+                plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies)
+            } else if (diskState === false) {
+                // 旧 wire 回执同理：>15MiB 采样哈希相同但完整摘要已变时，保留 pending 并补传当前字节
+                window.setTimeout(() => {
+                    if (plugin.connectionTargetBlocked || plugin.unloaded || epoch !== plugin.connectionTargetEpoch) return
+                    void configModify(data.path as string, plugin, true)
+                }, 0)
+            } else {
+                // 无凭据：不写本地缓存、不回写 mtime、不清 pending、不补传；服务端基线由 Ack 本身确认，保留待处理
+                // No credential: no local cache write, no mtime rewrite, pending kept, no re-upload
+                dump(`[Baseline] Config Ack (legacy wire) for ${pendingHash} without full-digest credential; keeping pending`, data.path)
+            }
         }
     }
     if (!outsideRound) advanceLiveSyncTime(plugin, "lastConfigSyncTime", data.lastTime)

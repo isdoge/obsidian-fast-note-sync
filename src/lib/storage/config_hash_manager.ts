@@ -338,9 +338,9 @@ export class ConfigHashManager {
         return this.confirmedPaths.has(path) && this.revisions.has(path);
     }
 
-    setConfirmedBaseline(path: string, hash: string, revision: string, mtime: number = 0, size: number = 0): void {
+    setConfirmedBaseline(path: string, hash: string, revision: string, mtime: number = 0, size: number = 0, cacheContent: boolean = true): void {
         this.ensureBaselineScope();
-        this.hashMap.set(path, { hash, mtime, size });
+        if (cacheContent) this.hashMap.set(path, { hash, mtime, size });
         this.syncHashMap.set(path, hash);
         this.confirmedPaths.add(path);
         if (revision !== "") this.revisions.set(path, revision);

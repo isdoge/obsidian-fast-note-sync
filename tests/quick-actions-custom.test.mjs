@@ -364,7 +364,9 @@ assert.equal(isQuickActionEnabled({ quickActions: { conflicts: false } }, "confl
     assert.equal(m.statusBarItem.classes.has("fns-hidden"), true, "disabled sync status stays hidden");
     m.plugin.syncState.conflictedPaths.add("a.md");
     m.updateConflictBadge();
-    assert.equal(m.statusBarItem.classes.has("fns-hidden"), false, "conflict badge forces visibility");
+    assert.equal(m.statusBarItem.classes.has("fns-hidden"), true, "progress remains disabled");
+    assert.equal(m.statusBarFailedBadge.classes.has("fns-hidden"), false, "conflict badge forces its own visibility");
+    m.refreshVisibility();assert.equal(m.statusBarFailedBadge.tabIndex,0);
     assert.equal(m.statusBarFailedBadge.text, "1");
     m.plugin.syncState.conflictedPaths.clear();
     m.updateConflictBadge();
@@ -436,7 +438,8 @@ class FakeMenu {
     this.records.push({ type: "item", item });
     return this;
   }
-  hide() { this.hidden = true; }
+  onHide(cb) { this.dismiss = cb; }
+  hide() { this.hidden = true; this.dismiss?.(); }
   showAtMouseEvent(event) { this.shown = event; }
   showAtPosition(pos) { this.shown = pos; }
 }
@@ -448,6 +451,7 @@ class FakeRemoteCleanupModal {
 const operatorCalls = [];
 const syncModeModule = loadTs("src/lib/sync/sync_mode_control.ts", {});
 const { MenuManager } = loadTs("src/lib/ui/menu_manager.ts", {
+  "./menu_toggle": loadTs("src/lib/ui/menu_toggle.ts"),
   obsidian: {
     Menu: FakeMenu,
     MenuItem: class {},
@@ -622,8 +626,7 @@ function menuFixture(overrides = {}) {
 
 function buildMenu(plugin) {
   const manager = new MenuManager(plugin);
-  manager.activeMenu = null;
-  manager.buildRibbonMenu(undefined, null);
+  manager.showRibbonMenu();
   const menu = menus.at(-1);
   const summary = menu.records.map(record => (record.type === "item" ? record.item.title : "|"));
   return { manager, menu, summary };

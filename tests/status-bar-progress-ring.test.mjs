@@ -60,7 +60,7 @@ function setup() {
   m.render(25, '2/8', 'hash');
   assert.equal(m.statusBarPct.text, '25% ui.status.stage_quick_search');
   m.render(75, '3/4', 'download');
-  assert.equal(m.statusBarPct.text, '75% ui.status.stage_syncing');
+  assert.equal(m.statusBarPct.text, '75% ui.status.stage_download');
   m.update('ui.status.failed');
   assert.equal(m.statusBarCheck.classes.has('fns-hidden'), true);
   assert.equal(m.statusBarProgressBar.classes.has('fns-hidden'), true);
@@ -98,6 +98,7 @@ function setup() {
   m.updateConflictBadge();
   assert.equal(m.statusBarFailedBadge.classes.has('fns-hidden'), true);
   m.render(50, '', 'upload');
+  assert.equal(m.statusBarPct.text, '50% ui.status.stage_upload');
   m.update('ui.status.failed');
   assert.equal(typeof m.renderModeIndicators, 'function');
 }

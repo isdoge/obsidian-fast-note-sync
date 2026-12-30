@@ -4,6 +4,10 @@ export class DebugLogManager {
     private static instance: DebugLogManager;
     private logs: string[] = [];
     private readonly MAX_LOGS = 1000;
+    private cursor = 0;
+
+    /** Monotone even across a clear: identical adjacent log strings remain distinct. */
+    public getCursor(): number { return this.cursor; }
     private listeners: Set<(logs: string[]) => void> = new Set();
 
     private constructor() {}
@@ -26,6 +30,7 @@ export class DebugLogManager {
         const timestamp = new Date().toLocaleTimeString();
         const msg = message.map(m => formatDiagnostic(m)).join(' ');
 
+        this.cursor++;
         this.logs.push(`[${timestamp}] ${msg}`);
         if (this.logs.length > this.MAX_LOGS) {
             this.logs.shift();
@@ -43,6 +48,7 @@ export class DebugLogManager {
     }
 
     public clearLogs() {
+        this.cursor++;
         this.logs = [];
         this.notify();
     }

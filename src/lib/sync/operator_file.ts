@@ -4,8 +4,9 @@ import { TFile, TAbstractFile, normalizePath, Platform, type Vault } from "obsid
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
 import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithSizeAsync, normalizeServerTimestamp, sha256Hex } from "../utils/helpers";
+import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, readAttachmentSnapshot, archiveAttachmentConflict } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
-import { SyncLogManager } from "./sync_log_manager";
+import { SyncLogManager, type SyncLog } from "./sync_log_manager";
 import { advanceLiveSyncTime } from "./sync_state";
 import { HttpApiService } from "../api/http_api_service";
 import type FastSync from "../../main";
@@ -16,6 +17,47 @@ import type { DeferReason } from "../network/traffic_policy";
 import { RANGE_CHUNK_SIZE, RANGE_REQUEST_TIMEOUT_MS, runRangeWindow, validateRangeResponse, isRangeRevision, expectedRangeETag, resumeKey, RangeResumeCache, newRangeSessionId } from "./download_range";
 
 const LARGE_TRANSFER = 8 * 1024 * 1024;
+
+// Range 续传和旧端上传都可能复用协议会话 ID；每次实际尝试单独记一行，以免覆盖历史失败。
+// Use a local attempt ID: a resumed Range download or legacy upload can reuse its wire ID.
+type TransferOutcome = NonNullable<SyncLog["outcome"]>
+interface TransferLog extends Pick<SyncLog, "source" | "round"> {
+  id: string
+  action: "FileUpload" | "FileDownload"
+  path: string
+  scope?: number
+  version?: string
+  closed?: boolean
+}
+let nextTransferLogId = 0
+function newTransferLog(action: TransferLog["action"], path: string, revision?: string, context?: unknown): TransferLog {
+  return {
+    id: `file-transfer-${++nextTransferLogId}`,
+    action, path,
+    scope: SyncLogManager?.getInstance().currentScope?.(),
+    ...SyncLogManager?.getInstance().roundInfo?.(context),
+    version: revision ? `revision:${revision}` : undefined,
+  }
+}
+
+function logTransfer(log: TransferLog, outcome?: TransferOutcome, progress?: number, message?: string): void {
+  if (log.closed) return
+  const success = outcome === "saved" || outcome === "confirmed"
+  log.closed = !!outcome && outcome !== "waiting" && outcome !== "writing"
+  // 只传出白名单字段。连接作用域、临时目录、正文、分片和检查点都不写进日志。
+  SyncLogManager?.getInstance().addOrUpdateLog?.({
+    id: log.id, action: log.action, type: log.action === "FileUpload" ? "send" : "receive",
+    path: log.path, scope: log.scope, source: log.source, round: log.round, version: log.version, outcome,
+    status: success ? "success" : outcome === "failed" ? "error" : log.closed ? "cancelled" : "pending",
+    progress: success ? 100 : progress, message,
+  }, { skipPersist: success || outcome === "skipped" })
+}
+
+// 不额外读取磁盘，旧 WebView 不可用时也不能回退为弱/采样哈希来消除历史失败。
+async function transferDigest(bytes: ArrayBuffer): Promise<string | undefined> {
+  if (typeof sha256Hex !== "function") return undefined
+  try { return await sha256Hex(bytes) } catch { return undefined }
+}
 
 interface DownloadSessionRuntime {
   lastActivityAt: number;
@@ -55,6 +97,37 @@ const describeDownloadLimit = (plugin: FastSync): string =>
 
 const isConnectedDownload = (plugin: FastSync): boolean =>
   typeof plugin.websocket?.isConnected === "function" ? !!plugin.websocket.isConnected() : true;
+
+// 超过 15MiB 后三段采样不再覆盖全文；这些附件的覆盖/删除/改名须核对完整摘要。
+const LARGE_DIGEST_LIMIT = typeof COMPLETE_SAMPLE_LIMIT === "number" ? COMPLETE_SAMPLE_LIMIT : 15 * 1024 * 1024
+
+interface DownloadScope {
+  key: string;
+  vault: unknown;
+  adapter: unknown;
+  epoch: number;
+}
+
+const captureDownloadScope = (plugin: FastSync): DownloadScope => ({
+  key: JSON.stringify([
+    plugin.settings?.apiToken ?? "",
+    (plugin.runApi || plugin.settings?.api || "").replace(/\/+$/, ""),
+    plugin.settings?.vault ?? "",
+  ]),
+  vault: plugin.app?.vault,
+  adapter: plugin.app?.vault?.adapter,
+  epoch: downloadEpochs.get(plugin) || 0,
+})
+
+const isDownloadScopeCurrent = (plugin: FastSync, scope: DownloadScope): boolean =>
+  !isPluginUnloading && plugin.settings?.syncEnabled !== false &&
+  scope.vault === plugin.app?.vault &&
+  scope.adapter === plugin.app?.vault?.adapter &&
+  scope.epoch === (downloadEpochs.get(plugin) || 0) &&
+  scope.key === captureDownloadScope(plugin).key
+
+const isSameLocalFile = (file: TFile, current: TFile | null): boolean =>
+  !!current && current.stat.mtime === file.stat.mtime && current.stat.size === file.stat.size
 
 const shouldKeepReadonlyMissing = (path: string, revision: string, plugin: FastSync): { keep: boolean; newlyKept: boolean } => {
   if (plugin.settings.readonlyKeepMissingAttachmentsEnabled !== true ||
@@ -103,10 +176,15 @@ const downloadEpochs = new WeakMap<FastSync, number>()
 export function invalidateFileDownloads(plugin: FastSync): void {
   downloadEpochs.set(plugin, (downloadEpochs.get(plugin) || 0) + 1)
   downloadOwners.delete(plugin)
+  // cancelSync 与断线共用此入口；这里只结束本轮的日志，上传重试与名额仍由原流程管理。
+  for (const log of uploadLogs.values()) {
+    if (log.plugin === plugin && log.context && log.context === plugin.syncState.activeSyncContext) logTransfer(log, "cancelled")
+  }
   // 旧连接的会话不会再收到分片：直接丢弃，不计页、不计失败；否则重连后 120s 看门狗会把它们记到新一轮的页上
   // Sessions of the closed connection never receive chunks again: drop them without page or failure
   // accounting, otherwise the watchdog would book them onto the next round's pages after reconnect
   for (const session of plugin.fileDownloadSessions.values()) {
+    logTransfer(downloadLog(session), "cancelled")
     const rt = sessionRuntimeMap.get(session)
     const rangeActive = !!rt?.rangeAbort
     if (rt) { rt.revoked = true; rt.completing = true; rt.rangeAbort?.abort() }
@@ -166,6 +244,244 @@ function assertDownloadCommittable(plugin: FastSync, session: FileDownloadSessio
   }
 }
 
+interface DownloadDigestState {
+  scope: DownloadScope;
+  log: TransferLog;
+  startLocalDigest?: string;
+}
+
+const downloadDigestStates = new WeakMap<object, DownloadDigestState>();
+const downloadDigestStateKey = (session: FileDownloadSession): object => session.commitGuard ?? session;
+
+function downloadLog(session: FileDownloadSession): TransferLog {
+  // 临时会话、分片会话和看门狗快照通过同一提交守卫关联；改名后使用实际目标路径。
+  const log = downloadDigestStates.get(downloadDigestStateKey(session))?.log ??
+    newTransferLog("FileDownload", session.path, session.revision)
+  log.path = session.path
+  return log
+}
+
+class LargeAttachmentConflictError extends Error {
+  reason: string;
+  localBytes?: ArrayBuffer;
+  localHash?: string;
+  constructor(message: string, details: { reason?: string; localBytes?: ArrayBuffer; localHash?: string } = {}) {
+    super(message);
+    this.reason = details.reason || message;
+    this.localBytes = details.localBytes;
+    this.localHash = details.localHash;
+  }
+}
+
+interface LargeLocalCheck {
+  ok: boolean;
+  reason?: string;
+  /** 读取/辅助不可用等失败，需计 fileSyncTasks.failed；false/undefined 表示摘要不可信或偏离（冲突）。 */
+  failure?: boolean;
+  snapshot?: { hash: string; digest?: string; size: number; mtime: number; ctime: number; bytes: ArrayBuffer };
+}
+
+type FileConflictOutcome = "stored" | "deduped" | "failed" | "aborted";
+
+interface FileConflictRemoteState {
+  reason: string;
+  baseHash: string;
+  serverHash: string;
+  serverRevision: string;
+  serverDeleted: boolean;
+}
+
+interface FileConflictInput {
+  plugin: FastSync;
+  path: string;
+  remote: FileConflictRemoteState;
+  localHash?: string;
+  localBytes?: ArrayBuffer;
+  remoteBytes?: ArrayBuffer;
+  archiveLocal?: boolean;
+  archiveRemote?: boolean;
+  guard?: () => boolean;
+  action: string;
+  reportReason?: string;
+}
+
+const largeDigestNoticeAt = new Map<string, number>();
+
+const archiveConflictBytes = async (plugin: FastSync, path: string, bytes: ArrayBuffer | undefined, side: "local" | "remote"): Promise<void> => {
+  if (!bytes || typeof archiveAttachmentConflict !== "function") return;
+  try {
+    await archiveAttachmentConflict(plugin, path, bytes, side);
+  } catch (e) {
+    dumpError(`Attachment conflict archive failed (${side}): ${path}`, e);
+  }
+};
+
+const archiveConflictBytesVerified = async (plugin: FastSync, path: string, bytes: ArrayBuffer | undefined, side: "local" | "remote"): Promise<boolean> => {
+  if (!bytes || typeof archiveAttachmentConflict !== "function") return false;
+  try {
+    const target = await archiveAttachmentConflict(plugin, path, bytes, side);
+    if (typeof target !== "string" || target === "") return false;
+    const adapter = plugin.app.vault.adapter;
+    if (typeof adapter.exists === "function" && !(await adapter.exists(target))) return false;
+    if (typeof adapter.stat === "function") {
+      const info = await adapter.stat(target);
+      if (info && typeof info.size === "number" && info.size !== bytes.byteLength) return false;
+    }
+    if (typeof adapter.readBinary === "function") {
+      const stored = await adapter.readBinary(target);
+      if (!bytesEqual(stored, bytes)) return false;
+    }
+    return true;
+  } catch (e) {
+    dumpError(`Attachment conflict archive failed (${side}): ${path}`, e);
+    return false;
+  }
+};
+
+const bytesEqual = (a: ArrayBuffer | undefined, b: ArrayBuffer | undefined): boolean => {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  const va = new Uint8Array(a);
+  const vb = new Uint8Array(b);
+  for (let i = 0; i < va.length; i++) if (va[i] !== vb[i]) return false;
+  return true;
+};
+
+const conflictStateMatches = async (
+  plugin: FastSync,
+  path: string,
+  remote: FileConflictRemoteState,
+  localHash?: string,
+): Promise<boolean> => {
+  try {
+    const { readUnifiedConflictMeta } = await import("./conflict_store");
+    if (typeof readUnifiedConflictMeta !== "function") return false;
+    const meta = await readUnifiedConflictMeta(plugin, path);
+    if (!meta) return false;
+    if (!plugin.syncState?.conflictedPaths?.has?.(path)) return false;
+    if (meta.kind !== "file") return false;
+    if ((meta.reason || "") !== remote.reason) return false;
+    if ((meta.serverHash || "") !== (remote.serverHash || "")) return false;
+    if ((meta.serverRevision || "") !== (remote.serverRevision || "")) return false;
+    if (!!meta.serverDeleted !== !!remote.serverDeleted) return false;
+    if ((meta.baseHash || "") !== (remote.baseHash || "")) return false;
+    if (localHash !== undefined && meta.localHashAtDetection !== localHash) return false;
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// 用真实远端状态持久化可处理的文件冲突；同路径同状态去重，仅首次做必要归档。
+// Persist a resolvable file conflict from the real remote state; dedupe identical states per
+// path and archive only the necessary loser bytes on the first occurrence.
+const recordFileConflict = async (input: FileConflictInput): Promise<FileConflictOutcome> => {
+  const { plugin, path, remote } = input;
+  const guard = input.guard ?? (() => true);
+  if (!guard()) return "aborted";
+  if (await conflictStateMatches(plugin, path, remote, input.localHash)) return "deduped";
+  if (!guard()) return "aborted";
+  if (input.archiveLocal && !await archiveConflictBytesVerified(plugin, path, input.localBytes, "local")) return "failed";
+  if (!guard()) return "aborted";
+  if (input.archiveRemote && !await archiveConflictBytesVerified(plugin, path, input.remoteBytes, "remote")) return "failed";
+  if (!guard()) return "aborted";
+  try {
+    const { storeSyncConflict } = await import("./conflict_store");
+    if (typeof storeSyncConflict !== "function") return "failed";
+    if (!guard()) return "aborted";
+    const stored = await storeSyncConflict(plugin, {
+      kind: "file",
+      path,
+      pathHash: hashContent(path),
+      reason: remote.reason,
+      baseHash: remote.baseHash,
+      baseMissing: remote.baseHash === "",
+      serverHash: remote.serverHash,
+      serverRevision: remote.serverRevision,
+      serverDeleted: !!remote.serverDeleted,
+    });
+    if (!stored) return "failed";
+  } catch (e) {
+    dumpError(`[LargeAttachment] Unable to persist conflict for ${path}`, e);
+    return "failed";
+  }
+  return "stored";
+};
+
+const reportFileConflictOutcome = (plugin: FastSync, input: FileConflictInput, outcome: FileConflictOutcome): void => {
+  if (outcome === "stored") {
+    reportLargeAttachmentConflict(plugin, input.path, input.action, input.reportReason || "unverified local digest");
+  } else if (outcome === "failed") {
+    dumpError(`[LargeAttachment] Conflict could not be recorded; keeping local copy: ${input.path}`);
+  }
+};
+
+const conflictReasonKey = async (): Promise<{ bothModified: string; remoteDeleted: string; noBaseline: string }> => {
+  try {
+    const mod = await import("./conflict_store");
+    return {
+      bothModified: mod.CONFLICT_REASON_BOTH_MODIFIED || "both_modified",
+      remoteDeleted: mod.CONFLICT_REASON_REMOTE_DELETED || "remote_deleted",
+      noBaseline: mod.CONFLICT_REASON_NO_BASELINE || "no_baseline",
+    };
+  } catch {
+    return { bothModified: "both_modified", remoteDeleted: "remote_deleted", noBaseline: "no_baseline" };
+  }
+};
+
+const readCurrentLocalBytes = async (plugin: FastSync, path: string): Promise<ArrayBuffer | undefined> => {
+  try {
+    const adapter = plugin.app.vault.adapter;
+    if (await adapter.exists(path)) return await adapter.readBinary(path);
+  } catch { /* best-effort conflict copy */ }
+  return undefined;
+};
+
+const reportLargeAttachmentConflict = (plugin: FastSync, path: string, action: string, reason: string): void => {
+  const verb = action === "FileDeleteConflict" ? "删除" : action === "FileRename" ? "改名" : action.includes("Mtime") ? "改写时间" : "覆盖";
+  const message = `大附件完整摘要校验未通过，已保留本地并阻止自动${verb}（${reason}）: ${path}`;
+  dump(message);
+  // 下载已有唯一的尝试行，交给调用方将它收口为 conflict，不能再追加第二条取消。
+  if (action !== "FileDownload") {
+    try {
+      SyncLogManager.getInstance().addLog("receive", action, message, "cancelled", path);
+    } catch { /* log sink unavailable */ }
+  }
+  const now = Date.now();
+  const key = `${action}|${path}`;
+  if (now - (largeDigestNoticeAt.get(key) || 0) > 60000) {
+    largeDigestNoticeAt.set(key, now);
+    try {
+      if (typeof showSyncNotice === "function") showSyncNotice(`Fast Note Sync kept local large attachment (conflict or unverified digest): ${path}`, 8000);
+    } catch { /* notice sink unavailable */ }
+  }
+};
+
+// >15MiB 附件的三段采样无法覆盖全文；只有完整摘要与服务端已确认摘要一致，才证明本地未被暗中改写。
+const verifyLargeLocalAttachment = async (
+  plugin: FastSync,
+  path: string,
+  stat?: { size: number; mtime: number; ctime?: number },
+): Promise<LargeLocalCheck> => {
+  if (typeof readAttachmentSnapshot !== "function") return { ok: false, reason: "snapshot helper unavailable", failure: true };
+  let snapshot: LargeLocalCheck["snapshot"];
+  try {
+    snapshot = await readAttachmentSnapshot(plugin, path, stat);
+  } catch (e) {
+    return { ok: false, reason: `local read failed: ${formatDownloadError(e)}`, failure: true };
+  }
+  const manager = plugin.fileHashManager as unknown as { getConfirmedDigest?: (p: string) => string | undefined } | undefined;
+  const confirmedDigest = typeof manager?.getConfirmedDigest === "function" ? manager.getConfirmedDigest(path) : undefined;
+  if (!snapshot.digest) return { ok: false, reason: "full-content digest unavailable", snapshot };
+  if (!confirmedDigest) return { ok: false, reason: "missing confirmed digest baseline", snapshot };
+  if (snapshot.digest !== confirmedDigest) return { ok: false, reason: "local digest differs from confirmed baseline", snapshot };
+  return { ok: true, snapshot };
+};
+
+const fullDigestForBytes = async (bytes: ArrayBuffer): Promise<string | undefined> =>
+  bytes.byteLength > LARGE_DIGEST_LIMIT && typeof fullContentDigest === "function"
+    ? await fullContentDigest(bytes)
+    : undefined;
+
 // 下载内存缓冲控制 (20MB 阈值防止 OOM)
 let currentDownloadBufferBytes = 0
 const MAX_DOWNLOAD_BUFFER_BYTES = 20 * 1024 * 1024
@@ -189,11 +505,48 @@ const uploadAckTimers = new Map<string, number>()
 const uploadRetries = new Map<string, number>()
 // An ACK has no content/session identity on 3.8/3.7/3.6.1. Keep the actual sent
 // snapshot separate from queued work; after a timeout, ACK identity is ambiguous.
-const sentUploadContent = new Map<string, { hash: string; mtime: number; size: number }>()
+interface SentUpload { hash: string; mtime: number; size: number; digest?: string }
+const sentUploadContent = new Map<string, SentUpload>()
+const acknowledging = new WeakSet<SentUpload>()
+interface UploadLog extends TransferLog {
+  plugin: FastSync
+  context?: string | null
+  sessionId: string
+  pathHash: string
+  sent?: SentUpload
+  waiting?: boolean
+  previousHash?: string
+}
+const uploadLogs = new Map<string, UploadLog>()
 const ambiguousUploadAcks = new Set<string>()
 const uploadContexts = new Map<string, string | null>()
+// 旧协议原生重命名：发送前实际核对过新路径磁盘与旧确认摘要，Ack 后可保留该摘要
+// Legacy native rename: the new-path disk was actually verified against the old confirmed digest
+// before sending, so the Ack may retain that digest for later scan checks
+const pendingRenameVerifications = new WeakMap<object, { digest: string; mtime: number; size: number }>()
 
-function clearUploadTracking(path: string): void {
+// WS 错误优先按会话精确匹配。不能定位到当前请求的应答交回通用错误日志，不猜测其它操作。
+export function recordTransferError(action: string, path: string | undefined, sessionId: string | undefined,
+  message: string, plugin?: FastSync): boolean {
+  const uploadPath = sessionId ? sessionIdToPathMap.get(sessionId) : path
+  const upload = uploadPath ? uploadLogs.get(uploadPath) : undefined
+  if (upload && (!plugin || upload.plugin === plugin) && (!path || path === upload.path) &&
+      (sessionId ? upload.sessionId === sessionId : action === "FileUpload" || action === "FileUploadAck")) {
+    logTransfer(upload, "failed", undefined, message)
+    return true
+  }
+  if (!plugin || !["FileChunkDownload", "FileSyncChunkDownload", "FileDownload"].includes(action)) return false
+  const session = sessionId ? plugin.fileDownloadSessions.get(sessionId)
+    : path ? plugin.fileDownloadSessions.get(`temp_${normalizePath(path)}`) : undefined
+  if (!session || (path && normalizePath(path) !== session.path)) return false
+  logTransfer(downloadLog(session), "failed", undefined, message)
+  return true
+}
+
+function clearUploadTracking(path: string, outcome: TransferOutcome | null = "cancelled", message?: string): void {
+  const log = uploadLogs.get(path)
+  uploadLogs.delete(path)
+  if (log && outcome) logTransfer(log, outcome, undefined, message)
   const timer = uploadAckTimers.get(path)
   if (timer !== undefined) window.clearTimeout(timer)
   uploadAckTimers.delete(path)
@@ -236,10 +589,14 @@ function armUploadAckTimeout(path: string, plugin: FastSync): void {
 
 function recoverUpload(path: string, plugin: FastSync): void {
   const context = uploadContexts.get(path)
+  const log = uploadLogs.get(path)
   ambiguousUploadAcks.add(path)
-  clearUploadTracking(path)
+  clearUploadTracking(path, null)
   plugin.concurrencyLimiter.releaseSlot(path)
-  if (isPluginUnloading || !plugin.websocket.isOpen || context !== plugin.syncState.activeSyncContext) return
+  if (isPluginUnloading || !plugin.websocket.isOpen || context !== plugin.syncState.activeSyncContext) {
+    if (log) logTransfer(log, "cancelled")
+    return
+  }
   const attempts = (uploadRetries.get(path) || 0) + 1
   uploadRetries.set(path, attempts)
   const file = plugin.app.vault.getFileByPath(path)
@@ -248,14 +605,49 @@ function recoverUpload(path: string, plugin: FastSync): void {
     const page = plugin.syncState.pendingFilePushPageIndex.get(path)
     plugin.syncState.pendingFilePushPageIndex.delete(path)
     plugin.recordSyncCompleted('file', page)
-    SyncLogManager.getInstance().addLog('receive', 'FileUpload', 'Upload acknowledgement unavailable after bounded retries', 'error', path)
+    logTransfer(log ?? newTransferLog("FileUpload", path), "failed", undefined, "Upload acknowledgement unavailable after bounded retries")
     return
   }
+  if (log) logTransfer(log, "cancelled")
   // Recheck current local content; never reuse an expired session or stale bytes.
   void fileModify(file, plugin, false, true).catch(error => {
     dumpError('Upload recovery failed', error)
     recoverUpload(path, plugin)
   })
+}
+
+/**
+ * >15MiB 附件在采样哈希不变、本地完整摘要却偏离已确认内容时，按既有冲突流程冻结。
+ * 旧服务端只比较采样哈希，无法接收这份本地改动，不能把它当成“未变”或自动重传。
+ *
+ * Freeze a >15MiB attachment as a conflict when its full-content digest diverged from the
+ * confirmed bytes while the sampled wire hash stayed equal. Legacy servers only compare the
+ * sampled hash and cannot accept this local edit, so it is neither "unchanged" nor re-uploaded.
+ */
+async function recordLargeAttachmentDigestConflict(
+  plugin: FastSync,
+  path: string,
+  contentHash: string,
+  baseline?: { baseHash?: string | null; baseRevision?: string },
+): Promise<boolean> {
+  const baseHash = baseline?.baseHash ?? plugin.fileHashManager.getPathHash(path) ?? contentHash
+  try {
+    const { storeSyncConflict, CONFLICT_REASON_BOTH_MODIFIED } = await import("./conflict_store")
+    return await storeSyncConflict(plugin, {
+      kind: "file",
+      path,
+      pathHash: hashContent(path),
+      reason: CONFLICT_REASON_BOTH_MODIFIED,
+      baseHash,
+      baseMissing: baseHash === "",
+      serverHash: baseHash,
+      serverRevision: baseline?.baseRevision ?? plugin.fileHashManager.getBaselineRevision?.(path) ?? "",
+      serverDeleted: false,
+    })
+  } catch (error) {
+    dumpError(`[LargeAttachment] Unable to record digest conflict for ${path}`, error)
+    return false
+  }
 }
 
 // 大文件跳过同步通知去重：本会话内已提示过的 "path|size"，避免同一文件每轮同步重复弹 toast
@@ -398,15 +790,8 @@ const failFileDownloadSession = async (plugin: FastSync, session: FileDownloadSe
   if (sessionRuntimeMap.get(session)?.revoked) return
   dumpError(`File download failed: ${session.path} (${session.sessionId}) - ${message}`)
   const completedCount = getCompletedDownloadChunks(session)
-  SyncLogManager.getInstance().addOrUpdateLog({
-    id: session.sessionId || `download_${session.path}`,
-    type: 'receive',
-    action: 'FileDownload',
-    path: session.path,
-    status: 'error',
-    progress: session.totalChunks === 0 ? 0 : Math.floor((completedCount / session.totalChunks) * 100),
-    message
-  });
+  logTransfer(downloadLog(session), "failed",
+    session.totalChunks === 0 ? 0 : Math.floor((completedCount / session.totalChunks) * 100), message)
   await cleanupFileDownloadSession(plugin, session, true)
   if (releaseSlot && !isStaleDownload(plugin, session)) {
     plugin.concurrencyLimiter?.releaseSlot?.(session.initialSlotKey || `download_${session.path}`)
@@ -560,7 +945,7 @@ export const clearAllTempChunks = async (plugin: FastSync) => {
 export const clearUploadTrackingForConflict = (path: string): void => {
   const active = activeUploadsMap.get(path)
   if (active) { active.cancelled = true; active.abort.abort() }
-  clearUploadTracking(path)
+  clearUploadTracking(path, "conflict")
   uploadRetries.delete(path)
   uploadContexts.delete(path)
   sentUploadContent.delete(path)
@@ -568,6 +953,8 @@ export const clearUploadTrackingForConflict = (path: string): void => {
 }
 
 export const clearUploadQueue = () => {
+  for (const log of uploadLogs.values()) logTransfer(log, "cancelled")
+  uploadLogs.clear()
   for (const timer of uploadAckTimers.values()) window.clearTimeout(timer)
   for (const state of activeUploadsMap.values()) { state.cancelled = true; state.abort.abort() }
   uploadAckTimers.clear()
@@ -605,7 +992,7 @@ export const BINARY_PREFIX_FILE_SYNC = "00"
 /**
  * 文件（非笔记）修改事件处理
  */
-export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, forceCheck = false, options?: { isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord }) {
+export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, forceCheck = false, options?: { onSent?: () => void; canSend?: () => boolean; isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord }) {
   if (!options?.isConflictResolved && plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   if (!(file instanceof TFile)) return
@@ -644,18 +1031,56 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     }
   }
 
-  await plugin.lockManager.withLock(file.path, async () => {
+  const resolutionScope = options?.isConflictResolved && file.stat.size > LARGE_DIGEST_LIMIT
+    ? captureDownloadScope(plugin) : undefined
+  return plugin.lockManager.withLock(file.path, async () => {
     plugin.addIgnoredFile(file.path)
     try {
       const baseHash = plugin.fileHashManager.getPathHash(file.path)
       const lastSyncMtime = plugin.lastSyncMtime.get(file.path)
+      const largeAttachment = file.stat.size > COMPLETE_SAMPLE_LIMIT
+      const confirmedDigest = largeAttachment ? plugin.fileHashManager.getConfirmedDigest?.(file.path) : undefined
+      // 只有已确认过完整摘要的 >15MiB 附件才强制整文件读取：协议只采样头/中/尾，
+      // 采样哈希相同不足以证明内容没变，必须完整摘要一致才能沿用快速跳过
+      // Only >15MiB attachments with a confirmed full digest are fully re-read: the wire only
+      // samples head/mid/tail, so an equal sampled hash cannot prove the bytes are unchanged
+      const verifyLargeDigest = !!confirmedDigest && typeof readAttachmentSnapshot === "function"
 
       // --- 优化：非实时事件可先尝试从缓存获取有效哈希；实时 modify 事件直接重算，避免同大小/同粒度 mtime 覆写被缓存吞掉 ---
       let contentHash: string | null = eventEnter
         ? null
         : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
       let effectiveSize = file.stat.size;
-      if (contentHash === null) {
+      if (verifyLargeDigest) {
+        // >15MiB 附件协议只采样头/中/尾：协议哈希与本地完整摘要必须来自同一次实际读取，
+        // 且已确认摘要存在时以完整摘要判断是否真的没变，采样哈希相同不足以跳过或确认。
+        // >15MiB attachments are sampled head/mid/tail on the wire: the wire hash and the local
+        // full digest come from one actual read, and a known confirmed digest decides whether the
+        // bytes are unchanged — an equal sampled hash alone is not enough to skip or confirm.
+        let localDigest: string | undefined;
+        try {
+          const snapshot = await readAttachmentSnapshot(plugin, file.path, file.stat);
+          contentHash = snapshot.hash;
+          effectiveSize = snapshot.size;
+          localDigest = snapshot.digest;
+        } catch (error) {
+          dump(`File modify skipped, attachment changed or unreadable during snapshot: ${file.path}`, error);
+          return;
+        }
+        if (localDigest === undefined) {
+          dump(`File modify skipped, confirmed digest cannot be verified now: ${file.path}`);
+          return;
+        }
+        // 仅当采样哈希仍等于基线（服务端会跳过同采样上传）而完整摘要已偏离时转冲突；
+        // 采样哈希也变了说明是普通新内容，走既有上传并在 Ack 时确认新摘要
+        // Only a same-sampled-hash divergence (the server would skip that upload) is frozen;
+        // a changed sampled hash is ordinary new content and uploads normally, confirming on Ack
+        if (localDigest !== confirmedDigest && contentHash === baseHash && !options?.isConflictResolved) {
+          dump(`[LargeAttachment] sampled hash unchanged but content digest differs: ${file.path}`);
+          await recordLargeAttachmentDigestConflict(plugin, file.path, contentHash);
+          return;
+        }
+      } else if (contentHash === null) {
         if (typeof hashFileWithSizeAsync === "function") {
           const hashed = await hashFileWithSizeAsync(plugin.app, file.path);
           contentHash = hashed.hash;
@@ -714,6 +1139,55 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
         ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),
       }
+      // 同采样的大附件只有在条件请求实际发出后才能解除冻结。排队或等待缓冲区时
+      // 仍可能切换连接、进入只读或取消；此时不留待传记录，也不启动自动重试。
+      if (resolutionScope && options?.baseline?.hash === contentHash) {
+        const socket = plugin.websocket.client?.ws
+        const cancelled = () => !isDownloadScopeCurrent(plugin, resolutionScope) ||
+          plugin.websocket.client?.ws !== socket || plugin.settings.readonlySyncEnabled || !!plugin.syncRoundReadonly ||
+          !plugin.syncState.largeFileConflictUpload || !plugin.isSyncBaselineModeEnabled?.() ||
+          !data.baseRevision || data.baseHash !== contentHash || file.path !== data.path
+        if (cancelled() || !await plugin.concurrencyLimiter.waitForSlot(data.path)) return false
+        let sent = false
+        try {
+          if (cancelled()) return false
+          sent = await plugin.websocket.SendMessage("FileUploadCheck", data, cancelled, () => {
+            plugin.pendingFileDeleteAcks.delete(data.path)
+            plugin.pendingUploadHashes.set(data.path, contentHash)
+            plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
+            sentUploadContent.set(data.path, { hash: contentHash, mtime: data.mtime, size: data.size })
+            uploadContexts.set(data.path, plugin.syncState.activeSyncContext)
+            armUploadAckTimeout(data.path, plugin)
+          })
+          return sent
+        } finally {
+          if (!sent) plugin.concurrencyLimiter.releaseSlot(data.path)
+        }
+      }
+      if (options?.canSend) {
+        const limiter = plugin.concurrencyLimiter
+        const abort = () => !options.canSend?.() || file.path !== data.path || activeUploadsMap.has(data.path)
+          || uploadAckTimers.has(data.path) || isPathExcluded(data.path, plugin)
+        if (abort()) return
+        const slot = await limiter.waitForSlotWithLease(data.path)
+        if (!slot.granted) return
+        let sent = false
+        try {
+          if (abort()) return
+          await plugin.websocket.SendMessage("FileUploadCheck", data, abort, () => {
+            sent = true
+            options.onSent?.()
+            plugin.pendingUploadHashes.set(data.path, data.contentHash)
+            plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
+            sentUploadContent.set(data.path, {hash: data.contentHash, mtime: data.mtime, size: data.size})
+            uploadContexts.set(data.path, plugin.syncState.activeSyncContext)
+            armUploadAckTimeout(data.path, plugin)
+          })
+        } finally {
+          if (!sent) limiter.releaseSlotIfOwned(slot.lease)
+        }
+        return
+      }
       // 将 hash 暂存到 pending map，等待服务端 FileUploadAck 后再写入 hashManager
       // Temporarily store hash in pending map, update hashManager only after server FileUploadAck
       // 新建操作覆盖删除意图，清除 pending 防止晚到的 Ack 错误删除新文件 hash
@@ -722,6 +1196,13 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       plugin.pendingUploadHashes.set(file.path, contentHash)
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
       if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) return
+      if (!options?.isConflictResolved && plugin.syncState?.conflictedPaths?.has(file.path)) {
+        dump(`File modify aborted, conflict recorded while queued: ${file.path}`)
+        plugin.pendingUploadHashes.delete(file.path)
+        plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
+        plugin.concurrencyLimiter.releaseSlot(file.path)
+        return
+      }
       // 排队期间完全相同的 contentHash 可能已被分页上传无歧义地确认并落入基线：
       // 此时基线已等于本题内容、无 pending、也没有超时恢复留下的歧义标记，再发 FileUploadCheck 纯属冗余。
       // 3.7.0 对无需更新的检查不回包，冗余检查会让名额占满 60s 后超时重入（1000 附件测试组合 2 的积压根因）。
@@ -934,6 +1415,10 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
     if (retryGuard && !retryGuard()) return;
     const sourceHasBaseline = plugin.fileHashManager.getPathHash(oldfile) !== null;
     await fileModify(file, plugin, true, true);
+    if (plugin.syncState?.conflictedPaths?.has(file.path)) {
+      dump(`File rename paused, target conflict: ${file.path}`)
+      return
+    }
     const explicit = retryBaselineHash !== undefined
       ? { hash: retryBaselineHash, hashMissing: false, revision: retryBaselineRevision || "" } as BaselineDeleteRecord
       : undefined;
@@ -970,6 +1455,49 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
           }
         }
 
+        // >15MiB 旧协议原生改名前必须实际复核新路径磁盘与旧已确认摘要：
+        // 同采样异摘要既是服务端无法接收的本地改动，也不能凭采样相等当作已核对
+        // Verify the actual new-path disk against the old confirmed digest before a legacy
+        // native rename: same sample with a different digest is a local edit the server cannot
+        // accept and must never be passed off as verified by the sampled hash alone
+        let renameVerification: { digest: string; mtime: number; size: number } | undefined
+        const oldBaselineHash = plugin.fileHashManager.getPathHash(oldfile)
+        const oldConfirmedDigest = file.stat.size > COMPLETE_SAMPLE_LIMIT
+          && oldBaselineHash !== null && contentHash === oldBaselineHash
+          ? plugin.fileHashManager.getConfirmedDigest?.(oldfile)
+          : undefined
+        if (oldConfirmedDigest) {
+          if (typeof readAttachmentSnapshot !== "function") {
+            dump(`File rename skipped, attachment snapshot unavailable for digest verification: ${file.path}`)
+            return
+          }
+          let snapshot: Awaited<ReturnType<typeof readAttachmentSnapshot>>
+          try {
+            snapshot = await readAttachmentSnapshot(plugin, file.path, file.stat)
+          } catch (error) {
+            dump(`File rename skipped, attachment changed or unreadable during digest verification: ${file.path}`, error)
+            return
+          }
+          if (snapshot.hash === contentHash) {
+            if (snapshot.digest === undefined) {
+              dump(`File rename skipped, confirmed digest cannot be verified: ${file.path}`)
+              return
+            }
+            if (snapshot.digest !== oldConfirmedDigest) {
+              dump(`[LargeAttachment] File rename sampled hash unchanged but content digest differs: ${file.path}`)
+              await recordLargeAttachmentDigestConflict(plugin, file.path, contentHash, {
+                baseHash: oldBaselineHash,
+                baseRevision: plugin.fileHashManager.getBaselineRevision?.(oldfile) ?? "",
+              })
+              return
+            }
+            renameVerification = { digest: snapshot.digest, mtime: snapshot.mtime, size: snapshot.size }
+          }
+          // 采样哈希已不同：本地是另一份内容，沿用既有后续上传流程，不携带旧摘要
+          // A different sampled hash means ordinary new local content; keep the existing follow-up
+          // upload flow and do not carry the old digest
+        }
+
         const data = {
           vault: plugin.settings.vault,
           oldPath: oldfile,
@@ -980,8 +1508,15 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
         if (retryGuard && !retryGuard()) return
         // 将重命名推入待确认队列，等待服务端 FileRenameAck 后再更新 hashManager
         // Push rename to pending queue; hashManager will be updated after server FileRenameAck
-        if (!plugin.pendingFileRenames.some(entry => entry.oldPath === oldfile && entry.newPath === file.path)) {
-          plugin.pendingFileRenames.push({ oldPath: oldfile, newPath: file.path, contentHash })
+        const existingRename = plugin.pendingFileRenames.find(entry => entry.oldPath === oldfile && entry.newPath === file.path)
+        if (!existingRename) {
+          const entry = { oldPath: oldfile, newPath: file.path, contentHash }
+          if (renameVerification) pendingRenameVerifications.set(entry, renameVerification)
+          plugin.pendingFileRenames.push(entry)
+        } else if (renameVerification) {
+          pendingRenameVerifications.set(existingRename, renameVerification)
+        } else {
+          pendingRenameVerifications.delete(existingRename)
         }
         if (!await plugin.concurrencyLimiter.waitForSlot(file.path, true)) return
         if (retryGuard && !retryGuard()) { plugin.concurrencyLimiter.releaseSlot(file.path); return }
@@ -1035,7 +1570,7 @@ function trashOptionAvailable(vault: Vault): boolean {
  * Any failed step keeps the local file; without the journal nothing is deleted, because the
  * offline scan could not tell this cleanup apart from a user deletion.
  */
-export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: TFile, contentHash: string): Promise<boolean> {
+export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: TFile, contentHash: string, contentDigest?: string): Promise<boolean> {
   if (!plugin.settings.cloudPreviewEnabled || !plugin.settings.cloudPreviewAutoDeleteLocal) return false;
   const { path } = file;
   const ext = path.substring(path.lastIndexOf(".")).toLowerCase();
@@ -1068,6 +1603,12 @@ export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: 
     const size = file.stat.size;
     if (size <= 0 || size > MAX_VERIFIABLE_ATTACHMENT_BYTES) {
       dump(`Cloud Preview: Auto delete skip, unverifiable size for ${file.path}`, size);
+      return false;
+    }
+    // >15MiB 必须带上传快照的完整摘要：无法核对完整字节时保守跳过，不凭采样哈希清理本地
+    // >15MiB requires the uploaded snapshot's full digest; without it skip conservatively
+    if (size > COMPLETE_SAMPLE_LIMIT && !contentDigest) {
+      dump(`Cloud Preview: Auto delete skip, large attachment full digest unavailable for ${file.path}`);
       return false;
     }
 
@@ -1106,6 +1647,14 @@ export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: 
       dump(`Cloud Preview: Auto delete skip, full content hash mismatch for ${file.path}`);
       return false;
     }
+    // >15MiB 上传快照的完整摘要：本地/远端字节都必须等于刚发送并确认的那份内容，
+    // 在途同大小/同 mtime/同采样哈希的再编辑不得被自动删除
+    // Full digest of the >15MiB sent snapshot: both local and remote bytes must equal the content
+    // that was just sent, so an in-flight same-size/same-mtime/same-sample edit is never deleted
+    if (contentDigest && (localSha256 !== contentDigest || remoteSha256 !== contentDigest)) {
+      dump(`Cloud Preview: Auto delete skip, full content digest mismatch for ${file.path}`);
+      return false;
+    }
 
     // 哈希计算期间可能经过较长时间：写日志前再核对一次文件身份/原路径/mtime/大小、设置与卸载状态，
     // 任何一项变化都取消清理，避免删掉已被用户改动或替换的文件
@@ -1134,6 +1683,23 @@ export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: 
       await eviction.record({ path, sha256: localSha256, size, evictedAt: Date.now() });
       recorded = true;
       if (!stillCurrent()) return false;
+      if (contentDigest) {
+        // 记账到清理之间若又被同大小/同 mtime 的编辑替换（采样哈希相同），再读一次核对完整摘要，
+        // 避免移入回收站的其实是尚未上传的新内容
+        // Re-read before trashing: a same-size/same-mtime edit made after journaling leaves the
+        // sampled hash equal, so only a fresh full-content digest proves the bytes are the uploaded ones
+        const latestBytes = await plugin.app.vault.readBinary(file);
+        if (latestBytes.byteLength !== size || file.stat.mtime !== mtime || file.stat.size !== size
+          || plugin.app.vault.getFileByPath(file.path) !== file) {
+          dump(`Cloud Preview: Auto delete skip, local file changed before trash for ${file.path}`);
+          return false;
+        }
+        const latestDigest = await fullContentDigest(latestBytes);
+        if (latestDigest !== contentDigest) {
+          dump(`Cloud Preview: Auto delete skip, full content digest changed before trash for ${file.path}`);
+          return false;
+        }
+      }
       // 只屏蔽这次移入回收站产生的事件；无论移动成败都释放 ignored 状态
       // Suppress only the events of this move; the ignored state is released either way
       plugin.addIgnoredFile(path);
@@ -1176,6 +1742,10 @@ export async function maybeAutoDeleteUploadedAttachment(plugin: FastSync, file: 
  */
 export const receiveFileUpload = async function (data: FileUploadMessage, plugin: FastSync, outsideRound = false) {
   if (plugin.settings.syncEnabled == false) return
+  const log: UploadLog = {
+    ...newTransferLog("FileUpload", data.path, undefined, outsideRound ? null : (data as {context?: string}).context), plugin, sessionId: data.sessionId, pathHash: data.pathHash,
+    context: outsideRound ? null : plugin.syncState.activeSyncContext,
+  }
 
   // 只读门禁：本轮入口快照与实时设置取或（fail-closed），理由同笔记上传入口
   // Read-only gate: OR the round's entry snapshot with the live setting (fail-closed);
@@ -1185,10 +1755,20 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     // 留一份带路径的清单，用户可以只开只读跑一轮看清“本机有、服务端没有”的条目
     // Keep a per-path list so a read-only round shows what exists locally but not on the server
     syncDiagnostics.recordUploadSkippedReadOnly?.(data.path)
+    logTransfer(log, "skipped")
     if (!outsideRound) plugin.recordSyncCompleted('file', data.pageIndex)
     return
   }
   if (plugin.fileHashManager?.awaitingRepair?.(data.path) || isPathExcluded(data.path, plugin)) {
+    logTransfer(log, "skipped")
+    if (!outsideRound) plugin.recordSyncCompleted('file', data.pageIndex)
+    return
+  }
+  // 冲突冻结的附件不自动上传（与 fileModify / fileDelete 的冻结门禁一致）
+  // A frozen conflicted attachment never auto-uploads (same freeze gate as fileModify / fileDelete)
+  if (plugin.syncState?.conflictedPaths?.has(data.path)) {
+    dump(`File upload paused, unresolved conflict: ${data.path}`)
+    logTransfer(log, "conflict")
     if (!outsideRound) plugin.recordSyncCompleted('file', data.pageIndex)
     return
   }
@@ -1211,6 +1791,8 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     return
   }
   if (previousSession) {
+    const previous = uploadLogs.get(data.path)
+    log.previousHash = previous?.waiting ? previous.sent?.hash : previous?.previousHash
     plugin.concurrencyLimiter.cancelQueued?.(data.path)
     clearUploadTracking(data.path)
   }
@@ -1220,12 +1802,14 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
   const file = plugin.app.vault.getFileByPath(normalizePath(data.path))
   if (!file) {
     clearUploadTracking(data.path)
+    logTransfer(log, "skipped")
     dump(`File not found for upload: ${data.path} `)
     if (!outsideRound) plugin.recordSyncCompleted('file', data.pageIndex)
     return
   }
   if (isLargeBinarySyncRisk(file.stat.size, plugin)) {
     clearUploadTracking(data.path)
+    logTransfer(log, "skipped")
     dump(`Skip file upload for large attachment (${describeBinarySyncLimit(plugin)} limit): ${data.path}`, file.stat.size)
     notifyLargeFileSkipped(plugin, data.path, file.stat.size, `Fast Note Sync skipped large file upload: ${data.path}`)
     if (!outsideRound) plugin.recordSyncCompleted('file', data.pageIndex)
@@ -1252,6 +1836,8 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
   const chunkSize = data.chunkSize || 1024 * 1024
   const actualTotalChunks = file.stat.size === 0 ? 1 : Math.ceil(file.stat.size / chunkSize)
+  uploadLogs.set(data.path, log)
+  logTransfer(log, undefined, 0)
 
   // 始终在进入并发队列前就累加待上传分片总数，以精确驱动进度条
   if (!outsideRound) plugin.totalChunksToUpload += actualTotalChunks
@@ -1259,10 +1845,10 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
   const runUpload = async () => {
     // 标记该路径进入活跃上传状态
     if (!await plugin.concurrencyLimiter.waitForSlot(data.path, false, 10)) {
-      if (pathToSessionIdMap.get(data.path) === data.sessionId) clearUploadTracking(data.path)
+      if (uploadLogs.get(data.path) === log) clearUploadTracking(data.path)
       return;
     }
-    if (pathToSessionIdMap.get(data.path) !== data.sessionId) return;
+    if (uploadLogs.get(data.path) !== log || pathToSessionIdMap.get(data.path) !== data.sessionId) return;
     const vaultName = plugin.app.vault.getName()
     const checkpointKey = `fns-${vaultName}-uploadSession-${data.pathHash}`
     const previousTimer = uploadAckTimers.get(data.path)
@@ -1277,14 +1863,31 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     try {
       // 延迟到任务排到时才读取文件内容, 减少内存积压
       let content: ArrayBuffer | null = null;
+      let uploadHash: string | null = null;
+      let uploadDigest: string | undefined;
+      let uploadMtime = file.stat.mtime;
+      let uploadSize = file.stat.size;
       try {
         logMemorySnapshot(`before upload read ${data.path}`)
-        content = await plugin.app.vault.readBinary(file)
+        if (file.stat.size > COMPLETE_SAMPLE_LIMIT && typeof readAttachmentSnapshot === "function") {
+          // >15MiB：实际发送的字节与采样哈希、完整摘要取自同一次读取，避免二次读取不一致
+          // >15MiB: the bytes actually sent, the sampled wire hash and the full digest all come
+          // from the same read, so a second read can never describe different bytes
+          const snapshot = await readAttachmentSnapshot(plugin, file.path, file.stat)
+          content = snapshot.bytes
+          uploadHash = snapshot.hash
+          uploadDigest = snapshot.digest
+          uploadMtime = snapshot.mtime
+          uploadSize = snapshot.size
+        } else {
+          content = await plugin.app.vault.readBinary(file)
+        }
       } catch (e) {
         dump(`Failed to read file for upload: ${data.path}`, e)
       }
+      if (uploadState.cancelled || activeUploadsMap.get(data.path) !== uploadState) return
       if (!content) {
-        clearUploadTracking(data.path)
+        clearUploadTracking(data.path, "failed", "Failed to read attachment for upload")
         if (!outsideRound) plugin.fileSyncTasks.failed++
         if (!outsideRound) plugin.totalChunksToUpload -= actualTotalChunks
         plugin.concurrencyLimiter.releaseSlot(data.path)
@@ -1292,18 +1895,28 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         return;
       }
 
-      const contentHash = await hashFileAsync(plugin.app, file.path)
+      // 同一份即将发送的字节用于匹配回执；不能另读路径而把较新的编辑关联给旧分片。
+      const contentHash = uploadHash ?? await hashArrayBuffer?.(content) ?? await hashFileAsync(plugin.app, file.path)
+      const logDigest = uploadDigest ?? (content.byteLength <= LARGE_DIGEST_LIMIT && uploadSize <= LARGE_DIGEST_LIMIT
+        ? await transferDigest(content) : undefined)
+      if (uploadState.cancelled || activeUploadsMap.get(data.path) !== uploadState) return
+      if (logDigest) log.version = `digest:${logDigest}`
       logMemorySnapshot(`after upload hash ${data.path}`)
       // 将 hash 暂存到 pending map，等待服务端 FileUploadAck 后再写入 hashManager
       // Temporarily store hash in pending map, update hashManager only after server FileUploadAck
-      sentUploadContent.set(data.path, { hash: contentHash, mtime: file.stat.mtime, size: file.stat.size })
+      log.sent = { hash: contentHash, mtime: uploadMtime, size: uploadSize, digest: uploadDigest }
+      sentUploadContent.set(data.path, log.sent)
       plugin.pendingUploadHashes.set(data.path, contentHash)
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
       // 记录当前文件的 mtime/size 到缓存，以便后续利用。只写缓存：同步基线要等 FileUploadAck，
       // 否则上传中断后基线会声称服务端已有这份内容（haierkeys/fast-note-sync-service#512）
+      // >15MiB 不在这里写缓存，避免覆盖已确认的完整摘要；确认由 Ack 携带摘要完成
       // Cache only: the sync baseline waits for FileUploadAck, or an interrupted upload leaves a
-      // baseline claiming the server already has this content
-      plugin.fileHashManager.setFileHashes([[data.path, contentHash]], () => file.stat)
+      // baseline claiming the server already has this content. >15MiB skips this write so the
+      // confirmed full digest is not dropped before the Ack can refresh it with the digest
+      if (!(uploadSize > COMPLETE_SAMPLE_LIMIT)) {
+        plugin.fileHashManager.setFileHashes([[data.path, contentHash]], () => file.stat)
+      }
 
       // 使用外层计算好的 actualTotalChunks
 
@@ -1389,14 +2002,6 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         }
         clearUploadTracking(data.path);
         dump(`Upload interrupted for ${data.path} at chunk ${chunkIndex}/${actualTotalChunks} (${reason}), keeping checkpoint for resume`);
-        SyncLogManager.getInstance().addOrUpdateLog({
-          id: data.sessionId,
-          type: 'send',
-          action: 'FileUpload',
-          path: data.path,
-          status: 'pending',
-          message: '连接或同步范围已变化，等待后续续传'
-        });
         plugin.concurrencyLimiter.releaseSlot(data.path);
       };
 
@@ -1452,6 +2057,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
           },
           () => {
             // after: 发送成功后更新计数和日志
+            if (uploadState.cancelled || uploadLogs.get(data.path) !== log) return
             if (!outsideRound) plugin.uploadedChunksCount++
             const currentProgress = Math.floor(((i + 1) / actualTotalChunks) * 100);
             const isLastChunk = (i + 1) === actualTotalChunks;
@@ -1471,15 +2077,9 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
               }
             }
 
-            // 更新日志进度
-            SyncLogManager.getInstance().addOrUpdateLog({
-              id: data.sessionId,
-              type: 'send',
-              action: 'FileUpload',
-              path: data.path,
-              status: isLastChunk ? 'success' : 'pending',
-              progress: currentProgress
-            });
+            // 100% 表示末片已交给 WebSocket，只有匹配到本次快照的 ACK 才能确认成功。
+            log.waiting = isLastChunk
+            logTransfer(log, isLastChunk ? "waiting" : undefined, currentProgress)
           }
         )
 
@@ -1495,16 +2095,9 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         // resume checkpoint intact (don't clear it, don't bump the completed counter) so the next
         // sync round can resume from the checkpoint after reconnect.
         if (sendResult === 'closed') {
+          if (uploadState.cancelled || uploadLogs.get(data.path) !== log) return
           clearUploadTracking(data.path)
           dump(`Upload interrupted for ${data.path} at chunk ${i}/${actualTotalChunks} (connection closed), will resume after reconnect`);
-          SyncLogManager.getInstance().addOrUpdateLog({
-            id: data.sessionId,
-            type: 'send',
-            action: 'FileUpload',
-            path: data.path,
-            status: 'pending',
-            message: '连接已断开，等待重连后续传'
-          });
           plugin.concurrencyLimiter.releaseSlot(data.path);
           return;
         }
@@ -1546,13 +2139,14 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       // After upload, "cloud preview — delete local" removes the local attachment only after
       // full content verification and the eviction record is persisted
       if (plugin.settings.cloudPreviewEnabled && plugin.settings.cloudPreviewAutoDeleteLocal) {
-        void maybeAutoDeleteUploadedAttachment(plugin, file, contentHash);
+        void maybeAutoDeleteUploadedAttachment(plugin, file, contentHash, uploadDigest);
       }
     } catch (e) {
       dump(`Upload process error for ${data.path}`, e);
+      if (uploadState.cancelled || uploadLogs.get(data.path) !== log) return
       // 异常退出时清除 checkpoint，避免下次用无效的 sessionId 继续
       try { plugin.app.saveLocalStorage(checkpointKey, null) } catch { /* ignore */ }
-      clearUploadTracking(data.path)
+      clearUploadTracking(data.path, "failed", "Failed to upload attachment")
       if (!outsideRound) plugin.fileSyncTasks.failed++
       if (!outsideRound) plugin.totalChunksToUpload -= actualTotalChunks
       plugin.concurrencyLimiter.releaseSlot(data.path);
@@ -1574,15 +2168,18 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdateMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return
   const normalizedPath = normalizePath(data.path)
+  const log = newTransferLog("FileDownload", normalizedPath, data.revision, (data as {context?: string}).context)
 
   // 服务端推送说明该路径已有新内容，清除可能残留的 deleteAck pending 防止 Ack 删除新 hash
   // Server push means path has new content; clear stale deleteAck pending to protect newly-written hash
   plugin.pendingFileDeleteAcks?.delete?.(data.path)
   if (isPathExcluded(normalizedPath, plugin)) {
+    logTransfer(log, "skipped")
     plugin.recordSyncCompleted('file', data.pageIndex);
     return
   }
   if (isLargeBinarySyncRisk(data.size, plugin)) {
+    logTransfer(log, "skipped")
     dump(`Skip file download for large attachment (${describeDownloadLimit(plugin)} limit): ${normalizedPath}`, data.size)
     notifyLargeFileSkipped(plugin, normalizedPath, data.size, `Fast Note Sync skipped large file download: ${normalizedPath}`)
     plugin.recordSyncCompleted('file', data.pageIndex);
@@ -1591,6 +2188,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
 
   // 按需预览从首次同步起生效，不能依赖首次同步已经成功完成。
   if (shouldSkipForCloudPreview(normalizedPath, plugin)) {
+    logTransfer(log, "skipped")
     dump(`Cloud Preview: Skipping file download: ${normalizedPath}`);
     plugin.recordSyncCompleted('file', data.pageIndex);
     return;
@@ -1599,6 +2197,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
   // 网络流量策略：暂缓下载时不建下载会话、不写 hash/基线、不推进同步时间、不删除任何文件
   const readonlyKeep = shouldKeepReadonlyMissing(normalizedPath, data.revision || "", plugin);
   if (readonlyKeep.keep) {
+    logTransfer(log, "skipped")
     skipReadonlyMissing(normalizedPath, data.pageIndex, plugin, readonlyKeep.newlyKept);
     return;
   }
@@ -1614,6 +2213,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
   waitingDownloads.set(plugin, waiting)
   const request = { path: normalizedPath, deleted: false }
   waiting.add(request)
+  const scope = captureDownloadScope(plugin)
   const limiter = plugin.concurrencyLimiter
   const large = data.size >= LARGE_TRANSFER
   let acquired: boolean
@@ -1625,6 +2225,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     acquired = true
   }
   if (!acquired) {
+    logTransfer(log, "cancelled")
     waiting.delete(request)
     dump(`File download aborted (concurrency slot cancelled): ${normalizedPath}`)
     return
@@ -1634,37 +2235,95 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     // 等待并发槽位时设置或本地文件可能变化，旧排队任务也必须重新判断。
     const readonlyKeepAfterSlot = shouldKeepReadonlyMissing(normalizedPath, data.revision || "", plugin);
     if (readonlyKeepAfterSlot.keep) {
+      logTransfer(log, "skipped")
       skipReadonlyMissing(normalizedPath, data.pageIndex, plugin, readonlyKeepAfterSlot.newlyKept);
       plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
       return;
     }
     if (shouldSkipForCloudPreview(normalizedPath, plugin)) {
+      logTransfer(log, "skipped")
       dump(`Cloud Preview: Skipping file download (re-check after slot): ${normalizedPath}`);
       plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
       plugin.recordSyncCompleted('file', data.pageIndex);
       return;
     }
-    if (request.deleted || !plugin.settings.syncEnabled || isPathExcluded(normalizedPath, plugin)) {
+    if (request.deleted || !isDownloadScopeCurrent(plugin, scope) || isPathExcluded(normalizedPath, plugin)) {
+      logTransfer(log, request.deleted || !isDownloadScopeCurrent(plugin, scope) ? "cancelled" : "skipped")
       plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
       plugin.recordSyncCompleted('file', data.pageIndex);
       return;
     }
     // 下载内存缓冲控制：等待期间若连接断开或插件卸载立即退出，避免无限空等
     while (!request.deleted && currentDownloadBufferBytes > MAX_DOWNLOAD_BUFFER_BYTES) {
-      if (!isConnectedDownload(plugin) || isPluginUnloading) {
+      if (!isConnectedDownload(plugin) || !isDownloadScopeCurrent(plugin, scope)) {
+        logTransfer(log, "cancelled")
         plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
         return;
       }
       await sleep(200);
     }
-    if (!isConnectedDownload(plugin)) {
+    if (!isConnectedDownload(plugin) || !isDownloadScopeCurrent(plugin, scope)) {
+      logTransfer(log, "cancelled")
       plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
       return;
     }
-    if (request.deleted || !plugin.settings.syncEnabled || isPathExcluded(normalizedPath, plugin)) {
+    if (request.deleted || isPathExcluded(normalizedPath, plugin)) {
+      logTransfer(log, request.deleted ? "cancelled" : "skipped")
       plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
       plugin.recordSyncCompleted('file', data.pageIndex);
       return;
+    }
+
+    // 下载开始前检查：本地已有 >15MiB 附件时，完整摘要不可信或不符则阻止自动覆盖。
+    const localBeforeDownload = plugin.app.vault.getFileByPath(normalizedPath);
+    let preCheck: LargeLocalCheck | undefined;
+    if (localBeforeDownload && localBeforeDownload.stat.size > LARGE_DIGEST_LIMIT) {
+      preCheck = await verifyLargeLocalAttachment(plugin, normalizedPath, localBeforeDownload.stat);
+      if (!isDownloadScopeCurrent(plugin, scope) || request.deleted || !isConnectedDownload(plugin) ||
+          !isSameLocalFile(localBeforeDownload, plugin.app.vault.getFileByPath(normalizedPath))) {
+        logTransfer(log, "cancelled")
+        plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+        return;
+      }
+      if (!preCheck.ok) {
+        if (preCheck.failure) {
+          if (typeof plugin.fileSyncTasks?.failed === "number") plugin.fileSyncTasks.failed++;
+          dumpError(`[LargeAttachment] Local verification failed; download kept pending: ${normalizedPath} (${preCheck.reason})`);
+          logTransfer(log, "failed", undefined, preCheck.reason || "local verification failed")
+          plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+          plugin.recordSyncCompleted('file', data.pageIndex);
+          return;
+        }
+        const reasons = await conflictReasonKey();
+        const baseHash = plugin.fileHashManager?.getPathHash?.(normalizedPath) ?? "";
+        const conflictInput: FileConflictInput = {
+          plugin,
+          path: normalizedPath,
+          remote: {
+            reason: baseHash === "" ? reasons.noBaseline : reasons.bothModified,
+            baseHash,
+            serverHash: data.contentHash || "",
+            serverRevision: data.revision || "",
+            serverDeleted: false,
+          },
+          localHash: preCheck.snapshot?.hash,
+          localBytes: preCheck.snapshot?.bytes ?? await readCurrentLocalBytes(plugin, normalizedPath),
+          archiveLocal: true,
+          guard: () => isDownloadScopeCurrent(plugin, scope) && !request.deleted && isConnectedDownload(plugin) &&
+            isSameLocalFile(localBeforeDownload, plugin.app.vault.getFileByPath(normalizedPath)),
+          action: "FileDownload",
+          reportReason: preCheck.reason || "unverified local digest",
+        };
+        const outcome = await recordFileConflict(conflictInput);
+        reportFileConflictOutcome(plugin, conflictInput, outcome);
+        // 预检阶段未创建下载会话，相同冲突重放无需新建或收口任何进度行。
+        if (outcome !== "deduped") logTransfer(log, outcome === "aborted" ? "cancelled" : outcome === "failed" ? "failed" : "conflict")
+        if (outcome === "failed" && typeof plugin.fileSyncTasks?.failed === "number") plugin.fileSyncTasks.failed++;
+        plugin.concurrencyLimiter?.releaseSlot?.(slotKey);
+        if (outcome === "aborted") return;
+        plugin.recordSyncCompleted('file', data.pageIndex);
+        return;
+      }
     }
 
     dump(`Receive file sync update(download): `, normalizedPath)
@@ -1687,10 +2346,16 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       lastActivityAt: Date.now(),
       ...createDownloadStorage(plugin, `init_${data.pathHash}`, data.size),
     }
+    downloadDigestStates.set(downloadDigestStateKey(tempSession), {
+      scope, log,
+      startLocalDigest: preCheck?.snapshot?.digest,
+    })
     sessionRuntimeMap.set(tempSession, {
       lastActivityAt: Date.now(),
       completing: false,
     })
+    const previous = plugin.fileDownloadSessions.get(tempKey)
+    if (previous) logTransfer(downloadLog(previous), "cancelled")
     plugin.fileDownloadSessions.set(tempKey, tempSession)
     touchProgressActivity(plugin)
 
@@ -1715,7 +2380,8 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       const outcome = await startRangeDownload(tempSession, plugin)
       if (outcome !== "done" && sessionRuntimeMap.get(tempSession)?.revoked) return
       if (outcome === "done") return
-      if (request.deleted || !isConnectedDownload(plugin)) {
+      if (request.deleted || !isConnectedDownload(plugin) || !isDownloadScopeCurrent(plugin, scope)) {
+        logTransfer(log, "cancelled")
         for (const [key, pending] of Array.from(plugin.fileDownloadSessions.entries())) {
           if (pending === tempSession) plugin.fileDownloadSessions.delete(key)
         }
@@ -1729,6 +2395,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       : undefined
     if (sessionRuntimeMap.get(tempSession)?.revoked) return
     if (sent === false) {
+      logTransfer(log, "failed", undefined, "Failed to request attachment download")
       for (const [key, pending] of Array.from(plugin.fileDownloadSessions.entries())) {
         if (pending === tempSession) plugin.fileDownloadSessions.delete(key)
       }
@@ -1740,7 +2407,12 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     }
     // lastFileSyncTime advances when the download commits, so a failed download stays eligible.
   } catch (e) {
-    if (request.deleted) return
+    if (request.deleted) {
+      logTransfer(log, "cancelled")
+      return
+    }
+    // 抛回 WS 分发器的异常由其诊断入口记一次失败；若 Range 已经显示进度，只撤销该进度。
+    if (large && !log.closed) logTransfer(log, "cancelled")
     const pending = plugin.fileDownloadSessions.get(`temp_${normalizedPath}`)
     if (pending && sessionRuntimeMap.get(pending)?.revoked) return
     for (const [key, session] of Array.from(plugin.fileDownloadSessions?.entries?.() ?? [])) {
@@ -1813,6 +2485,7 @@ export function clearRangeResume(plugin: FastSync): void {
   for (const session of plugin.fileDownloadSessions?.values() ?? []) {
     const rt = sessionRuntimeMap.get(session)
     if (rt?.rangeAbort) {
+      logTransfer(downloadLog(session), "cancelled")
       rt.completing = true
       rt.rangeAbort.abort()
     }
@@ -1899,11 +2572,7 @@ const startRangeDownload = async function (tempSession: FileDownloadSession, plu
     if (typeof plugin.downloadedChunksCount === "number") plugin.downloadedChunksCount += verified.size
     touchProgressActivity(plugin)
   }
-  SyncLogManager.getInstance().addOrUpdateLog({
-    id: sessionId, type: 'receive', action: 'FileDownload', path: tempSession.path, status: 'pending',
-    progress: totalChunks === 0 ? 100 : Math.floor((verified.size / totalChunks) * 100),
-    message: reused ? `Range download resumed: ${verified.size}/${totalChunks} chunks reused` : `Range download ${totalChunks} x ${RANGE_CHUNK_SIZE >> 10} KB`
-  });
+  logTransfer(downloadLog(tempSession), undefined, Math.floor((verified.size / totalChunks) * 100))
 
   const api = new HttpApiService(plugin)
   const expectedETag = expectedRangeETag(revision)
@@ -1919,6 +2588,7 @@ const startRangeDownload = async function (tempSession: FileDownloadSession, plu
   // Disconnect / network error: park validated chunks in the resume cache, release the slot, count no
   // failure and no page (the next round retries)
   const parkForResume = async () => {
+    logTransfer(downloadLog(tempSession), "cancelled")
     abort.abort()
     const kept = new Set(tempSession.downloadedChunks ?? [])
     plugin.fileDownloadSessions.delete(sessionId)
@@ -1945,6 +2615,7 @@ const startRangeDownload = async function (tempSession: FileDownloadSession, plu
   // Unsupported server: remove every chunk written for this session (and the resume entry), restore the
   // temp_ state and hand over to the WebSocket chunk download
   const restoreForFallback = async () => {
+    // 沿用同一次下载日志，WebSocket 分片的最终结果负责收口。
     abort.abort()
     plugin.fileDownloadSessions.delete(sessionId)
     cache.delete(key)
@@ -2095,7 +2766,7 @@ const startRangeDownload = async function (tempSession: FileDownloadSession, plu
 /**
  * 接收服务端文件删除通知
  */
-export const receiveFileSyncDelete = async function (data: ReceivePathMessage, plugin: FastSync) {
+export const receiveFileSyncDelete = async function (data: ReceivePathMessage & { revision?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return
   const normalizedPath = normalizePath(data.path)
   // 服务端删除到达：路径不再需要保留流量策略的延迟/放行记录
@@ -2125,6 +2796,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
     const rt = sessionRuntimeMap.get(session)
     forgetDownload(plugin, session.sessionId)
     if (rt?.revoked) continue
+    logTransfer(downloadLog(session), "cancelled")
     if (rt) { rt.revoked = true; rt.completing = true; rt.rangeAbort?.abort() }
     const slotKey = session.initialSlotKey || `download_${normalizedPath}`
     cancelled.push(cleanupFileDownloadSession(plugin, session).finally(() => {
@@ -2138,10 +2810,85 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
 
   let keptLocal: TFile | null = null
 
+  const deleteScope = captureDownloadScope(plugin)
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const file = plugin.app.vault.getFileByPath(normalizedPath)
     if (file instanceof TFile) {
       if (blockAliasedRemoteMutation(plugin, file, data.path, "FileDelete")) return
+      // >15MiB 大附件删除前先核对完整摘要；不符或不可信时：
+      // - 只读端跟随远端删除、不发上行：先保留并验证可恢复副本，复核本机未再变后才移入回收站，
+      //   失败则保留本地并计入失败；- 非只读端写成可处理的冲突并保留本地。
+      const deleteReadonly = plugin.syncRoundReadonly || plugin.settings.readonlySyncEnabled
+      if (file.stat.size > LARGE_DIGEST_LIMIT) {
+        const check = await verifyLargeLocalAttachment(plugin, normalizedPath, file.stat)
+        if (!isDownloadScopeCurrent(plugin, deleteScope) || !isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath))) return
+        if (!check.ok) {
+          if (deleteReadonly) {
+            if (check.failure || !check.snapshot) {
+              plugin.fileSyncTasks.failed++
+              dumpError(`[LargeAttachment] Read-only delete kept local file after verification failure: ${normalizedPath} (${check.reason})`)
+              SyncLogManager.getInstance().addLog('receive', 'FileDeleteConflict', `只读端大附件校验失败，已保留本地: ${normalizedPath}`, 'error', data.path)
+              return
+            }
+            const archived = await archiveConflictBytesVerified(plugin, normalizedPath, check.snapshot.bytes, "local")
+            if (!archived) {
+              plugin.fileSyncTasks.failed++
+              dumpError(`[LargeAttachment] Read-only delete kept local file after archive failure: ${normalizedPath}`)
+              SyncLogManager.getInstance().addLog('receive', 'FileDeleteConflict', `只读端大附件恢复副本保存失败，已保留本地: ${normalizedPath}`, 'error', data.path)
+              return
+            }
+            if (!isDownloadScopeCurrent(plugin, deleteScope)) return
+            if (!isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath))) {
+              plugin.fileSyncTasks.failed++
+              SyncLogManager.getInstance().addLog('receive', 'FileDeleteConflict', `只读端大附件在归档后发生变化，已保留本地: ${normalizedPath}`, 'error', data.path)
+              return
+            }
+            let afterCheck: Awaited<ReturnType<typeof readAttachmentSnapshot>> | undefined
+            try {
+              afterCheck = await readAttachmentSnapshot(plugin, normalizedPath, file.stat)
+            } catch {
+              afterCheck = undefined
+            }
+            if (!isDownloadScopeCurrent(plugin, deleteScope)) return
+            if (!afterCheck || !bytesEqual(afterCheck.bytes, check.snapshot.bytes) || !isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath))) {
+              plugin.fileSyncTasks.failed++
+              SyncLogManager.getInstance().addLog('receive', 'FileDeleteConflict', `只读端大附件复核本机已变化，已保留本地: ${normalizedPath}`, 'error', data.path)
+              return
+            }
+          } else {
+            if (check.failure || !check.snapshot) {
+              plugin.fileSyncTasks.failed++
+              dumpError(`[LargeAttachment] Delete verification failed; keeping local file: ${normalizedPath} (${check.reason})`)
+              SyncLogManager.getInstance().addLog('receive', 'FileDeleteConflict', check.reason || 'local verification failed', 'error', data.path)
+              return
+            }
+            const reasons = await conflictReasonKey()
+            const baseHash = plugin.fileHashManager?.getPathHash?.(normalizedPath) ?? ""
+            const conflictInput: FileConflictInput = {
+              plugin,
+              path: normalizedPath,
+              remote: {
+                reason: reasons.remoteDeleted,
+                baseHash,
+                serverHash: "",
+                serverRevision: data.revision || "",
+                serverDeleted: true,
+              },
+              localHash: check.snapshot.hash,
+              localBytes: check.snapshot.bytes,
+              archiveLocal: true,
+              guard: () => isDownloadScopeCurrent(plugin, deleteScope) &&
+                isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath)),
+              action: "FileDeleteConflict",
+              reportReason: check.reason || "unverified local digest",
+            }
+            const outcome = await recordFileConflict(conflictInput)
+            reportFileConflictOutcome(plugin, conflictInput, outcome)
+            if (outcome === "failed") plugin.fileSyncTasks.failed++
+            return
+          }
+        }
+      }
       // 本地有未同步的改动时不执行远端删除：保留本地并重新上传（#277）。只读端以服务端为准，照常删除；
       // 超大附件不读内容，统计信息与已同步记录不符即视为有改动
       // Unsynced local edits win over a remote delete: keep the file and upload it again (#277).
@@ -2174,6 +2921,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
           return
         }
       }
+      if (!isDownloadScopeCurrent(plugin, deleteScope) || !isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath))) return
       plugin.addIgnoredFile(normalizedPath)
       // 记录待删除路径
       plugin.lastSyncPathDeleted?.add(normalizedPath)
@@ -2244,7 +2992,50 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
         if (!outsideRound) advanceLiveSyncTime(plugin, "lastFileSyncTime", data.lastTime)
         return
       }
-      const content = await plugin.app.vault.readBinary(file)
+      const mtimeScope = captureDownloadScope(plugin)
+      let verifiedDigest: string | undefined
+      let content: ArrayBuffer
+      if (file.stat.size > LARGE_DIGEST_LIMIT) {
+        const check = await verifyLargeLocalAttachment(plugin, normalizedPath, file.stat)
+        if (!isDownloadScopeCurrent(plugin, mtimeScope) || !isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath))) return
+        if (!check.ok || !check.snapshot) {
+          if (check.failure || !check.snapshot) {
+            if (!outsideRound) plugin.fileSyncTasks.failed++
+            dumpError(`[LargeAttachment] Mtime verification failed; keeping local file: ${normalizedPath} (${check.reason})`)
+            SyncLogManager.getInstance().addLog('receive', 'FileMtimeConflict', check.reason || 'local verification failed', 'error', data.path)
+            return
+          }
+          if (!isDownloadScopeCurrent(plugin, mtimeScope) || !isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath))) return
+          const reasons = await conflictReasonKey()
+          const baseHash = plugin.fileHashManager?.getPathHash?.(normalizedPath) ?? ""
+          const conflictInput: FileConflictInput = {
+            plugin,
+            path: normalizedPath,
+            remote: {
+              reason: baseHash === "" ? reasons.noBaseline : reasons.bothModified,
+              baseHash,
+              serverHash: typeof data.contentHash === "string" ? data.contentHash : "",
+              serverRevision: typeof data.revision === "string" ? data.revision : "",
+              serverDeleted: false,
+            },
+            localHash: check.snapshot.hash,
+            localBytes: check.snapshot.bytes,
+            archiveLocal: true,
+            guard: () => isDownloadScopeCurrent(plugin, mtimeScope) &&
+              isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath)),
+            action: "FileMtimeConflict",
+            reportReason: check.reason || "unverified local digest",
+          }
+          const outcome = await recordFileConflict(conflictInput)
+          reportFileConflictOutcome(plugin, conflictInput, outcome)
+          if (outcome === "failed" && !outsideRound) plugin.fileSyncTasks.failed++
+          return
+        }
+        verifiedDigest = check.snapshot.digest
+        content = check.snapshot.bytes
+      } else {
+        content = await plugin.app.vault.readBinary(file)
+      }
       // 内容一致确认：本地仍是消息内容时才建立可信基线（设计稿 §5.2 第 3 条）
       // Content-equality confirmation: only when the local bytes are still the message content
       const msgHash = typeof data.contentHash === "string" && data.contentHash !== "" ? data.contentHash : "";
@@ -2253,11 +3044,13 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
         && (typeof plugin.fileHashManager.setConfirmedBaseline !== "function"
           || (await hashArrayBuffer(content)) === msgHash)
         && typeof plugin.fileHashManager.setConfirmedBaseline === "function"
+      if (!isDownloadScopeCurrent(plugin, mtimeScope) || !isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedPath))) return
       plugin.addIgnoredFile(normalizedPath)
       try {
         await plugin.app.vault.modifyBinary(file, content, { ...(ctime > 0 && { ctime }), ...(mtime > 0 && { mtime }) })
         if (confirmable) {
-          plugin.fileHashManager.setConfirmedBaseline?.(data.path, msgHash, revision, mtime || 0, file.stat.size)
+          if (verifiedDigest) plugin.fileHashManager.setConfirmedBaseline?.(data.path, msgHash, revision, mtime || 0, file.stat.size, true, verifiedDigest)
+          else plugin.fileHashManager.setConfirmedBaseline?.(data.path, msgHash, revision, mtime || 0, file.stat.size)
         }
         const pendingHash = plugin.pendingUploadHashes.get(data.path)
         if (pendingHash !== undefined) {
@@ -2304,6 +3097,7 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
   if (isPathExcluded(normalizedPath, plugin)) {
     const pending = plugin.fileDownloadSessions.get(`temp_${normalizedPath}`)
     if (pending) {
+      logTransfer(downloadLog(pending), "skipped")
       await cleanupFileDownloadSession(plugin, pending)
       plugin.concurrencyLimiter?.releaseSlot?.(pending.initialSlotKey || `download_${normalizedPath}`)
     }
@@ -2363,6 +3157,10 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
     ...createDownloadStorage(plugin, data.sessionId, data.size),
   }
   plugin.fileDownloadSessions.set(data.sessionId, session)
+  const log = downloadLog(session)
+  // 新就绪包可能指向另一个版本。缺 revision 且内容已变时，不能拿临时会话的旧版本作恢复证据。
+  if (data.revision) log.version = `revision:${data.revision}`
+  else if (data.contentHash && tempSession.contentHash && data.contentHash !== tempSession.contentHash) log.version = undefined
   for (const [key, pending] of Array.from(plugin.fileDownloadSessions.entries())) {
     if (pending === tempSession) plugin.fileDownloadSessions.delete(key)
   }
@@ -2402,14 +3200,7 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
 
   // 创建初始日志记录
   const isTotalChunksZero = data.totalChunks === 0
-  SyncLogManager.getInstance().addOrUpdateLog({
-    id: data.sessionId,
-    type: 'receive',
-    action: 'FileDownload',
-    path: normalizedPath,
-    status: 'pending',
-    progress: isTotalChunksZero ? 100 : 0
-  });
+  logTransfer(log, isTotalChunksZero ? "writing" : undefined, isTotalChunksZero ? 100 : 0)
 
   // 如果分片数为 0（空文件），立即触发完成逻辑1
   if (data.totalChunks === 0) {
@@ -2543,16 +3334,8 @@ async function processDownloadedChunk(sessionId: string, chunkIndex: number, chu
   const session = plugin.fileDownloadSessions.get(sessionId)
   if (!session) {
     if (revokedDownloads.get(plugin)?.has(sessionId)) return
-    const message = `File download chunk dropped: session not found (${sessionId}), chunk ${chunkIndex}`
-    dumpError(message)
-    SyncLogManager.getInstance().addOrUpdateLog({
-      id: sessionId,
-      type: 'receive',
-      action: 'FileDownload',
-      status: 'error',
-      progress: 0,
-      message
-    });
+    // 末片重放可能在会话正常清理之后才到达。无归属的分片只作诊断，不覆写终态。
+    dumpError(`File download chunk dropped: session not found (${sessionId}), chunk ${chunkIndex}`)
     return
   }
 
@@ -2628,14 +3411,8 @@ async function processDownloadedChunk(sessionId: string, chunkIndex: number, chu
 
     // 更新日志进度
     const completedCount = getCompletedDownloadChunks(session)
-    SyncLogManager.getInstance().addOrUpdateLog({
-      id: sessionId,
-      type: 'receive',
-      action: 'FileDownload',
-      path: session.path,
-      status: 'pending',
-      progress: session.totalChunks === 0 ? 100 : Math.floor((completedCount / session.totalChunks) * 100)
-    });
+    logTransfer(downloadLog(session), completedCount === session.totalChunks ? "writing" : undefined,
+      session.totalChunks === 0 ? 100 : Math.floor((completedCount / session.totalChunks) * 100))
 
 
     if (completedCount === session.totalChunks) {
@@ -2696,6 +3473,11 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
   }
 
   if (downloadingSession) {
+    const state = downloadDigestStates.get(downloadDigestStateKey(downloadingSession))
+    if (state && !isDownloadScopeCurrent(plugin, state.scope)) {
+      plugin.recordSyncCompleted('file', data.pageIndex)
+      return
+    }
     dump(`Redirecting active file download session: ${downloadingSession.path} -> ${normalizedNewPath}`)
     downloadingSession.path = normalizedNewPath
     if (data.contentHash) {
@@ -2714,6 +3496,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
       guard.file = current ?? null
       guard.mtime = current?.stat.mtime
       guard.size = current?.stat.size
+      if (state) state.startLocalDigest = undefined
     }
     // Session redirected, bypass the rename execution and skip RePush
     // 会话已成功重定向，直接跳过重命名执行和 RePush
@@ -2721,11 +3504,111 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
     return
   }
 
+  const renameScope = captureDownloadScope(plugin)
   await plugin.lockManager.withLock(normalizedNewPath, async () => {
     const file = plugin.app.vault.getFileByPath(normalizedOldPath)
     if (file instanceof TFile) {
       if (blockAliasedRemoteMutation(plugin, file, data.oldPath, "FileRename")) return
       if (blockAliasedRemoteMutation(plugin, plugin.app.vault.getFileByPath(normalizedNewPath), data.path, "FileRename")) return
+      const renameOldGuard = () => isDownloadScopeCurrent(plugin, renameScope) &&
+        isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedOldPath))
+      const persistRenameConflicts = async (
+        sourceLocal: { hash?: string; bytes?: ArrayBuffer; reportReason: string },
+        targetLocal: { hash?: string; bytes?: ArrayBuffer; reportReason: string },
+      ): Promise<void> => {
+        const reasons = await conflictReasonKey()
+        const oldBase = plugin.fileHashManager?.getPathHash?.(normalizedOldPath) ?? ""
+        const oldInput: FileConflictInput = {
+          plugin,
+          path: normalizedOldPath,
+          remote: { reason: reasons.remoteDeleted, baseHash: oldBase, serverHash: "", serverRevision: "", serverDeleted: true },
+          localHash: sourceLocal.hash,
+          localBytes: sourceLocal.bytes,
+          archiveLocal: true,
+          guard: renameOldGuard,
+          action: "FileRename",
+          reportReason: sourceLocal.reportReason,
+        }
+        const oldOutcome = await recordFileConflict(oldInput)
+        reportFileConflictOutcome(plugin, oldInput, oldOutcome)
+        if (oldOutcome === "failed") throw new Error(`Unable to persist rename source conflict: ${normalizedOldPath}`)
+        if (oldOutcome === "aborted") return
+        const newBase = plugin.fileHashManager?.getPathHash?.(normalizedNewPath) ?? ""
+        const newInput: FileConflictInput = {
+          plugin,
+          path: normalizedNewPath,
+          remote: {
+            reason: newBase === "" ? reasons.noBaseline : reasons.bothModified,
+            baseHash: newBase,
+            serverHash: data.contentHash || "",
+            serverRevision: typeof data.revision === "string" ? data.revision : "",
+            serverDeleted: false,
+          },
+          localHash: targetLocal.hash,
+          localBytes: targetLocal.bytes,
+          archiveLocal: !!targetLocal.bytes,
+          guard: renameOldGuard,
+          action: "FileRename",
+          reportReason: targetLocal.reportReason,
+        }
+        const newOutcome = await recordFileConflict(newInput)
+        reportFileConflictOutcome(plugin, newInput, newOutcome)
+        if (newOutcome === "failed") throw new Error(`Unable to persist rename target conflict: ${normalizedNewPath}`)
+      }
+
+      let sourceDigest: string | undefined
+      let sourceHash: string | undefined
+      let sourceSnapshot: LargeLocalCheck["snapshot"] | undefined
+      if (file.stat.size > LARGE_DIGEST_LIMIT) {
+        const check = await verifyLargeLocalAttachment(plugin, normalizedOldPath, file.stat)
+        if (!renameOldGuard()) return
+        if (!check.ok) {
+          if (check.failure || !check.snapshot) throw new Error(`Rename source verification failed: ${check.reason || 'local read failed'}`)
+          let targetSnapshot: LargeLocalCheck["snapshot"] | undefined
+          const existingTargetBefore = plugin.app.vault.getFileByPath(normalizedNewPath)
+          if (existingTargetBefore instanceof TFile && existingTargetBefore !== file) {
+            try {
+              targetSnapshot = await readAttachmentSnapshot(plugin, normalizedNewPath, existingTargetBefore.stat)
+            } catch (e) {
+              throw new Error(`Rename target read failed during source conflict: ${formatDownloadError(e)}`)
+            }
+            if (!renameOldGuard()) return
+          }
+          await persistRenameConflicts(
+            { hash: check.snapshot.hash, bytes: check.snapshot.bytes, reportReason: check.reason || "unverified local digest" },
+            {
+              hash: targetSnapshot?.hash,
+              bytes: targetSnapshot?.bytes,
+              reportReason: check.reason || "unverified local digest",
+            },
+          )
+          return
+        }
+        sourceDigest = check.snapshot?.digest
+        sourceHash = check.snapshot?.hash
+        sourceSnapshot = check.snapshot
+      }
+      const existingTarget = plugin.app.vault.getFileByPath(normalizedNewPath)
+      if (existingTarget instanceof TFile && existingTarget !== file && existingTarget.stat.size > LARGE_DIGEST_LIMIT) {
+        const targetCheck = await verifyLargeLocalAttachment(plugin, normalizedNewPath, existingTarget.stat)
+        if (!renameOldGuard()) return
+        if (!targetCheck.ok) {
+          if (targetCheck.failure || !targetCheck.snapshot) throw new Error(`Rename target verification failed: ${targetCheck.reason || 'local read failed'}`)
+          if (!sourceSnapshot) {
+            try {
+              sourceSnapshot = await readAttachmentSnapshot(plugin, normalizedOldPath, file.stat)
+            } catch (e) {
+              throw new Error(`Rename source read failed during target conflict: ${formatDownloadError(e)}`)
+            }
+            if (!renameOldGuard()) return
+          }
+          await persistRenameConflicts(
+            { hash: sourceSnapshot.hash, bytes: sourceSnapshot.bytes, reportReason: targetCheck.reason || "unverified target digest" },
+            { hash: targetCheck.snapshot.hash, bytes: targetCheck.snapshot.bytes, reportReason: targetCheck.reason || "unverified target digest" },
+          )
+          return
+        }
+      }
       plugin.addIgnoredFile(normalizedNewPath)
       plugin.addIgnoredFile(normalizedOldPath)
 
@@ -2754,9 +3637,11 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
 
         const targetFile = plugin.app.vault.getFileByPath(normalizedNewPath)
         if (targetFile && targetFile !== file) {
+          if (!isDownloadScopeCurrent(plugin, renameScope)) return
           await plugin.app.fileManager.trashFile(targetFile)
         }
 
+        if (!isDownloadScopeCurrent(plugin, renameScope) || !isSameLocalFile(file, plugin.app.vault.getFileByPath(normalizedOldPath))) return
         await plugin.app.vault.rename(file, normalizedNewPath)
 
         if (mtime) {
@@ -2773,7 +3658,13 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
 
         plugin.fileHashManager.removeFileHash(data.oldPath)
         const renamedFile = plugin.app.vault.getFileByPath(normalizedNewPath)
-        plugin.fileHashManager.setFileHash(data.path, data.contentHash || "", renamedFile instanceof TFile ? renamedFile.stat.mtime : 0, renamedFile instanceof TFile ? renamedFile.stat.size : 0)
+        const renamedMtime = renamedFile instanceof TFile ? renamedFile.stat.mtime : 0
+        const renamedSize = renamedFile instanceof TFile ? renamedFile.stat.size : 0
+        if (sourceDigest && (!data.contentHash || data.contentHash === sourceHash)) {
+          plugin.fileHashManager.setFileHash(data.path, data.contentHash || sourceHash || "", renamedMtime, renamedSize, true, undefined, sourceDigest)
+        } else {
+          plugin.fileHashManager.setFileHash(data.path, data.contentHash || "", renamedMtime, renamedSize)
+        }
 
         // 更新同步时间
         advanceLiveSyncTime(plugin, "lastFileSyncTime", data.lastTime)
@@ -2790,17 +3681,50 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
       if (targetFile instanceof TFile) {
         const sizeMatch = data.size === undefined || targetFile.stat.size === data.size
         if (sizeMatch) {
-          if (isLargeBinarySyncRisk(targetFile.stat.size, plugin)) {
-            dump(`Skip rename target hash for large attachment (${describeBinarySyncLimit(plugin)} limit): ${data.path}`, targetFile.stat.size)
-            plugin.recordSyncCompleted('file', data.pageIndex)
-            return
-          }
-          const localContentHash = await hashFileAsync(plugin.app, targetFile.path)
-          if (localContentHash === data.contentHash) {
-            dump(`Target attachment already exists and matches hash, skipping rename: ${data.path}`)
-            plugin.fileHashManager.setFileHash(data.path, data.contentHash, targetFile.stat.mtime, targetFile.stat.size)
-            plugin.recordSyncCompleted('file', data.pageIndex)
-            return
+          if (targetFile.stat.size > LARGE_DIGEST_LIMIT) {
+            const targetCheck = await verifyLargeLocalAttachment(plugin, normalizedNewPath, targetFile.stat)
+            if (!isDownloadScopeCurrent(plugin, renameScope)) return
+            if (targetCheck.ok && targetCheck.snapshot && (!data.contentHash || data.contentHash === targetCheck.snapshot.hash)) {
+              plugin.fileHashManager.setFileHash(data.path, data.contentHash || targetCheck.snapshot.hash, targetFile.stat.mtime, targetFile.stat.size, true, undefined, targetCheck.snapshot.digest)
+              return
+            }
+            if (!targetCheck.ok) {
+              if (targetCheck.failure || !targetCheck.snapshot) throw new Error(`Rename target verification failed: ${targetCheck.reason || 'local read failed'}`)
+              const reasons = await conflictReasonKey()
+              const newBase = plugin.fileHashManager?.getPathHash?.(normalizedNewPath) ?? ""
+              const conflictInput: FileConflictInput = {
+                plugin,
+                path: normalizedNewPath,
+                remote: {
+                  reason: newBase === "" ? reasons.noBaseline : reasons.bothModified,
+                  baseHash: newBase,
+                  serverHash: data.contentHash || "",
+                  serverRevision: typeof data.revision === "string" ? data.revision : "",
+                  serverDeleted: false,
+                },
+                localHash: targetCheck.snapshot.hash,
+                localBytes: targetCheck.snapshot.bytes,
+                archiveLocal: true,
+                guard: () => isDownloadScopeCurrent(plugin, renameScope),
+                action: "FileRename",
+                reportReason: targetCheck.reason || "unverified target digest",
+              }
+              const outcome = await recordFileConflict(conflictInput)
+              reportFileConflictOutcome(plugin, conflictInput, outcome)
+              if (outcome === "failed") throw new Error(`Unable to persist rename target conflict: ${normalizedNewPath}`)
+              return
+            }
+          } else {
+            if (isLargeBinarySyncRisk(targetFile.stat.size, plugin)) {
+              dump(`Skip rename target hash for large attachment (${describeBinarySyncLimit(plugin)} limit): ${data.path}`, targetFile.stat.size)
+              return
+            }
+            const localContentHash = await hashFileAsync(plugin.app, targetFile.path)
+            if (localContentHash === data.contentHash) {
+              dump(`Target attachment already exists and matches hash, skipping rename: ${data.path}`)
+              plugin.fileHashManager.setFileHash(data.path, data.contentHash, targetFile.stat.mtime, targetFile.stat.size)
+              return
+            }
           }
         }
       }
@@ -2814,7 +3738,9 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
       void plugin.websocket.SendMessage("FileRePush", rePushData)
       if (data.contentHash) {
         const targetFile = plugin.app.vault.getFileByPath(normalizePath(data.path))
-        plugin.fileHashManager.setFileHash(data.path, data.contentHash, targetFile instanceof TFile ? targetFile.stat.mtime : 0, targetFile instanceof TFile ? targetFile.stat.size : 0)
+        if (!(targetFile instanceof TFile && targetFile.stat.size > LARGE_DIGEST_LIMIT)) {
+          plugin.fileHashManager.setFileHash(data.path, data.contentHash, targetFile instanceof TFile ? targetFile.stat.mtime : 0, targetFile instanceof TFile ? targetFile.stat.size : 0)
+        }
       }
     }
   }, { maxRetries: 10, retryInterval: 100 }).then(locked => {
@@ -2852,18 +3778,26 @@ const assembleInOrder = async function (session: FileDownloadSession, plugin: Fa
 
 const assembleDownload = async function (session: FileDownloadSession, plugin: FastSync) {
   const slotKey = session.initialSlotKey || `download_${session.path}`;
+  const log = downloadLog(session)
   session.committing = true;
   const rt = sessionRuntimeMap.get(session);
   let slotReleased = false;
+  let assembledBuffer: ArrayBuffer | undefined;
+  let assembledContentHash: string | undefined;
+  let archiveLocalBytes: ArrayBuffer | undefined;
+  let archiveWriteFailure = false;
+  const commitState = downloadDigestStates.get(downloadDigestStateKey(session));
   try {
     // 落盘前再次校验排除规则（规则可能在下载过程中被修改）
     if (isPathExcluded(normalizePath(session.path), plugin)) {
       dump(`Skip assembling downloaded attachment (excluded): ${session.path}`);
+      logTransfer(log, "skipped")
       await cleanupFileDownloadSession(plugin, session);
       return;
     }
     if (isLargeBinarySyncRisk(session.size, plugin)) {
       dump(`Skip assembling large downloaded attachment (${describeDownloadLimit(plugin)} limit): ${session.path}`, session.size);
+      logTransfer(log, "skipped")
       await cleanupFileDownloadSession(plugin, session);
       return;
     }
@@ -2900,6 +3834,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
     }
 
     const finalBytes = offset === completeFile.byteLength ? completeFile : completeFile.slice(0, offset);
+    assembledBuffer = finalBytes.buffer;
     // 完整性校验只在长度与服务端声明不符时介入：用哈希区分「传输截断」与「服务端 size /
     // contentHash 元数据陈旧」。长度一致时不比对哈希——服务端附件哈希是三分段采样值，
     // 旧版或第三方客户端写入的行可能口径不同（服务端 realignLegacyLargeFileHash 即为此设），
@@ -2942,14 +3877,53 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
     } else {
       dump(`Download complete: using server provided hash: ${session.path}`, contentHash);
     }
+    // 新下载成功持久化同一份 buffer 的完整摘要（仅 >15MiB 产生；小文件沿用原调用参数个数）
+    assembledContentHash = contentHash;
+    const downloadDigest = await fullDigestForBytes(finalBytes.buffer);
+    if (!log.version) {
+      const digest = downloadDigest ?? (finalBytes.byteLength <= LARGE_DIGEST_LIMIT ? await transferDigest(finalBytes.buffer) : undefined)
+      if (digest) log.version = `digest:${digest}`
+    }
     const committed = await plugin.lockManager.withLock(normalizedPath, async () => {
       assertDownloadCommittable(plugin, session);
+      if (commitState && !isDownloadScopeCurrent(plugin, commitState.scope)) {
+        throw new Error("Download skipped: vault or account scope changed before commit");
+      }
+      const targetBefore = plugin.app.vault.getFileByPath(normalizedPath);
+      // 提交前再验本地 >15MiB 完整摘要：能发现下载期间保持 mtime/size 不变的非采样区改写。
+      if (targetBefore && targetBefore.stat.size > LARGE_DIGEST_LIMIT) {
+        const check = await verifyLargeLocalAttachment(plugin, normalizedPath, targetBefore.stat);
+        assertDownloadCommittable(plugin, session);
+        if (commitState && !isDownloadScopeCurrent(plugin, commitState.scope)) {
+          throw new Error("Download skipped: vault or account scope changed during digest check");
+        }
+        if (!check.ok || (commitState?.startLocalDigest !== undefined && check.snapshot?.digest !== commitState.startLocalDigest)) {
+          if (check.failure || !check.snapshot) {
+            throw new Error(`Local digest verification failed: ${check.reason || "local read failed"}`);
+          }
+          archiveLocalBytes = check.snapshot.bytes;
+          throw new LargeAttachmentConflictError(check.reason || "local digest changed during download", {
+            reason: check.reason || "local digest changed during download",
+            localBytes: check.snapshot.bytes,
+            localHash: check.snapshot.hash,
+          });
+        }
+        // 写失败时归档刚验证过的同一份字节，不再多读一次大附件。
+        archiveLocalBytes = check.snapshot?.bytes;
+      }
       plugin.addIgnoredFile(normalizedPath);
       try {
         const file = plugin.app.vault.getFileByPath(normalizedPath);
         const options = { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) };
         if (file) {
+          archiveLocalBytes ??= await readCurrentLocalBytes(plugin, normalizedPath);
+          assertDownloadCommittable(plugin, session);
+          if (commitState && !isDownloadScopeCurrent(plugin, commitState.scope)) {
+            throw new Error("Download skipped: vault or account scope changed before modifyBinary");
+          }
+          archiveWriteFailure = true;
           await plugin.app.vault.modifyBinary(file, finalBytes.buffer, options);
+          archiveWriteFailure = false;
         } else {
           const folder = normalizedPath.split("/").slice(0, -1).join("/");
           if (folder !== "" && typeof plugin.app.vault.getFolderByPath === "function") {
@@ -2965,7 +3939,12 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
           }
           // 目录创建会让出事件循环，期间可能有本地创建或取消胜出
           assertDownloadCommittable(plugin, session);
+          if (commitState && !isDownloadScopeCurrent(plugin, commitState.scope)) {
+            throw new Error("Download skipped: vault or account scope changed before createBinary");
+          }
+          archiveWriteFailure = true;
           await plugin.app.vault.createBinary(normalizedPath, finalBytes.buffer, options);
+          archiveWriteFailure = false;
         }
       } finally {
         window.setTimeout(() => {
@@ -2976,9 +3955,11 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
       if (typeof advanceLiveSyncTime === "function") advanceLiveSyncTime(plugin, "lastFileSyncTime", session.lastTime);
       // 下载完成后更新哈希缓存（服务端给了内容哈希就直接使用，否则使用本地计算结果以兼容旧版本）
       if (session.revision && plugin.fileHashManager.setConfirmedBaseline) {
-        plugin.fileHashManager.setConfirmedBaseline(normalizedPath, contentHash, session.revision, session.mtime, session.size);
+        if (downloadDigest) plugin.fileHashManager.setConfirmedBaseline(normalizedPath, contentHash, session.revision, session.mtime, session.size, true, downloadDigest);
+        else plugin.fileHashManager.setConfirmedBaseline(normalizedPath, contentHash, session.revision, session.mtime, session.size);
       } else {
-        plugin.fileHashManager.setFileHash(normalizedPath, contentHash, session.mtime, session.size);
+        if (downloadDigest) plugin.fileHashManager.setFileHash(normalizedPath, contentHash, session.mtime, session.size, true, undefined, downloadDigest);
+        else plugin.fileHashManager.setFileHash(normalizedPath, contentHash, session.mtime, session.size);
       }
       // 记录同步后的 mtime
       plugin.lastSyncMtime.set(normalizedPath, session.mtime);
@@ -2989,6 +3970,11 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
     // 抢锁失败时任务未执行，文件未写入：按失败处理，不能计为完成
     if (!committed) throw new Error("Download not committed: path lock busy");
     if (rt?.revoked) return;
+    // 普通、空文件与 Range 共用这一个提交点。收齐分片、提交锁排队、写入抛错都不能报成功。
+    const ownsCommit = plugin.fileDownloadSessions.get(session.sessionId) === session &&
+      (!session.commitGuard || downloadOwners.get(plugin)?.get(session.path) === session.commitGuard.owner) &&
+      (!commitState || isDownloadScopeCurrent(plugin, commitState.scope))
+    logTransfer(log, ownsCommit ? "saved" : "cancelled")
     plugin.trafficPolicy?.clearPath?.(session.path)
 
     releaseSessionMemory(session);
@@ -3001,17 +3987,62 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
     plugin.recordSyncCompleted('file', session.pageIndex);
   } catch (e) {
     if (rt?.revoked) return;
+    const failedPath = normalizePath(session.path);
+    // 大附件冲突或写失败：把远端与本地败方字节各留档一次，避免任何一方静默丢失。
+    // 切库 / 断连作废 / 普通传输截断不归档，尤其不能把旧库字节写进新库。
+    const stillSameScope = isDownloadScopeCurrent(plugin, commitState?.scope ?? captureDownloadScope(plugin));
+    if (e instanceof LargeAttachmentConflictError) {
+      if (stillSameScope && !isStaleDownload(plugin, session)) {
+        const reasons = await conflictReasonKey();
+        const baseHash = plugin.fileHashManager?.getPathHash?.(failedPath) ?? "";
+        const conflictInput: FileConflictInput = {
+          plugin,
+          path: failedPath,
+          remote: {
+            reason: baseHash === "" ? reasons.noBaseline : reasons.bothModified,
+            baseHash,
+            serverHash: assembledContentHash || session.contentHash || "",
+            serverRevision: session.revision || "",
+            serverDeleted: false,
+          },
+          localHash: e.localHash,
+          localBytes: e.localBytes ?? archiveLocalBytes ?? await readCurrentLocalBytes(plugin, failedPath),
+          remoteBytes: assembledBuffer,
+          archiveLocal: true,
+          archiveRemote: true,
+          guard: () => isDownloadScopeCurrent(plugin, commitState?.scope ?? captureDownloadScope(plugin)) &&
+            !isStaleDownload(plugin, session) &&
+            (() => { try { assertDownloadCommittable(plugin, session); return true; } catch { return false; } })(),
+          action: "FileDownload",
+          reportReason: e.reason || e.message,
+        };
+        const outcome = await recordFileConflict(conflictInput);
+        reportFileConflictOutcome(plugin, conflictInput, outcome);
+        logTransfer(log, outcome === "aborted" ? "cancelled" : outcome === "failed" ? "failed" : "conflict")
+        if (outcome === "failed") {
+          // 未能持久化冲突：计失败并清理会话/分页，游标不推进以便下轮重试
+          await cleanupFileDownloadSession(plugin, session, true);
+          return;
+        }
+      }
+      logTransfer(log, "cancelled")
+      await cleanupFileDownloadSession(plugin, session, false);
+      return;
+    }
+    const localEditRejected = e instanceof Error && e.message.startsWith("Download skipped: local");
+    if (stillSameScope && !isStaleDownload(plugin, session) && assembledBuffer && assembledBuffer.byteLength > LARGE_DIGEST_LIMIT &&
+        (archiveWriteFailure || localEditRejected)) {
+      await archiveConflictBytes(plugin, failedPath, assembledBuffer, "remote");
+      await archiveConflictBytes(plugin, failedPath, archiveLocalBytes ?? await readCurrentLocalBytes(plugin, failedPath), "local");
+    }
     dumpError(`Error completing file download for ${session.path}`, e);
-    if (!checkAndNotifyCaseConflict(e, session.path, plugin, 'FileDownload')) {
-      SyncLogManager.getInstance().addOrUpdateLog({
-        id: session.sessionId,
-        type: 'receive',
-        action: 'FileDownload',
-        path: session.path,
-        status: 'error',
-        progress: session.totalChunks === 0 ? 0 : Math.floor((getCompletedDownloadChunks(session) / session.totalChunks) * 100),
-        message: `Failed to complete download: ${formatDownloadError(e)}`
-      });
+    if (!stillSameScope || isStaleDownload(plugin, session) || plugin.fileDownloadSessions.get(session.sessionId) !== session ||
+        (session.commitGuard && downloadOwners.get(plugin)?.get(session.path) !== session.commitGuard.owner)) {
+      logTransfer(log, "cancelled")
+    } else if (localEditRejected || checkAndNotifyCaseConflict(e, session.path, plugin, 'FileDownload')) {
+      logTransfer(log, "conflict")
+    } else {
+      logTransfer(log, "failed", undefined, `Failed to complete download: ${formatDownloadError(e)}`)
     }
     await cleanupFileDownloadSession(plugin, session, true);
   } finally {
@@ -3042,7 +4073,19 @@ export const receiveFileRenameAck = function (data: { lastTime?: number; path?: 
     pending = plugin.pendingFileRenames.shift()
   }
   if (pending) {
-    plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, 0, 0, false)
+    const verified = pendingRenameVerifications.get(pending)
+    pendingRenameVerifications.delete(pending)
+    if (verified) {
+      // 发出前已实际核对新路径磁盘与旧确认摘要：Ack 后保留旧可信摘要，供后续扫描继续检测
+      // The new-path disk was actually verified against the old confirmed digest before sending:
+      // retain that trusted digest on the new path for later scans to keep checking
+      plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, verified.mtime, verified.size, true, undefined, verified.digest)
+    } else {
+      // 小文件与未核对路径保持原样：不缓存新路径的本地字节，避免凭旧 hash 把未核对内容当已确认
+      // Small files and unverified paths keep the original behavior: cache no local bytes for the
+      // new path, so the old hash never marks unverified content as confirmed
+      plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, 0, 0, false)
+    }
     plugin.fileHashManager.removeFileHash(pending.oldPath)
   }
   if (!retryAck) advanceLiveSyncTime(plugin, "lastFileSyncTime", data.lastTime)
@@ -3053,20 +4096,38 @@ export const receiveFileRenameAck = function (data: { lastTime?: number; path?: 
 
 // 收到 FileUploadAck，将 pending hash 转移到正式 hashManager 并更新 lastFileSyncTime
 // Receive FileUploadAck, move pending hash to formal hashManager and update lastFileSyncTime
-export const receiveFileUploadAck = async function (data: { lastTime?: number; path?: string; pathHash?: string; contentHash?: string; revision?: string }, plugin: FastSync, outsideRound = false) {
+export const receiveFileUploadAck = async function (data: { lastTime?: number; path?: string; pathHash?: string; contentHash?: string; revision?: string; sessionId?: string }, plugin: FastSync, outsideRound = false) {
+  const epoch = plugin.connectionTargetEpoch
   // 服务端确认上传成功，将 pending hash 转移到正式 hashManager
   // Server confirmed upload success, move pending hash to formal hashManager
   if (data.path) {
     const sent = sentUploadContent.get(data.path)
+    const log = uploadLogs.get(data.path)
+    // FileUploadCheck 已实际发出时就有发送快照，不必等 FileUpload 建立分片日志再校验。
+    if (sent && (acknowledging.has(sent) || (data.contentHash && data.contentHash !== sent.hash))) return
+    // 处理完的顺序重复 ACK 已无归属，不得再次推进游标、归还名额或记页。
+    // 旧端可能只有待确认页或名额（null 为空闲名额，undefined 才是不存在）。
+    if (!sent && !log && !plugin.syncState.pendingFilePushPageIndex.has(data.path) &&
+        plugin.concurrencyLimiter.getSlotContext?.(data.path) === undefined) return
+    // 迟到的 A 不能撤销 B 的超时器、移除 B 的会话或替 B 落基线。旧端无会话字段，
+    // 仍沿用原有路径回执记账；若两个在途版本不能区分，宁可不报本次成功。
+    if (log && (log.plugin !== plugin || !log.waiting || !sent || log.sent !== sent ||
+        log.sessionId !== pathToSessionIdMap.get(data.path) ||
+        (data.sessionId && data.sessionId !== log.sessionId) ||
+        (data.pathHash && log.pathHash && data.pathHash !== log.pathHash) ||
+        (!data.contentHash && log.previousHash))) return
+    let ambiguousRecovery = false
     if (sent && ambiguousUploadAcks.has(data.path)) {
+      ambiguousRecovery = true
       // A path-only ACK after recovery may belong to the expired upload. Existing HTTP
       // metadata on legacy servers can establish which content actually reached storage.
       try {
         const remote = await new HttpApiService(plugin).getFileInfo(data.path)
-        if (sentUploadContent.get(data.path) !== sent || remote?.contentHash !== sent.hash) return
+        if (sentUploadContent.get(data.path) !== sent || uploadLogs.get(data.path) !== log || remote?.contentHash !== sent.hash) return
       } catch { return } // Keep the pending upload and its bounded recovery timer.
       ambiguousUploadAcks.delete(data.path)
     }
+    if (sent) acknowledging.add(sent)
     // 清理映射前记住已确认会话，供随后到达的分页上传请求去重；按插入顺序淘汰最早项。
     // Remember the acknowledged session before clearing mappings for later paged requests; evict oldest entries first.
     const sessionId = pathToSessionIdMap.get(data.path)
@@ -3078,7 +4139,7 @@ export const receiveFileUploadAck = async function (data: { lastTime?: number; p
         completedSessions.delete(oldestSession)
       }
     }
-    clearUploadTracking(data.path)
+    clearUploadTracking(data.path, null)
     uploadRetries.delete(data.path)
     uploadContexts.delete(data.path)
     if (sent && !ambiguousUploadAcks.has(data.path)) {
@@ -3090,32 +4151,102 @@ export const receiveFileUploadAck = async function (data: { lastTime?: number; p
       const ackHash = typeof data.contentHash === "string" && data.contentHash !== "" ? data.contentHash : sent.hash
       const revision = typeof data.revision === "string" ? data.revision : ""
       const baselineMode = plugin.isSyncBaselineModeEnabled?.() === true
-      if (baselineMode && plugin.fileHashManager.setConfirmedBaseline) {
-        let diskHash: string | null = null
+      // 只有实际传输过字节、且 Ack 对应的就是发送快照时，发送时的完整摘要才可信；
+      // 检查请求（FileUploadCheck）无实际字节传输，其后的 Ack 不能确认为新可信摘要
+      // Only an Ack for the actually transferred snapshot may confirm its full digest; a
+      // FileUploadCheck-only round transfers no bytes and cannot mint a new trusted digest
+      const trustedDigest = !ambiguousRecovery && ackHash === sent.hash ? sent.digest : undefined
+      const largeSent = sent.size > COMPLETE_SAMPLE_LIMIT
+      // 检查请求（无实际字节传输）不能产生新摘要；但已有确认摘要仍是基线内容的身份，
+      // 可用来判断磁盘是否已偏离基线，不能把在途再编辑误当成已确认。
+      // A check-only ACK mints no new digest, but a previously confirmed digest still identifies
+      // the baseline bytes and is used to detect an in-flight edit that must not be confirmed.
+      const priorDigest = largeSent && ackHash === plugin.fileHashManager.getPathHash?.(data.path)
+        ? plugin.fileHashManager.getConfirmedDigest?.(data.path) : undefined
+      const expectedDigest = trustedDigest ?? priorDigest
+      let diskHash: string | null = null
+      let diskDigest: string | undefined
+      let diskSnapshotOk = false
+      if (largeSent && typeof readAttachmentSnapshot === "function") {
+        try {
+          const snapshot = await readAttachmentSnapshot(plugin, normalizePath(data.path), null)
+          diskHash = snapshot.hash
+          diskDigest = snapshot.digest
+          diskSnapshotOk = true
+        } catch { diskHash = null }
+      } else if (baselineMode) {
         try { diskHash = await hashFileAsync(plugin.app, normalizePath(data.path)) } catch { diskHash = null }
-        plugin.fileHashManager.setConfirmedBaseline(data.path, ackHash, revision, sent.mtime, sent.size, diskHash === ackHash)
-        if (plugin.pendingUploadHashes.get(data.path) === ackHash) {
+      }
+      if (sentUploadContent.get(data.path) !== sent || uploadLogs.has(data.path)) {
+        if (log) logTransfer(log, "cancelled")
+        return
+      }
+      const sampledEqual = diskHash === ackHash
+      // >15MiB：采样哈希相同不足以证明磁盘还是发送的字节，必须完整摘要也一致；
+      // 在途同大小/同 mtime/同采样编辑不得被误确认。
+      // >15MiB: an equal sampled hash does not prove the disk still holds the sent bytes; the
+      // full digest must match too, so an in-flight same-size/same-mtime/same-sample edit is never
+      // mistaken for the acknowledged content.
+      // >15MiB 没有可信摘要时绝不退回采样哈希判定：检查型回执不改本地缓存确认，
+      // 无法确认时保留 pending，不因采样相等就清掉在途编辑，也不安排循环重试。
+      // A >15MiB result never falls back to the sampled comparison when no trusted digest is
+      // available: a check-only ACK makes no local cache confirmation, and an unverifiable disk
+      // keeps pending instead of dropping an in-flight edit or scheduling a retry loop.
+      const diskVerified = largeSent
+        ? (expectedDigest !== undefined && diskSnapshotOk && diskDigest === expectedDigest)
+        : sampledEqual
+      const diskUnchanged = sampledEqual && diskVerified
+      const digestMismatch = largeSent && sampledEqual && expectedDigest !== undefined
+        && diskDigest !== undefined && diskDigest !== expectedDigest
+      if (log) {
+        // 墓碑拒绝和仅检查也可能收到 FileUploadAck；缺少关联证据时绝不消除历史失败。
+        const matched = !!data.contentHash && data.contentHash === sent.hash && data.lastTime !== 0 &&
+          (data.sessionId || log.previousHash !== sent.hash) && (!largeSent || !!trustedDigest)
+        if (matched && !log.version && revision) log.version = `revision:${revision}`
+        logTransfer(log, digestMismatch ? "conflict" : matched ? "confirmed" : "skipped")
+      }
+      const pendingConfirmable = !largeSent || diskUnchanged
+      const confirmedDigestForCache = trustedDigest ?? (diskUnchanged ? priorDigest : undefined)
+      if (baselineMode && plugin.fileHashManager.setConfirmedBaseline) {
+        plugin.fileHashManager.setConfirmedBaseline(data.path, ackHash, revision, sent.mtime, sent.size, diskUnchanged, confirmedDigestForCache)
+        if (pendingConfirmable && plugin.pendingUploadHashes.get(data.path) === ackHash) {
           plugin.pendingUploadHashes.delete(data.path)
           plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
         }
-        if (diskHash !== null && diskHash !== ackHash) {
+        if (digestMismatch) {
+          // 在途再编辑（同大小/同采样哈希，仅非采样区变化）：服务端只有发送时的旧字节，
+          // 同采样重传也会被服务端跳过，按既有冲突流程冻结，不自动确认也不自动删除
+          // In-flight gap edit (same size/sample hash): the server only has the sent bytes and
+          // would skip a same-sample re-upload, so freeze it through the existing conflict flow
+          dump(`[LargeAttachment] File Ack confirmed ${ackHash}, disk digest changed during upload`, data.path)
+          await recordLargeAttachmentDigestConflict(plugin, data.path, ackHash)
+        } else if (diskHash !== null && !sampledEqual) {
           dump(`[Baseline] File Ack confirmed ${ackHash}, disk changed to ${diskHash}; scheduling follow-up upload`, data.path)
           plugin.pendingUploadHashes.set(data.path, diskHash)
           plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
           window.setTimeout(() => {
+            if (plugin.connectionTargetBlocked || plugin.unloaded || epoch !== plugin.connectionTargetEpoch) return
             const current = plugin.app.vault.getFileByPath(normalizePath(data.path as string))
             if (current) void fileModify(current, plugin, false, true)
           }, 0)
         }
       } else {
         // Cache the stat captured with the sent content, never today's edited file stat.
-        plugin.fileHashManager.setFileHash(data.path, sent.hash, sent.mtime, sent.size)
-        if (plugin.pendingUploadHashes.get(data.path) === sent.hash) {
+        // >15MiB 只有在磁盘完整摘要仍等于发送快照时才写本地缓存；否则不把当前磁盘当成已确认
+        // >15MiB caches local bytes only when the disk full digest still equals the sent snapshot
+        const cacheContent = largeSent ? diskUnchanged : true
+        plugin.fileHashManager.setFileHash(data.path, sent.hash, sent.mtime, sent.size, cacheContent, undefined, confirmedDigestForCache)
+        if (pendingConfirmable && plugin.pendingUploadHashes.get(data.path) === sent.hash) {
           plugin.pendingUploadHashes.delete(data.path)
           plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
         }
+        if (digestMismatch) {
+          dump(`[LargeAttachment] File Ack confirmed ${sent.hash}, disk digest changed during upload`, data.path)
+          await recordLargeAttachmentDigestConflict(plugin, data.path, sent.hash)
+        }
       }
     }
+    if ((sentUploadContent.has(data.path) && sentUploadContent.get(data.path) !== sent) || uploadLogs.has(data.path)) return
     sentUploadContent.delete(data.path)
     plugin.trafficPolicy?.clearPath?.(data.path)
   }

@@ -11,6 +11,8 @@ export interface SyncHealthSnapshot {
   retryCount: number;
   conflictCount: number;
   failedCount: number;
+  unresolvedCount: number;
+  unreadCount: number;
   connected: boolean;
   autoSync: boolean;
   repairActive: boolean;
@@ -31,6 +33,8 @@ export function readSyncHealthSnapshot(plugin: FastSync): SyncHealthSnapshot {
     retryCount: plugin.retryQueue?.entries.length ?? 0,
     conflictCount: plugin.syncState.conflictedPaths.size,
     failedCount: SyncLogManager.getInstance().getFailedCount(),
+    unresolvedCount: SyncLogManager.getInstance().getUnresolvedCount(),
+    unreadCount: SyncLogManager.getInstance().getUnreadFailedCount(),
     connected: !!plugin.websocket?.isAuth && !!plugin.websocket?.isOpen,
     autoSync: !!plugin.settings.syncEnabled
       && !plugin.settings.readonlySyncEnabled

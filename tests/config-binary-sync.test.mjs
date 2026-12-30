@@ -126,7 +126,13 @@ const ops = load("src/lib/sync/operator_config.ts", {
     if (id.includes("helpers")) {
       return {
         dump: noop, dumpError: noop, showSyncNotice: noop,
-        hashContent: (s) => `h:${s}`, hashFileAsync: async () => "raw-byte-hash",
+        hashContent: (s) => `h:${s}`,
+        // Real helpers hash bytes with the same rolling hash whether they come from disk or memory;
+        // the disk holds pngBytes, so both entry points must agree on `raw:<len>`.
+        hashFileAsync: async () => `raw:${pngBytes.length}`,
+        // operator_config hashes the in-memory buffer directly (no second disk read); mirror the
+        // real helper's contract by hashing the bytes it is given.
+        hashArrayBuffer: async (buf) => `raw:${new Uint8Array(buf).length}`,
         isPathInConfigSyncDirs: () => true, configIsPathExcluded: () => false,
         isInWhitelist: () => false, getSafeCtime: (s) => s.ctime ?? 1,
         isLargeBinarySyncRisk: () => false, checkAndNotifyCaseConflict: () => false,
@@ -171,7 +177,7 @@ const ops = load("src/lib/sync/operator_config.ts", {
   await ops.configModify(target, plugin, true);
   assert.equal(sent.length, 1);
   assert.ok(sent[0].content.startsWith("fns-bin-v1:b64:"), "upload carries the binary envelope");
-  assert.equal(sent[0].contentHash, "raw-byte-hash", "contentHash still hashes the raw bytes");
+  assert.equal(sent[0].contentHash, `raw:${pngBytes.length}`, "contentHash comes from the same in-memory buffer that is encoded (no second read)");
 
   // Simulate the peer device: no local pending edit of its own
   plugin.pendingConfigModifies.clear();
@@ -180,7 +186,7 @@ const ops = load("src/lib/sync/operator_config.ts", {
   assert.equal(written[0].p, target);
   assert.deepEqual(Array.from(written[0].bytes), Array.from(pngBytes), "receiver restores the exact bytes with writeBinary");
   assert.equal(hashes.length, 1);
-  assert.deepEqual(hashes[0], [target, "raw-byte-hash", 1234, pngBytes.length], "receiver records the raw-byte hash and on-disk size");
+  assert.deepEqual(hashes[0], [target, `raw:${pngBytes.length}`, 1234, pngBytes.length], "receiver records the raw-byte hash and on-disk size");
   ops.cleanupConfigReloadTimer();
 }
 

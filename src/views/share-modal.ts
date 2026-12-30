@@ -11,6 +11,34 @@ const EXPIRE_DURATIONS: Record<string, number> = {
     "30d": 30 * 86400,
 };
 
+export function shareTarget(plugin: FastSync) {
+    const epoch = plugin.connectionTargetEpoch;
+    const { api, apiToken, vault } = plugin.settings;
+    const endpoint = plugin.runApi || api;
+    return () => !plugin.unloaded && !plugin.connectionTargetBlocked && plugin.connectionTargetEpoch === epoch &&
+        (plugin.runApi || plugin.settings.api) === endpoint && plugin.settings.api === api &&
+        plugin.settings.apiToken === apiToken && plugin.settings.vault === vault;
+}
+
+export async function copyShareLink(container: HTMLElement, url: string, current: () => boolean): Promise<void> {
+    if (!current() || !url) return;
+    const previous = container.querySelector(".fns-share-manual");
+    previous?.remove();
+    try {
+        await navigator.clipboard.writeText(url);
+    } catch {
+        if (!current()) return;
+        container.querySelector(".fns-share-manual")?.remove();
+        const label = container.createEl("label", { cls: "fns-share-manual", text: $("ui.share.manual_copy") });
+        const input = label.createEl("input", { type: "text", attr: { readonly: "" } });
+        input.value = url;
+        input.focus();
+        input.select();
+        return;
+    }
+    if (current()) showSyncNotice($("ui.share.copy_success"));
+}
+
 export class ShareModal extends Modal {
     private plugin: FastSync;
     private path: string;
@@ -27,33 +55,73 @@ export class ShareModal extends Modal {
     private expireEditValue: string = "keep";
     private isExpireDirty: boolean = false;
 
-    constructor(app: App, plugin: FastSync, path: string) {
+    private generation = 0;
+    private current = () => false;
+    private failed = false;
+
+    constructor(app: App, plugin: FastSync, path: string, private changed?: () => void, private readonly shareId?: number) {
         super(app);
         this.plugin = plugin;
         this.path = path;
     }
 
     onOpen() {
+        const target = shareTarget(this.plugin);
+        const generation = ++this.generation;
+        this.current = () => this.generation === generation && target();
+        this.loading = false;
+        this.failed = false;
         void this.checkShareStatus();
     }
 
     private async checkShareStatus() {
-        if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
-            this.render();
-            return;
+        if (!this.plugin.websocket?.isAuth) { this.render(); return; }
+        const current = this.current;
+        if (!current() || this.loading) return;
+        this.loading = true;
+        this.failed = false;
+        this.render();
+        try {
+            const res = await this.plugin.api.getShare(this.path);
+            if (!current()) return;
+            if (this.changed && !res) this.failed = true;
+            this.shareData = res;
+        } catch {
+            if (current()) this.failed = true;
+        } finally {
+            if (current()) { this.loading = false; this.render(); }
         }
+    }
+
+    // One write at a time. A completed write may refresh a still-open parent after the
+    // editor closes, but must not repopulate a closed or reopened editor.
+    private async mutate<T>(request: () => Promise<T>, applied: (data: NonNullable<T>) => void, failed: string) {
+        const current = this.current;
+        if (!current() || this.loading || !this.plugin.websocket?.isAuth) return;
+        const target = shareTarget(this.plugin);
         this.loading = true;
         this.render();
-        const res = await this.plugin.api.getShare(this.path);
-        this.shareData = res;
-        this.loading = false;
-        this.isPasswordDirty = false;
-        this.render();
+        try {
+            const result = await request();
+            if (result && target()) {
+                this.changed?.();
+                if (current()) applied(result);
+            }
+        } catch {
+            if (current()) showSyncNotice(failed);
+        } finally {
+            if (current()) { this.loading = false; this.render(); }
+        }
     }
 
     onClose() {
-        const { contentEl } = this;
-        contentEl.empty();
+        this.generation++;
+        this.shareData = null;
+        this.passwordValue = "";
+        this.isPasswordVisible = this.isPasswordDirty = this.isExpireDirty = false;
+        this.expireEditValue = "keep";
+        this.expireCreateValue = "never";
+        this.contentEl.empty();
     }
 
     // 解析服务端返回的 expiresAt（ISO 字符串），Go 零值时间或空值表示永久有效，返回 0
@@ -118,6 +186,11 @@ export class ShareModal extends Modal {
             return;
         }
 
+        if (this.failed) {
+            container.createDiv({ text: $("ui.history.load_failed"), attr: { role: "alert" } });
+            new ButtonComponent(container).setButtonText($("ui.share.retry")).onClick(() => { void this.checkShareStatus(); });
+            return;
+        }
         if (this.shareData) {
             this.renderShareResult(container);
         } else {
@@ -154,24 +227,21 @@ export class ShareModal extends Modal {
             .setButtonText(this.loading ? $("ui.share.button_creating") : $("ui.share.create"))
             .setCta()
             .setDisabled(this.loading)
-            .onClick(async () => {
-                this.loading = true;
-                this.render();
+            .onClick(() => {
+                if (!this.contentEl.contains(emptyState)) return;
                 const expireAt = this.resolveExpireAt(this.expireCreateValue);
-                const res = await this.plugin.api.createShare(this.path, expireAt);
-                this.loading = false;
-                if (res) {
+                void this.mutate(() => this.plugin.api.createShare(this.path, expireAt), res => {
                     this.shareData = res;
                     showSyncNotice($("ui.share.success"));
                     void this.plugin.shareIndicatorManager?.addSharedPath(this.path);
-                }
-                this.render();
+                }, $("ui.notice.create_share_failed"));
             });
         btn.buttonEl.addClass("fns-share-create-btn");
     }
 
     private renderShareResult(parent: HTMLElement) {
         const resultContainer = parent.createDiv("fns-share-result-layout");
+        const current = () => this.current() && this.contentEl.contains(resultContainer);
         
         // 创建统一的主卡片容器 / Create a single main card container
         const mainCard = resultContainer.createDiv("fns-share-card");
@@ -200,15 +270,14 @@ export class ShareModal extends Modal {
             .setTooltip($("ui.share.copy"));
         linkCopyBtn.buttonEl.addClass("fns-input-action-btn");
         linkCopyBtn.onClick(() => {
-            void navigator.clipboard.writeText(shareUrl);
-            showSyncNotice($("ui.share.copy_success"));
+            void copyShareLink(linkSection, shareUrl, current);
         });
 
         const externalBtn = new ButtonComponent(linkActionGroup)
             .setIcon("external-link")
             .setTooltip($("ui.share.viewShare"));
         externalBtn.buttonEl.addClass("fns-share-icon-btn");
-        externalBtn.onClick(() => window.open(shareUrl, "_blank"));
+        externalBtn.onClick(() => { if (current() && /^https?:\/\//i.test(shareUrl)) window.open(shareUrl, "_blank", "noopener,noreferrer"); });
 
 
         // --- 2. 访问密码部分 (Password Section) ---
@@ -220,15 +289,11 @@ export class ShareModal extends Modal {
         const pwdActionGroup = pwdSection.createDiv("fns-share-input-group");
         const pwdInputWrapper = pwdActionGroup.createDiv("fns-input-wrapper");
 
-        let displayValue = this.passwordValue;
-        if (this.shareData?.isPassword && !this.isPasswordVisible && !this.passwordValue) {
-            displayValue = "******";
-        }
-
+        const displayValue = this.passwordValue;
         const pwdInput = pwdInputWrapper.createEl("input", {
             type: this.isPasswordVisible ? "text" : "password",
             value: displayValue,
-            placeholder: $("ui.share.passwordPlaceholder"),
+            placeholder: this.shareData?.isPassword && !this.isPasswordDirty ? "••••••" : $("ui.share.passwordPlaceholder"),
             cls: "fns-share-input"
         });
 
@@ -257,12 +322,10 @@ export class ShareModal extends Modal {
         });
 
         const doSavePassword = async () => {
-            this.loading = true;
-            this.render();
+            if (!current()) return;
             const expireAt = this.resolveExpireAt(this.expireEditValue, this.shareData?.expiresAt);
-            const success = await this.plugin.api.updateSharePassword(this.path, this.passwordValue, expireAt);
-            this.loading = false;
-            if (success) {
+            const value = this.passwordValue;
+            await this.mutate(() => this.plugin.api.updateSharePassword(this.path, value, expireAt), () => {
                 showSyncNotice($("ui.common.saveSuccess"));
                 this.shareData!.isPassword = !!this.passwordValue;
                 this.shareData!.expiresAt = expireAt > 0 ? new Date(expireAt * 1000).toISOString() : undefined;
@@ -273,8 +336,7 @@ export class ShareModal extends Modal {
                     this.passwordValue = "";
                     this.isPasswordVisible = false;
                 }
-            }
-            this.render();
+            }, $("ui.notice.set_password_failed"));
         };
 
         savePwdBtn.onClick(async () => {
@@ -351,8 +413,7 @@ export class ShareModal extends Modal {
                 .setTooltip($("ui.share.shortLinkCopy"));
             shortCopyBtn.buttonEl.addClass("fns-input-action-btn");
             shortCopyBtn.onClick(() => {
-                void navigator.clipboard.writeText(this.shareData!.shortLink!);
-                showSyncNotice($("ui.share.copy_success"));
+                void copyShareLink(shortSection, shortInput.value, current);
             });
             
             const refreshBtn = new ButtonComponent(shortActionGroup)
@@ -360,14 +421,10 @@ export class ShareModal extends Modal {
                 .setTooltip($("ui.share.shortLinkCreate"))
                 .setDisabled(this.loading);
             refreshBtn.buttonEl.addClass("fns-share-icon-btn");
-            refreshBtn.onClick(async () => {
-                refreshBtn.setDisabled(true);
-                const newShortLink = await this.plugin.api.createShortLink(this.path, true, shareUrl);
-                if (newShortLink) {
-                    this.shareData!.shortLink = newShortLink;
-                    this.render();
-                }
-                refreshBtn.setDisabled(false);
+            refreshBtn.onClick(() => {
+                if (current()) void this.mutate(() => this.plugin.api.createShortLink(this.path, true, shareUrl), link => {
+                    this.shareData!.shortLink = link;
+                }, $("ui.notice.generate_short_link_failed"));
             });
 
         } else {
@@ -385,15 +442,10 @@ export class ShareModal extends Modal {
                 .setTooltip($("ui.share.shortLinkCreate"))
                 .setDisabled(this.loading);
             createShortBtn.buttonEl.addClass("fns-share-icon-btn");
-            createShortBtn.onClick(async () => {
-                this.loading = true;
-                this.render();
-                const shortLink = await this.plugin.api.createShortLink(this.path, false, shareUrl);
-                this.loading = false;
-                if (shortLink) {
-                    this.shareData!.shortLink = shortLink;
-                }
-                this.render();
+            createShortBtn.onClick(() => {
+                if (current()) void this.mutate(() => this.plugin.api.createShortLink(this.path, false, shareUrl), link => {
+                    this.shareData!.shortLink = link;
+                }, $("ui.notice.generate_short_link_failed"));
             });
         }
 
@@ -406,22 +458,18 @@ export class ShareModal extends Modal {
 
         const cancelBtn = new ButtonComponent(footer)
             .setDisabled(this.loading)
-            .onClick(async () => {
-                this.loading = true;
-                this.render();
-                const success = await this.plugin.api.cancelShare(this.path);
-                this.loading = false;
-                if (success) {
+            .onClick(() => {
+                if (current()) void this.mutate(() => this.plugin.api.cancelShare(this.path, this.shareId), () => {
                     this.shareData = null;
                     this.passwordValue = "";
-                    this.isPasswordVisible = false;
-                    this.isPasswordDirty = false;
+                    this.isPasswordVisible = this.isPasswordDirty = this.isExpireDirty = false;
+                    this.expireEditValue = "keep";
                     showSyncNotice($("ui.share.cancel_success"));
                     void this.plugin.shareIndicatorManager?.removeSharedPath(this.path);
-                }
-                this.render();
+                    if (this.changed) this.close();
+                }, $("ui.notice.cancel_share_failed"));
             });
-        
+
         cancelBtn.buttonEl.addClass("fns-share-cancel-btn");
         cancelBtn.buttonEl.empty();
         setIcon(cancelBtn.buttonEl.createSpan(), "unlink"); 

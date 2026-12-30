@@ -1,8 +1,9 @@
-import { moment } from "obsidian";
+import { moment, type WorkspaceLeaf } from "obsidian";
 
 const safeMoment = moment as unknown as (inp?: unknown) => { format(format: string): string };
 
-import FastSync from "../../main";
+import { formatDiagnostic } from "../utils/redact_log";
+import type FastSync from "../../main";
 import { dumpError } from "../utils/helpers";
 import { $ } from "../../i18n/lang";
 import { bindSyncLogWriter, mirrorSyncLog } from "../utils/sync_diagnostics";
@@ -28,7 +29,7 @@ const ERROR_CODE_MESSAGE_KEYS: Record<number, Parameters<typeof $>[0]> = {
     530: "ui.log.error_code.530",
 };
 
-function formatErrorCodeMessage(code: number): string {
+export function formatErrorCodeMessage(code: number): string {
     const key = ERROR_CODE_MESSAGE_KEYS[code];
     if (key) {
         return $(key, { code });
@@ -42,7 +43,39 @@ export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled' | 'failed'
 
 export type LogCategory = 'note' | 'attachment' | 'config' | 'folder' | 'summary' | 'other';
 
+export type LogBehavior = "upload" | "download" | "delete" | "rename" | "conflict" | "other";
+export type LogOutcome = "confirmed" | "saved" | "skipped" | "cancelled" | "failed" | "conflict" | "waiting" | "writing" | "unconfirmed";
+
+// A reply travels in the opposite direction to the file. Control frames carry no files.
+export function logBehavior({action, type}: Pick<SyncLog, "action" | "type">): LogBehavior {
+    if (/Conflict|Unaligned/.test(action)) return "conflict";
+    if (/^(Note|File|Folder|Setting|Config)(Sync)?Delete/.test(action)) return "delete";
+    if (/^(Note|File|Folder|Setting|Config)(Sync)?Rename/.test(action)) return "rename";
+    if (/^(FileUpload(Check|Ack)?|ConfigUpload|(?:Note|Setting|Folder|Config)ModifyAck)$/.test(action)) return "upload";
+    if (/^(FileDownload|FileSyncUpdate|FileSyncChunkDownload|FileChunkDownload|(?:Note|Setting|Folder)SyncModify)$/.test(action)) return "download";
+    if (/^(Note|Setting|Config|Folder)Modify$/.test(action)) {
+        return type === "send" ? "upload" : type === "receive" ? "download" : "other";
+    }
+    return "other";
+}
+
+export type LogJump = { successful: true; category: "all" | "note" | "config" | "attachment"; behavior: "all" | "upload" | "download" };
 export interface SyncLog {
+    startedAt?: number;
+    scope?: number;
+    behavior?: LogBehavior;
+    outcome?: LogOutcome;
+    operationId?: string;
+    version?: string;
+    revision?: string;
+    conflictKind?: string;
+    reason?: string;
+    errorCode?: number;
+    resolvedAt?: number;
+    finishedAt?: number;
+    source?: 'automatic' | 'manual' | 'unknown';
+    round?: number;
+    device?: string;
     id: string;
     timestamp: number;
     type: LogType;
@@ -59,6 +92,8 @@ interface SyncSummaryStats {
     syncType?: string;
     note?: { upload: number; modify: number; delete: number };
     file?: { upload: number; modify: number; delete: number };
+    outcome?: string;
+    folder?: { upload: number; modify: number; delete: number };
     config?: { upload: number; modify: number; delete: number };
 }
 
@@ -94,15 +129,24 @@ export class SyncLogManager {
     // only trimmed once they exceed their own cap, so they are never pushed out by the 5000 total.
     private readonly MAX_FAILED_LOGS = 1000;
     private failedCount = 0;
-    // 未读失败计数，供状态栏红点使用；打开日志视图切到"仅看失败"后清零
-    // Unread failed count, used by the status bar red dot; cleared once the log view is opened
-    // and switched to "failed only"
-    private unreadFailedCount = 0;
+    private unread = new Set<string>();
+    private generation = 0;
+    private serial = 0;
+    private sameTarget?: () => boolean;
+    private pending = new Map<string, Set<string>>();
+    private recovery = new Map<string, Set<string>>();
+    private latestConflict = new Map<string, string>();
+    private summaryChildren = new Map<string, Set<string>>();
+    private parentSummary = new Map<string, string>();
+    private connectionFailures = new Set<string>();
+    private activeRound?: {context: string; round: number; source: SyncLog["source"]};
+    private pendingLeaf?: WorkspaceLeaf;
+    private filterExpires = 0;
     private failedCountListeners: Set<(count: number) => void> = new Set();
     // 状态栏点击"仅看失败"跳转到日志视图时，日志视图挂载后消费一次此标记切换筛选
     // Set right before revealing the log view from the status bar; consumed once on mount to
     // switch the view's filter to "failed only"
-    private pendingOnlyFailedFilter = false;
+    private pendingOnlyFailedFilter: boolean | LogJump = false;
     private listeners: Set<(logs: SyncLog[]) => void> = new Set();
     private plugin: FastSync | null = null;
     private logFilePath: string = "";
@@ -124,6 +168,7 @@ export class SyncLogManager {
 
     public init(plugin: FastSync) {
         this.plugin = plugin;
+        this.currentScope();
         // 显式诊断记录写回同步日志的通道（诊断模块不反向依赖本模块，避免循环导入）
         // Channel for explicit diagnostics to write a sync log (no reverse import, avoids a cycle)
         bindSyncLogWriter((level, action, message, path) => {
@@ -141,162 +186,249 @@ export class SyncLogManager {
         return 'other';
     }
 
-    public addOrUpdateLog(log: Partial<SyncLog> & { id: string, action: string, type: LogType }, opts?: { skipPersist?: boolean }) {
-        const existingLog = this.logs.get(log.id);
-        const category = this.getCategory(log.action);
+    // Capture the identity only in a private predicate. No credential-derived scope on rows.
+    public currentScope(): number {
+        const plugin = this.plugin;
+        if (plugin && !this.sameTarget?.()) {
+            const {api, apiToken, vault} = plugin.settings;
+            const endpoint = plugin.runApi || api;
+            this.sameTarget = () => this.plugin === plugin && plugin.settings.api === api &&
+                plugin.settings.apiToken === apiToken && plugin.settings.vault === vault &&
+                (plugin.runApi || plugin.settings.api) === endpoint;
+            this.generation++;
+            this.resetBuffer();
+        }
+        return this.generation;
+    }
 
-        if (existingLog) {
-            // Update existing log - PRESERVE existing timestamp
+    public beginRound(context: string, source: SyncLog["source"]): void {
+        this.currentScope();
+        this.activeRound = {context, round: ++this.serial, source};
+    }
 
-            // 如果旧状态已经是成功或失败，则不允许被改回 pending
-            let targetStatus = log.status || existingLog.status;
-            const statusChanged = existingLog.status !== targetStatus;
+    public roundInfo(context?: unknown): Pick<SyncLog, "round" | "source"> {
+        const round = this.activeRound;
+        if (!round || !context || round.context !== context || this.plugin?.syncState?.activeSyncContext !== context) return {};
+        return {round: round.round, source: round.source};
+    }
 
-            if (existingLog.status !== 'pending' && targetStatus === 'pending') {
-                targetStatus = existingLog.status;
+    private resetBuffer(): void {
+        this.logs.clear();
+        this.latestConflict.clear();
+        this.summaryChildren.clear();
+        this.parentSummary.clear();
+        this.connectionFailures.clear();
+        this.pending.clear();
+        this.recovery.clear();
+        this.unread.clear();
+        this.failedCount = 0;
+        this.activeRound = undefined;
+        this.pendingLeaf = undefined;
+        this.pendingOnlyFailedFilter = false;
+        this.notifyFailedCountListeners();
+        this.notify();
+    }
+
+    public isCurrent(log: SyncLog): boolean {
+        if (this.plugin?.connectionTargetBlocked || this.plugin?.unloaded || log.scope !== this.currentScope()) return false;
+        const retained = this.logs.get(log.id);
+        return !!retained && retained.timestamp === log.timestamp && retained.path === log.path &&
+            retained.behavior === log.behavior && retained.category === log.category && retained.version === log.version &&
+            retained.operationId === log.operationId && retained.action === log.action && retained.status === log.status && retained.resolvedAt === log.resolvedAt;
+    }
+
+    public isLatestConflict(log: SyncLog): boolean {
+        return this.isCurrent(log) && !log.resolvedAt && !!log.path && this.latestConflict.get(log.path) === log.id;
+    }
+
+    public latestForPath(path: string): SyncLog | undefined {
+        this.currentScope();
+        const row = this.logs.get(this.latestConflict.get(path) ?? "");
+        return row && this.isLatestConflict(row) ? row : undefined;
+    }
+
+    public resolveConflict(log: SyncLog): void {
+        if (!this.isLatestConflict(log)) return;
+        this.logs.set(log.id, {...log, resolvedAt: Date.now()});
+        this.notify();
+    }
+
+    private evidence(log: SyncLog): string | undefined {
+        if (!log.path || !log.version || (log.behavior !== "upload" && log.behavior !== "download")) return;
+        return JSON.stringify([log.scope, log.category, log.behavior, log.path, log.version]);
+    }
+
+    private unindex(log: SyncLog): void {
+        const key = this.evidence(log);
+        if (key) for (const index of [this.pending, this.recovery]) {
+            const group = index.get(key);
+            group?.delete(log.id);
+            if (!group?.size) index.delete(key);
+        }
+    }
+
+    private linkPartialSummary(summary: SyncLog): void {
+        if (!summary.round || !summary.message) return;
+        let data: {outcome?: string; failed?: number} | null;
+        try { data = JSON.parse(summary.message) as typeof data; } catch { return; }
+        if (!data || data.outcome !== "partial" || !data.failed) return;
+        const children = new Set<string>();
+        for (const item of this.logs.values()) {
+            if (item.round === summary.round && item.path && item.status === "error" && item.behavior !== "conflict") children.add(item.id);
+        }
+        // No path, partial eviction or mismatched counts: no claim of a complete recovery.
+        if (children.size !== data.failed) return;
+        this.summaryChildren.set(summary.id, children);
+        for (const id of children) this.parentSummary.set(id, summary.id);
+        for (const id of children) if (this.logs.get(id)?.resolvedAt) this.settleChild(id);
+    }
+
+    private settleChild(id: string, evicted = false): void {
+        const parent = this.parentSummary.get(id);
+        if (!parent) return;
+        this.parentSummary.delete(id);
+        const children = this.summaryChildren.get(parent);
+        if (!children) return;
+        children.delete(id);
+        if (!evicted && children.size) return;
+        if (evicted) for (const other of children) this.parentSummary.delete(other);
+        this.summaryChildren.delete(parent);
+        const row = this.logs.get(parent);
+        if (!evicted && row) this.logs.set(parent, {...row, resolvedAt: Date.now()});
+    }
+
+    private indexEvidence(log: SyncLog): void {
+        const key = this.evidence(log);
+        if (!key) return;
+        if (log.status === "success" && (log.outcome === "saved" || log.outcome === "confirmed")) {
+            for (const id of this.recovery.get(key) ?? []) {
+                const failed = this.logs.get(id);
+                if (failed && failed.timestamp <= log.timestamp && (!log.operationId || log.id === log.operationId)) {
+                    this.logs.set(id, {...failed, resolvedAt: Date.now()});
+                    this.settleChild(id);
+                    this.recovery.get(key)?.delete(id);
+                }
             }
+            if (!this.recovery.get(key)?.size) this.recovery.delete(key);
+        } else if (log.status === "error" || log.status === "pending") {
+            const index = log.status === "error" ? this.recovery : this.pending;
+            const group = index.get(key) ?? new Set<string>();
+            group.add(log.id);
+            index.set(key, group);
+        }
+    }
 
-            // 确保进度条只增不减，防止由于分片乱序完成导致的进度跳变
-            let targetProgress = log.progress ?? existingLog.progress;
-            if (existingLog.progress !== undefined && targetProgress !== undefined) {
-                targetProgress = Math.max(existingLog.progress, targetProgress);
+    public addOrUpdateLog(log: Partial<SyncLog> & Pick<SyncLog, "id" | "action" | "type">, opts?: { skipPersist?: boolean }) {
+        const scope = this.currentScope();
+        if ((log.scope !== undefined && log.scope !== scope) ||
+            (log.vault && this.plugin && log.vault !== this.plugin.settings.vault)) return;
+        const old = this.logs.get(log.id);
+        if (old && old.status !== "pending") return;
+        const category = log.category ?? this.getCategory(log.action);
+        const status = log.status === "failed" ? "error" : (log.status ?? old?.status ?? "success");
+        const behavior = log.behavior ?? logBehavior(log);
+        // Summary data is produced locally. Never mirror arbitrary protocol bodies into the display buffer.
+        const message = log.action === "SyncSummary" ? log.message : log.message ? formatDiagnostic(log.message) : undefined;
+        const round = log.action === "SyncSummary" || log.action.startsWith("VaultScanning_")
+            ? this.roundInfo(this.plugin?.syncState?.activeSyncContext) : {};
+        const row: SyncLog = {
+            ...round, ...old, ...log, scope, category, status, behavior, message,
+            timestamp: old?.timestamp ?? log.timestamp ?? Date.now(),
+            progress: log.progress === undefined ? old?.progress : Math.max(old?.progress ?? 0, log.progress),
+            outcome: log.outcome ?? (behavior === "conflict" ? "conflict" : status === "error" ? "failed"
+                : status === "cancelled" ? (/Skipped/.test(log.action) ? "skipped" : "cancelled") : undefined),
+            finishedAt: status === "pending" ? undefined : Date.now(),
+        };
+        // Only the local sender can be identified without guessing the remote source.
+        if (!old && row.type === "send" && row.path && row.behavior === "upload") {
+            try {
+                const name = this.plugin?.getClientName?.()?.trim();
+                if (name && name.length <= 64 && formatDiagnostic(name) === name) row.device = name;
+            } catch { /* Device metadata is optional; never interrupt logging or a send. */ }
+        }
+        if (old) this.unindex(old);
+        this.logs.set(row.id, row);
+        if (row.path && (row.action === "SyncConflict" || row.action === "NoteManualMergeConflict")) {
+            this.latestConflict.set(row.path, row.id);
+        }
+        if (status === "error") {
+            if (row.action === "SyncSummary") this.linkPartialSummary(row);
+            this.failedCount++;
+            this.unread.add(row.id);
+            if (row.action === "ConnectionClosed") this.connectionFailures.add(row.id);
+        }
+        this.indexEvidence(row);
+        if (this.failedCount > this.MAX_FAILED_LOGS || this.logs.size > this.MAX_LOGS) {
+            const removeError = this.failedCount > this.MAX_FAILED_LOGS;
+            for (const item of this.logs.values()) {
+                if ((item.status === "error") !== removeError) continue;
+                this.unindex(item);
+                if (item.path && this.latestConflict.get(item.path) === item.id) this.latestConflict.delete(item.path);
+                if (removeError) this.failedCount--;
+                this.settleChild(item.id, true);
+                for (const id of this.summaryChildren.get(item.id) ?? []) this.parentSummary.delete(id);
+                this.summaryChildren.delete(item.id);
+                this.connectionFailures.delete(item.id);
+                this.unread.delete(item.id);
+                this.logs.delete(item.id);
+                break;
             }
-
-            const updatedLog: SyncLog = {
-                ...existingLog,
-                ...log,
-                category,
-                status: targetStatus,
-                progress: targetProgress,
-                timestamp: existingLog.timestamp // Keep the original start time
-            };
-
-            // --- 保持原有顺序，避免分页时由于状态更新导致记录在页面间跳变 ---
-            // --- Keep original order to prevent items jumping between pages during status updates ---
-            // Map.set 更新已存在的 key 不会改变其迭代顺序位置，天然保序
-            this.logs.set(log.id, updatedLog);
-
-            if (statusChanged) {
-                this.onStatusTransition(existingLog.status, targetStatus);
-                // error / cancelled 的条目自动转存诊断缓冲（诊断模块不回写 SyncLog）
-                // error / cancelled entries are mirrored into the diagnostics buffer (never written back)
-                mirrorSyncLog(updatedLog);
-            }
-
-            // 仅在状态从 pending 变为 success/error 时记录到文件，避免进度更新刷屏
-            if (statusChanged && targetStatus !== 'pending' && !opts?.skipPersist) {
-                void this.persistToFile(updatedLog);
-            }
-        } else {
-            // Add new log
-            const newLog: SyncLog = {
-                id: log.id,
-                timestamp: log.timestamp || Date.now(),
-                type: log.type,
-                category,
-                action: log.action,
-                path: log.path,
-                status: log.status || 'success',
-                progress: log.progress,
-                message: log.message,
-                vault: log.vault
-            };
-            this.logs.set(log.id, newLog);
-            if (newLog.status === 'error') {
-                this.onStatusTransition(undefined, 'error');
-            }
-            mirrorSyncLog(newLog);
-
-            if (this.logs.size > this.MAX_LOGS) {
-                // 淘汰最早插入的一条非失败记录（失败项不受总量上限淘汰，见 enforceFailedCap）
-                // Evict the oldest non-failed record (failed entries are exempt from the total
-                // cap eviction here, see enforceFailedCap)
-                this.evictOldestNonError();
-            }
-            this.enforceFailedCap();
-
-            // 新增记录时持久化到文件（除非是 pending 状态的进度条开头，这种通常之后会有 success）
-            if (newLog.status !== 'pending' && !opts?.skipPersist) {
-                void this.persistToFile(newLog);
-            }
+        }
+        if (status === "error") this.notifyFailedCountListeners();
+        if (!old || old.status !== status) {
+            mirrorSyncLog(row);
+            if (status !== "pending" && !opts?.skipPersist) void this.persistToFile(row);
         }
         this.notify();
     }
 
-    /**
-     * 淘汰迭代序中最早的一条非失败（status !== 'error'）记录。
-     * Evict the oldest record (by insertion order) whose status is not 'error'.
-     */
-    private evictOldestNonError(): boolean {
-        for (const [key, log] of this.logs) {
-            if (log.status !== 'error') {
-                this.logs.delete(key);
-                return true;
+    public interruptPending(scope?: number): void {
+        if (scope !== this.currentScope()) return;
+        for (const row of this.logs.values()) {
+            if (row.status === "pending" && row.operationId === row.id) {
+                this.addOrUpdateLog({...row, status: "cancelled", outcome: "cancelled"}, {skipPersist:true});
             }
         }
-        return false;
     }
 
-    /**
-     * 失败项独立上限：超过 MAX_FAILED_LOGS 时才淘汰最早的失败记录。
-     * Failed entries have their own cap: only trim the oldest failed record once MAX_FAILED_LOGS
-     * is exceeded.
-     */
-    private enforceFailedCap(): void {
-        while (this.failedCount > this.MAX_FAILED_LOGS) {
-            let evicted = false;
-            for (const [key, log] of this.logs) {
-                if (log.status === 'error') {
-                    this.logs.delete(key);
-                    this.failedCount--;
-                    evicted = true;
-                    break;
-                }
-            }
-            if (!evicted) break;
+    public authenticated(scope: number): void {
+        if (scope !== this.currentScope() || !this.connectionFailures.size) return;
+        for (const id of this.connectionFailures) {
+            const row = this.logs.get(id);
+            if (row) this.logs.set(id, {...row, resolvedAt: Date.now()});
         }
+        this.connectionFailures.clear();
+        this.notify();
     }
 
-    /**
-     * 维护 failedCount / unreadFailedCount 计数器，供失败项独立淘汰上限和状态栏红点使用。
-     * Maintain the failedCount / unreadFailedCount counters used by the failed-item eviction cap
-     * and the status bar red dot.
-     */
-    private onStatusTransition(fromStatus: LogStatus | undefined, toStatus: LogStatus): void {
-        if (fromStatus === toStatus) return;
-        if (toStatus === 'error') {
-            this.failedCount++;
-            this.unreadFailedCount++;
-            this.notifyFailedCountListeners();
-        } else if (fromStatus === 'error') {
-            this.failedCount--;
-            this.notifyFailedCountListeners();
+    public getUnreadFailedCount(): number { this.currentScope(); return this.unread.size; }
+    public getFailedCount(): number { this.currentScope(); return this.failedCount; }
+    public getUnresolvedCount(): number {
+        this.currentScope();
+        let count = 0;
+        // Live conflicts have their own authoritative set, not one risk for each log entry.
+        for (const row of this.logs.values()) {
+            if (row.status === "error" && !row.resolvedAt && !row.conflictKind && !this.summaryChildren.has(row.id)) count++;
         }
+        return count;
     }
-
-    public getUnreadFailedCount(): number {
-        return this.unreadFailedCount;
-    }
-
-    /** 当前保留的失败记录总数（区别于未读数），供同步健康中心展示。 */
-    public getFailedCount(): number {
-        return this.failedCount;
-    }
-
-    public markFailedSeen(): void {
-        if (this.unreadFailedCount === 0) return;
-        this.unreadFailedCount = 0;
-        this.notifyFailedCountListeners();
+    public markFailedSeen(ids: readonly string[]): void {
+        this.currentScope();
+        const before = this.unread.size;
+        for (const id of ids) this.unread.delete(id);
+        if (this.unread.size !== before) this.notifyFailedCountListeners();
     }
 
     public subscribeUnreadFailedCount(listener: (count: number) => void): () => void {
         this.failedCountListeners.add(listener);
-        listener(this.unreadFailedCount);
+        listener(this.unread.size);
         return () => this.failedCountListeners.delete(listener);
     }
 
     private notifyFailedCountListeners(): void {
-        this.failedCountListeners.forEach(listener => listener(this.unreadFailedCount));
+        this.failedCountListeners.forEach(listener => {
+            try { listener(this.unread.size); } catch (error) { dumpError("Unread listener failed", error); }
+        });
     }
 
     /**
@@ -304,22 +436,37 @@ export class SyncLogManager {
      * Called right before revealing the log view from the status bar; consumed once when the log
      * view mounts.
      */
-    public requestOnlyFailedFilter(): void {
-        this.pendingOnlyFailedFilter = true;
+    public requestOnlyFailedFilter(leaf?: WorkspaceLeaf): void {
+        this.requestFilter(true, leaf);
     }
 
-    public consumePendingOnlyFailedFilter(): boolean {
-        const value = this.pendingOnlyFailedFilter;
+    public requestFilter(filter: true | LogJump, leaf?: WorkspaceLeaf): void {
+        this.currentScope();
+        this.pendingLeaf = leaf;
+        this.filterExpires = Date.now() + 2000;
+        this.pendingOnlyFailedFilter = filter;
+    }
+
+    public consumePendingOnlyFailedFilter(leaf?: WorkspaceLeaf): boolean {
+        return this.consumeFilter(leaf) === true;
+    }
+
+    public consumeFilter(leaf?: WorkspaceLeaf): boolean | LogJump {
+        this.currentScope();
+        if (this.pendingLeaf && this.pendingLeaf !== leaf) return false;
+        this.pendingLeaf = undefined;
+        const value = Date.now() < this.filterExpires && this.pendingOnlyFailedFilter;
         this.pendingOnlyFailedFilter = false;
         return value;
     }
 
     public replaceLogPath(oldPath: string, newPath: string): boolean {
+        this.currentScope();
         if (!oldPath || !newPath || oldPath === newPath) return false;
         let changed = false;
         for (const [id, log] of this.logs.entries()) {
-            if (log.path === oldPath) {
-                this.logs.set(id, { ...log, path: newPath });
+            if (log.path === oldPath && !log.version && log.behavior !== "conflict" && log.status !== "pending") {
+                this.logs.set(id, { ...log, path: newPath, behavior: "other" });
                 changed = true;
             }
         }
@@ -329,9 +476,25 @@ export class SyncLogManager {
         return changed;
     }
 
+    public recordConflict(action: "SyncConflict" | "NoteManualMergeConflict", path: string, kind: string, reason: string, revision: string, scope: number): void {
+        if (scope !== this.currentScope()) return;
+        const category: LogCategory = kind === "note" ? "note" : kind === "file" ? "attachment"
+            : kind === "setting" ? "config" : kind === "folder" ? "folder" : "other";
+        this.addOrUpdateLog({id: `conflict-${++this.serial}`, action, type: "receive", status: "error",
+            category, scope, path, conflictKind: kind, reason, revision, outcome: "conflict"});
+    }
+
+    public recordWrite(action: string, data: {path: string; revision?: string; contentHash?: string; context?: string}, scope: number,
+        result: "saved" | "failed" | "skipped"): void {
+        const version = data.revision ? `revision:${data.revision}` : undefined;
+        this.addOrUpdateLog({id: `write-${++this.serial}`, action, type: "receive", path: data.path, scope,
+            ...this.roundInfo(data.context), version, status: result === "failed" ? "error" : result === "skipped" ? "cancelled" : "success",
+            outcome: result, behavior: "download"}, {skipPersist: result === "saved"});
+    }
+
     public addLog(type: LogType, action: string, message?: string, status: LogStatus = 'success', path?: string, vault?: string, opts?: { skipPersist?: boolean }) {
         this.addOrUpdateLog({
-            id: Math.random().toString(36).substring(2, 11),
+            id: `event-${++this.serial}`,
             type,
             action,
             message,
@@ -342,145 +505,100 @@ export class SyncLogManager {
         }, opts);
     }
 
-    /**
-     * 记录接收到的 WebSocket 消息
-     * @param action 消息动作类型
-     * @param data 消息数据
-     * @param currentSyncType 当前同步类型
-     */
-    public logReceivedMessage(action: string, data: unknown, currentSyncType: string): void {
-        // 过滤不需要记录的消息类型 / Filter out unnecessary message types from logging
-        const excludedActions = [
-            "Pong", "Authorization", "ClientInfo", "FileUploadCheck", "FileChunkDownload", "NoteSyncNeedPush", "FileSyncUpdate", "FileSyncChunkDownload",
-            "FolderSyncBatchAck", "NoteSyncBatchAck", "FileSyncBatchAck", "SettingSyncBatchAck",
-            "FolderSyncPage", "NoteSyncPage", "FileSyncPage", "SettingSyncPage",
-            "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck"
-        ];
-        if (excludedActions.includes(action)) {
-            return;
-        }
-
-        const msgData = data as { 
-            data?: { Path?: string; path?: string; Vault?: string; vault?: string; sessionId?: string; SessionID?: string };
-            Path?: string; path?: string; Vault?: string; vault?: string; sessionId?: string; SessionID?: string;
-            code?: number; message?: string;
-        };
-
-        // 提取路径信息
-        const logPath = msgData.data?.Path || msgData.Path || msgData.path || msgData.data?.path;
-        // 提取 Vault 信息
-        const logVault = msgData.Vault || msgData.vault || msgData.data?.Vault || msgData.data?.vault;
-
-        // 根据消息类型调整 action 名称
-        let logAction = action;
-        const syncTypeActions = ["NoteSync", "FileSync", "SettingSync", "FolderSync", "NoteSyncEnd", "FileSyncEnd", "SettingSyncEnd", "FolderSyncEnd", "SyncEnd"];
-        if (syncTypeActions.includes(action)) {
-            logAction = `${action}_${currentSyncType}`;
-        }
-
-        // 提取 sessionId
-        const sessionId = msgData.sessionId || msgData.data?.sessionId || msgData.data?.SessionID;
-
-        if (sessionId) {
-            // 根据 code 判断状态
-            const hasCode = msgData.code !== undefined;
-            const isError = hasCode && (msgData.code === 0 || (msgData.code as number) > 200);
-
-            let targetStatus: LogStatus = 'pending';
-            if (isError) {
-                targetStatus = 'error';
-            } else if (hasCode) {
-                // 对于分片传输类指令,即使有 code 也不立即标记为 success,因为后续还有传输过程
-                if (['FileUpload', 'FileDownload', 'ConfigUpload'].includes(action)) {
-                    targetStatus = 'pending';
-                } else {
-                    targetStatus = 'success';
-                }
+    // A manual merge owns a separate receipt. In particular a no-change result can
+    // have no wire hash, and a rejected revision can have the right hash. Keep it
+    // out of ordinary path/hash matching until the operator verifies the reply.
+    public beginNoteMerge(path: string, hash: string): (confirmed: boolean, rejection?: number) => void {
+        const id = `merge-${++this.serial}`;
+        const scope = this.currentScope();
+        this.addOrUpdateLog({id, scope, path, action: "NoteModify", type: "send", source: "manual",
+            status: "pending", outcome: "waiting"});
+        return (confirmed, rejection) => {
+            if (this.currentScope() !== scope) return;
+            const start = this.logs.get(id);
+            if (start?.status !== "pending") return; // cleared or evicted while waiting
+            const receipt = {scope, path, operationId: id, version: `hash:${hash}`, source: "manual" as const};
+            this.addOrUpdateLog({...start, ...receipt, status: confirmed ? "success" : "cancelled",
+                outcome: confirmed ? "confirmed" : rejection !== undefined ? "cancelled" : "unconfirmed"}, {skipPersist: true});
+            if (confirmed || rejection !== undefined) {
+                this.addOrUpdateLog({...receipt, id: `receipt-${++this.serial}`, type: "receive", action: "NoteModifyAck",
+                    status: confirmed ? "success" : "error", outcome: confirmed ? "confirmed" : "failed", errorCode: rejection},
+                    {skipPersist: confirmed});
             }
-
-            // 高频数据流消息的成功路径跳过磁盘持久化；错误/pending 状态不受影响，仍照常持久化
-            // Success path of high-frequency data-stream messages skips disk persistence;
-            // error/pending states are unaffected and still persist as before
-            const skipPersist = HIGH_FREQUENCY_RECEIVE_ACTIONS.has(action) && targetStatus === 'success';
-            this.addOrUpdateLog({
-                id: sessionId,
-                type: 'receive',
-                action: logAction,
-                status: targetStatus,
-                path: logPath,
-                vault: logVault,
-                message: msgData.message || (msgData.code !== undefined ? formatErrorCodeMessage(msgData.code) : undefined)
-            }, { skipPersist });
-        } else {
-            // 没有 sessionId 的消息
-            const status = (msgData.code !== undefined && (msgData.code === 0 || (msgData.code) > 200)) ? 'error' : 'success';
-            const message = msgData.message || (msgData.code !== undefined ? formatErrorCodeMessage(msgData.code) : undefined);
-            const skipPersist = HIGH_FREQUENCY_RECEIVE_ACTIONS.has(action) && status === 'success';
-            this.addLog('receive', logAction, message, status, logPath, logVault, { skipPersist });
-        }
+        };
     }
 
-    /**
-     * 记录发送的 WebSocket 消息
-     * @param action 消息动作类型
-     * @param data 消息数据(可能是对象或字符串)
-     * @param currentSyncType 当前同步类型
-     */
+    public logReceivedMessage(action: string, data: unknown, currentSyncType: string): void {
+        this.wire(action, data, currentSyncType, "receive");
+    }
     public logSentMessage(action: string, data: object | string, currentSyncType: string): void {
-        // 过滤不需要记录的消息类型 / Filter out unnecessary message types from logging
-        const excludedActions = [
-            "Ping", "Authorization", "ClientInfo", "FileUploadCheck", "FileChunkDownload", "NoteSyncNeedPush",
-            "FolderSyncBatchAck", "NoteSyncBatchAck", "FileSyncBatchAck", "SettingSyncBatchAck",
-            "FolderSyncPage", "NoteSyncPage", "FileSyncPage", "SettingSyncPage",
-            "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck"
-        ];
-        if (excludedActions.includes(action)) {
-            return;
-        }
-
-        // 提取路径和 Vault 信息(仅当 data 是对象时)
-        let logPath: string | undefined = undefined;
-        let logVault: string | undefined = undefined;
-        if (typeof data === "object" && data !== null) {
-            const d = data as { Path?: string, path?: string, Vault?: string, vault?: string, data?: { Path?: string, path?: string, Vault?: string, vault?: string } };
-            logPath = d.Path || d.path || d.data?.Path || d.data?.path;
-            logVault = d.Vault || d.vault || d.data?.Vault || d.data?.vault;
-        }
-
-        // 根据消息类型调整 action 名称
-        let logAction = action;
-        if (["NoteSync", "FileSync", "SettingSync", "FolderSync"].includes(action)) {
-            logAction = `${action}_${currentSyncType}`;
-        }
-
-        // 根据 action 类型判断状态:分片传输类指令标记为 pending,其他为 success
-        const targetStatus: LogStatus = ['FileUpload', 'FileDownload', 'ConfigUpload'].includes(action) ? 'pending' : 'success';
-
-        // 提取 sessionId
-        const d = data as { sessionId?: string, SessionID?: string, data?: { sessionId?: string, SessionID?: string } };
-        const sessionId = d?.sessionId || d?.SessionID || d?.data?.sessionId || d?.data?.SessionID;
-
-        if (sessionId) {
-            this.addOrUpdateLog({
-                id: sessionId,
-                type: 'send',
-                action: logAction,
-                status: targetStatus,
-                path: logPath,
-                vault: logVault,
-            });
-        } else {
-            this.addLog('send', logAction, undefined, targetStatus, logPath, logVault);
-        }
+        this.wire(action, data, currentSyncType, "send");
     }
-
+    private wire(action: string, data: unknown, syncType: string, type: "send" | "receive"): void {
+        const frame = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+        const payload = (frame.data && typeof frame.data === "object" ? frame.data : frame) as Record<string, unknown>;
+        const text = (v: unknown) => typeof v === "string" ? v : undefined;
+        const path = text(payload.path ?? payload.Path ?? frame.path);
+        const vault = text(frame.vault ?? frame.Vault ?? payload.vault ?? payload.Vault);
+        const code = typeof frame.code === "number" ? frame.code : undefined;
+        const failed = type === "receive" && code !== undefined && (code <= 0 || code >= 300);
+        if (/^(Ping|Pong|Authorization|ClientInfo)$/.test(action)) return;
+        // Transfers and disk writes are settled by operators, not by their envelopes.
+        if (!failed && (/Sync(BatchAck|Page|PageAck|NeedPush)$/.test(action) ||
+            /^(SyncConflict|FileUpload(Check|Ack)?|FileDownload|FileChunkDownload|FileSync(Update|ChunkDownload)|ConfigUpload|(?:Note|Setting|Folder)SyncModify)$/.test(action))) return;
+        const scope = this.currentScope();
+        if (vault && this.plugin && vault !== this.plugin.settings.vault) return;
+        const modify = /^(Note|Setting)Modify(Ack)?$/.test(action);
+        const hash = text(payload.contentHash);
+        // Never settle a large binary configuration on its sampled hash.
+        const version = modify && hash && !(action === "SettingModify" && typeof payload.content === "string" &&
+            payload.content.length > 15 * 1024 * 1024) ? `hash:${hash}` : undefined;
+        const behavior = modify ? "upload" : logBehavior({action, type});
+        const category = this.getCategory(action);
+        const id = `wire-${++this.serial}`;
+        const entry: SyncLog = {id, scope, type, path, vault, version, category, behavior,
+            ...this.roundInfo(frame.context),
+            timestamp: Date.now(), status: failed ? "error" : "success",
+            action: /^(Note|Setting|File|Folder)?Sync(End)?$/.test(action) ? `${action}_${syncType}` : action,
+            errorCode: failed ? code : undefined, message: failed ? formatErrorCodeMessage(code) : undefined};
+        if (modify && type === "send") {
+            entry.status = "pending";
+            entry.outcome = "waiting";
+            entry.operationId = id;
+        } else if (modify) {
+            // Legacy named rejections contain the path but no contentHash. Only one
+            // still-live sent attempt can supply that missing evidence. Never infer a
+            // successful ACK this way, or pick the newest of several competing writes.
+            if (failed && path && !hash && code !== 456) {
+                let only: SyncLog | undefined;
+                for (const candidate of this.logs.values()) {
+                    if (candidate.path !== path || candidate.category !== category || candidate.type !== "send"
+                        || candidate.operationId !== candidate.id || candidate.status !== "pending") continue;
+                    if (only) { only = undefined; break; }
+                    only = candidate;
+                }
+                entry.version = only?.version;
+            }
+            const matches = this.pending.get(this.evidence(entry) ?? "");
+            const start = matches?.size === 1 && (failed || payload.lastTime !== 0) ? this.logs.get(Array.from(matches)[0]) : undefined;
+            if (start) {
+                entry.operationId = start.id;
+                entry.round = start.round;
+                entry.source = start.source;
+                entry.outcome = failed ? "failed" : "confirmed";
+                this.addOrUpdateLog({...start, status: failed ? "cancelled" : "success",
+                    outcome: failed ? "cancelled" : "confirmed"}, {skipPersist:true});
+            } else if (!failed) {
+                // Unmatched ACK: diagnostic receipt only, not evidence that the newest edit was saved.
+                entry.outcome = "skipped";
+            }
+        }
+        this.addOrUpdateLog(entry, {skipPersist: !failed && HIGH_FREQUENCY_RECEIVE_ACTIONS.has(action)});
+    }
 
     public async clearLogs() {
-        this.logs.clear();
-        this.failedCount = 0;
-        this.unreadFailedCount = 0;
-        this.notifyFailedCountListeners();
-        this.notify();
+        this.currentScope();
+        this.resetBuffer();
 
         // 同时清空日志文件
         if (this.plugin && this.logFilePath) {
@@ -493,6 +611,7 @@ export class SyncLogManager {
     }
 
     public getLogs(): SyncLog[] {
+        this.currentScope();
         // Map 按插入序（旧→新）迭代，反转后得到与原数组实现一致的“最新在前”顺序
         return Array.from(this.logs.values()).reverse();
     }
@@ -504,7 +623,11 @@ export class SyncLogManager {
     }
 
     private doNotify() {
-        this.listeners.forEach(listener => listener(this.getLogs()));
+        if (!this.listeners.size) return;
+        const snapshot = this.getLogs();
+        this.listeners.forEach(listener => {
+            try { listener(snapshot); } catch (error) { dumpError("Sync log listener failed", error); }
+        });
     }
 
     /**
@@ -536,7 +659,7 @@ export class SyncLogManager {
     }
 
     private async persistToFile(log: SyncLog) {
-        if (!this.plugin || !this.logFilePath) return;
+        if (!this.plugin || !this.logFilePath || !this.isCurrent(log)) return;
 
         try {
             const timeStr = safeMoment(log.timestamp).format("YYYY-MM-DD HH:mm:ss");
@@ -556,7 +679,8 @@ export class SyncLogManager {
                     if (stats.note) parts.push(`Note(up:${stats.note.upload},recv:${stats.note.modify},del:${stats.note.delete})`);
                     if (stats.file) parts.push(`Attachment(up:${stats.file.upload},recv:${stats.file.modify},del:${stats.file.delete})`);
                     if (stats.config) parts.push(`Config(up:${stats.config.upload},recv:${stats.config.modify},del:${stats.config.delete})`);
-                    msgStr = ` [Msg: Sync completed (${stats.syncType === 'full' ? 'Full' : 'Incremental'}): ${parts.join(', ')}]`;
+                    if (stats.folder) parts.push(`Folder(up:${stats.folder.upload},recv:${stats.folder.modify},del:${stats.folder.delete})`);
+                    msgStr = ` [Msg: Sync ${stats.outcome || log.status}, planned (${stats.syncType === 'full' ? 'Full' : 'Incremental'}): ${parts.join(', ')}]`;
                 } catch {
                     // 解析失败时使用默认逻辑
                     // Fall back to default logic if parsing fails
