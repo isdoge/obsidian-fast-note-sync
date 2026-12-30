@@ -4,7 +4,7 @@ import { firstKeepWithoutBaseline } from "./remote_delete_guard";
 import { TFile, TAbstractFile, normalizePath } from "obsidian";
 
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, checkAndNotifyCaseConflict, getPluginDir, showSyncNotice, normalizeServerTimestamp } from "../utils/helpers";
+import { generateUUID, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, checkAndNotifyCaseConflict, getPluginDir, showSyncNotice, normalizeServerTimestamp } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
@@ -343,7 +343,7 @@ async function probeRemoteNoteState(plugin: FastSync, path: string): Promise<{ p
 /**
  * 笔记修改事件处理
  */
-export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, options?: { isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord }) {
+export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, options?: { isConflictResolved?: boolean; baseRevision?: string; baseline?: BaselineDeleteRecord; onSent?: () => void; canSend?: () => boolean }) {
   if (!options?.isConflictResolved && plugin.fileHashManager?.awaitingRepair?.(file.path)) return
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return
   // 网络流量策略：移动网络下暂停全部同步时，实时笔记上传也暂停（冲突解决等明确操作除外）
@@ -402,6 +402,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
 
       // #205：空白 + 从未同步 + 非冲突 → 不上传，先探测服务端是否已有该笔记
       // #205: empty + never synced + not conflicted -> hold the upload, probe the server first
+      if (options?.canSend && !options.canSend()) return
       if (probeEmptyNoteInsteadOfUpload(plugin, file.path, content, baseHash)) return
 
       const data = {
@@ -422,6 +423,28 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
             : buildBaselineFields(plugin, "note", file.path, contentHash)),
         ...(options?.baseRevision ? { baseRevision: options.baseRevision } : {}),
         ...(options?.isConflictResolved ? { isConflictResolved: true } : {}),
+      }
+      if (options?.canSend) {
+        const limiter = plugin.concurrencyLimiter
+        const abort = () => !options.canSend?.() || file.path !== data.path || isPathExcluded(data.path, plugin)
+          || plugin.fileHashManager?.awaitingRepair?.(data.path) === true
+        const slot = await limiter.waitForSlotWithLease(data.path)
+        if (!slot.granted) return
+        let sent = false
+        try {
+          if (abort()) return
+          await plugin.websocket.SendMessage("NoteModify", data, abort, () => {
+            sent = true
+            options.onSent?.()
+            if (contentHash !== baseHash) {
+              plugin.pendingNoteModifies.set(data.path, data.contentHash)
+              plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
+            }
+          })
+        } finally {
+          if (!sent) limiter.releaseSlotIfOwned(slot.lease)
+        }
+        return
       }
       // 将 hash 暂存到 pending map，等待服务端 NoteModifyAck 后再写入 hashManager
       // Temporarily store hash in pending map, update hashManager only after server NoteModifyAck
@@ -664,6 +687,9 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
   const ctime = normalizeServerTimestamp(data.ctime)
   dump(`Receive note modify:`, data.path, data.contentHash, mtime, data.pathHash)
 
+  const logger = SyncLogManager.getInstance()
+  const logScope = logger.currentScope?.()
+  let wrote = false
   const normalizedPath = normalizePath(data.path)
   // #205：NoteSyncModify 可能是空白笔记探测的结论（服务端已有该笔记），清除在途探测标记
   // #205: this NoteSyncModify may be the verdict of an empty-note probe (server has the note);
@@ -778,6 +804,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
           // trusted-baseline behaviour keeps writing as before
           if (!contentsMatch || trustedBaseHash !== null) {
             await plugin.app.vault.modify(file, data.content, { ...(ctime > 0 && { ctime }), ...(mtime > 0 && { mtime }) })
+            wrote = true
           }
         } else {
           const folder = normalizedPath.split("/").slice(0, -1).join("/")
@@ -794,6 +821,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
             }
           }
           await plugin.app.vault.create(normalizedPath, data.content, { ...(ctime > 0 && { ctime }), ...(mtime > 0 && { mtime }) })
+          wrote = true
         }
         advanceLiveSyncTime(plugin, "lastNoteSyncTime", data.lastTime)
 
@@ -815,6 +843,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
         // 服务端推送新内容说明该路径已被创建/更新，清理可能残留 de deleteAck pending
         // Server push means path was created/updated; clear any stale deleteAck pending
         plugin.pendingNoteDeleteAcks.delete(data.path)
+        if (wrote) logger.recordWrite?.("NoteSyncModify", data, logScope, "saved")
       } finally {
         window.setTimeout(() => {
           plugin.removeIgnoredFile(normalizedPath)
@@ -828,7 +857,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     dumpError(`[FastSync] Failed to receiveNoteSyncModify: ${normalizedPath}`, e);
     if (!checkAndNotifyCaseConflict(e, data.path, plugin, 'NoteModify')) {
       const message = e instanceof Error ? e.message : String(e);
-      SyncLogManager.getInstance().addLog('receive', 'NoteModify', message, 'error', data.path);
+      logger.recordWrite?.("NoteModify", data, logScope, "failed");
       let notifiedPaths = notifiedNoteFailures.get(plugin);
       if (!notifiedPaths) {
         notifiedPaths = new Set();
@@ -1315,19 +1344,124 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
   }
 }
 
+// Manual conflict resolution is not a scan round. The existing NoteModify
+// context is echoed by both JSON and protobuf ACKs. Never match by path alone:
+// a retransmission, timeout or same-path second attempt can reuse even a hash.
+interface NoteResolution {
+  context: string;
+  hash: string;
+  revision: string;
+  adoptedRemote: boolean;
+  current: () => boolean;
+  sent: boolean;
+  received: boolean;
+  finish: (ok: boolean, rejection?: number) => void;
+}
+const resolutions = new WeakMap<FastSync, Map<string, NoteResolution>>();
+const RESOLUTION_PREFIX = "note-merge:";
+
+export function isNoteResolutionContext(context?: string): boolean {
+  return typeof context === "string" && context.startsWith(RESOLUTION_PREFIX);
+}
+
+export function hasNoteResolution(plugin: FastSync, path: string): boolean {
+  return !!resolutions.get(plugin)?.has(path);
+}
+
+export function cancelNoteResolution(plugin: FastSync, path?: string, rejection?: number): void {
+  const active = resolutions.get(plugin);
+  if (path) active?.get(path)?.finish(false, rejection);
+  else active?.forEach(submit => submit.finish(false));
+}
+
+/** An expired or unrelated context must not consume a new attempt's record,
+ * slot, or page. Ordinary ACKs outside this path keep their existing flow. */
+export function matchingNoteResolution(plugin: FastSync, path?: string, context?: string): boolean | undefined {
+  const active = path ? resolutions.get(plugin)?.get(path) : undefined;
+  if (active && path) {
+    if (context && context === plugin.syncState.activeSyncContext && plugin.syncState.pendingNotePushPageIndex?.has(path)) return undefined;
+    return active.sent && !active.received && context === active.context;
+  }
+  if (isNoteResolutionContext(context)) return false;
+  return undefined;
+}
+
+export function watchNoteResolution(plugin: FastSync, path: string, hash: string, revision: string,
+  adoptedRemote: boolean, current: () => boolean) {
+  const active = resolutions.get(plugin) ?? new Map<string, NoteResolution>();
+  if (active.has(path)) throw Error("Resolution already pending");
+  resolutions.set(plugin, active);
+  const manager = plugin.fileHashManager;
+  const epoch = plugin.connectionTargetEpoch;
+  let settle: (ok: boolean) => void;
+  const result = new Promise<boolean>(resolve => { settle = resolve; });
+  let finishLog: ReturnType<SyncLogManager["beginNoteMerge"]> | undefined;
+  const item: NoteResolution = {
+    context: RESOLUTION_PREFIX + generateUUID(), hash, revision, adoptedRemote,
+    current: () => active.get(path) === item && plugin.fileHashManager === manager && current(),
+    sent: false, received: false,
+    finish(ok, rejection) {
+      if (active.get(path) !== item) return;
+      active.delete(path);
+      window.clearTimeout(timer);
+      if (!ok && item.sent && !item.received && plugin.connectionTargetEpoch === epoch) manager.clearResolvedSubmit(path);
+      settle(ok);
+      finishLog?.(ok, rejection);
+    },
+  };
+  active.set(path, item);
+  const timer = window.setTimeout(() => item.finish(false), 30_000);
+  return {
+    context: item.context, result, current: item.current,
+    cancel: () => item.finish(false),
+    sent: () => {
+      if (!item.current()) return item.finish(false);
+      item.sent = true;
+      manager.recordResolvedSubmit(path, hash, revision);
+      finishLog = SyncLogManager.getInstance().beginNoteMerge(path, hash);
+    },
+  };
+}
+
 // 收到 NoteModifyAck，将 pending hash 转移到正式 hashManager 并更新 lastNoteSyncTime
 // Receive NoteModifyAck, move pending hash to formal hashManager and update lastNoteSyncTime
-export const receiveNoteModifyAck = async function (data: { lastTime?: number; path?: string; contentHash?: string; revision?: string }, plugin: FastSync, outsideRound = false) {
+export const receiveNoteModifyAck = async function (data: { lastTime?: number; path?: string; contentHash?: string; revision?: string; context?: string }, plugin: FastSync, outsideRound = false) {
+  const epoch = plugin.connectionTargetEpoch;
+  const sameTarget = () => !plugin.connectionTargetBlocked && !plugin.unloaded && plugin.connectionTargetEpoch === epoch;
+  if (!sameTarget()) return;
+  const matching = matchingNoteResolution(plugin, data.path, data.context);
+  if (matching === false) return;
+  const merge = matching && data.path ? resolutions.get(plugin)?.get(data.path) : undefined;
+  if (merge && !merge.current()) return merge.finish(false);
   // 服务端确认笔记写入成功，将 pending hash 转移到正式 hashManager
   // Server confirmed note write success, move pending hash to formal hashManager
   if (data.path) {
     const file = plugin.app.vault.getFileByPath(normalizePath(data.path))
     const pendingHash = plugin.pendingNoteModifies.get(data.path)
     const ackHash = typeof data.contentHash === "string" && data.contentHash !== "" ? data.contentHash : undefined
+    if (!merge && pendingHash !== undefined && ackHash !== undefined && pendingHash !== ackHash) {
+      dump(`[Baseline] Ignore stale NoteModifyAck (${ackHash}) while newer edit (${pendingHash}) is pending: ${data.path}`)
+      return
+    }
     // 冲突解决提交的登记：回执带版本号时用回执（更准），缺失时（服务端判定内容未变）才用登记值
     // The recorded conflict-resolution submit: used only when the ack lacks a revision
     // (server judged the content unchanged); an ack that carries one is always preferred
-    const resolvedSubmit = plugin.fileHashManager?.takeResolvedSubmit?.(data.path) ?? null
+    const resolvedSubmit = !merge && hasNoteResolution(plugin, data.path) ? null : plugin.fileHashManager?.takeResolvedSubmit?.(data.path) ?? null
+    if (merge) {
+      merge.received = true;
+      // A path-only ACK can also mean a stale tombstone revival was rejected.
+      // Only accept the positive-time no-change case for exact remote adoption.
+      const unchanged = (data.contentHash === undefined || data.contentHash === "") &&
+        (data.revision === undefined || data.revision === "") && merge.adoptedRemote && !!merge.revision &&
+        typeof data.lastTime === "number" && Number.isSafeInteger(data.lastTime) && data.lastTime > 0;
+      const explicit = ackHash === merge.hash && typeof data.revision === "string" && !!data.revision.trim() &&
+        (merge.adoptedRemote || data.revision !== merge.revision);
+      if (!merge.current() || (!unchanged && !explicit) || !plugin.fileHashManager?.setConfirmedBaseline || !plugin.isSyncBaselineModeEnabled?.() ||
+          (merge.revision && (resolvedSubmit?.hash !== merge.hash || resolvedSubmit.revision !== merge.revision))) {
+        merge.finish(false);
+        return;
+      }
+    }
     if (!ackHash && resolvedSubmit && plugin.isSyncBaselineModeEnabled?.() === true && plugin.fileHashManager.setConfirmedBaseline) {
       // 内容与远端相同，服务端未写入：远端仍是提交时核对过的那个版本。仅当本地内容仍是提交的
       // 那份时才刷新，上传途中若有新编辑则不刷新，由后续上传按常规回执确认。
@@ -1337,6 +1471,10 @@ export const receiveNoteModifyAck = async function (data: { lastTime?: number; p
       let diskHash: string | null = null
       if (file) {
         try { diskHash = await hashContentAsync(await plugin.app.vault.read(file)) } catch { diskHash = null }
+      }
+      if (!sameTarget() || (merge && (!merge.current() || diskHash !== merge.hash))) {
+        merge?.finish(false);
+        return;
       }
       if (diskHash === resolvedSubmit.hash) {
         plugin.fileHashManager.setConfirmedBaseline(data.path, resolvedSubmit.hash, resolvedSubmit.revision,
@@ -1353,6 +1491,10 @@ export const receiveNoteModifyAck = async function (data: { lastTime?: number; p
       if (file) {
         try { diskHash = await hashContentAsync(await plugin.app.vault.read(file)) } catch { diskHash = null }
       }
+      if (!sameTarget() || (merge && (!merge.current() || diskHash !== merge.hash))) {
+        merge?.finish(false);
+        return;
+      }
       plugin.fileHashManager.setConfirmedBaseline(data.path, ackHash,
         typeof data.revision === "string" ? data.revision : "",
         file?.stat.mtime || 0, file?.stat.size || 0, diskHash === ackHash)
@@ -1368,6 +1510,7 @@ export const receiveNoteModifyAck = async function (data: { lastTime?: number; p
         plugin.pendingNoteModifies.set(data.path, diskHash)
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
         window.setTimeout(() => {
+          if (!sameTarget()) return;
           const current = plugin.app.vault.getFileByPath(normalizePath(data.path as string))
           if (current) void noteModify(current, plugin, true)
         }, 0)
@@ -1379,6 +1522,12 @@ export const receiveNoteModifyAck = async function (data: { lastTime?: number; p
     } else {
       dump(`NoteModifyAck received for non-pending path: ${data.path}`)
     }
+  }
+  if (merge) {
+    // The submitting view owns the lease and performs the final disk/metadata
+    // check before removing the freeze. It can never complete a scan page.
+    merge.finish(sameTarget() && merge.current());
+    return;
   }
   if (!outsideRound) advanceLiveSyncTime(plugin, "lastNoteSyncTime", data.lastTime)
   if (data.path) {

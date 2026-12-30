@@ -14,7 +14,8 @@ const helpers = { dump: (...a) => logs.push(['dump', ...a]), dumpError: noop,
   hashContent: x => x, addRandomParam: x => x, showSyncNotice: noop,
   safeStringify: v => JSON.stringify(v) ?? String(v), getPluginDir: () => '' };
 const logs = [];
-const logMgr = { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop, logReceivedMessage: noop, logSentMessage: noop }) };
+const acceptedFrames = [];
+const logMgr = { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop, logReceivedMessage: action => acceptedFrames.push(action), logSentMessage: noop }) };
 function load(file, extra = {}) {
   const module = { exports: {} };
   const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
@@ -73,9 +74,11 @@ const flushTimers = async () => { while (timers.length) { const t = timers.shift
   const m = makeManager('round-1');
   m.handleStructuredMessage('NoteSyncModify', { code: 200, vault: 'test', data: { path: 'a.md', content: 'x' } });
   m.handleStructuredMessage('FolderSyncModify', { code: 200, vault: 'test', context: 'device-B-round', data: { path: 'dir' } });
+  assert.equal(acceptedFrames.length, 0, 'defer is not receipt');
   assert.equal(received.length, 0, 'during active round: deferred messages are not processed immediately');
   m.plugin.syncState.activeSyncContext = null;   // 轮次结束
   await flushTimers();
+  assert.deepEqual(acceptedFrames, ['NoteSyncModify', 'FolderSyncModify']);
   assert.equal(received.length, 2, 'after round ends: both deferred messages are replayed once');
   assert.equal(received[0][0], 'NoteSyncModify', 'replay preserves arrival order (1)');
   assert.equal(received[1][0], 'FolderSyncModify', 'replay preserves arrival order (2)');
@@ -89,6 +92,7 @@ const flushTimers = async () => { while (timers.length) { const t = timers.shift
   m.handleStructuredMessage('NoteSyncModify', { code: 200, vault: 'test', context: 'round-1', data: { path: 'a.md' } });
   m.plugin.syncState.activeSyncContext = null;
   await flushTimers();
+  assert.equal(acceptedFrames.length, 2, 'no row for retired context');
   assert.equal(received.length, 0, 'retired context of this client is discarded, never replayed');
   assert.ok(logs.some(l => l[1] && String(l[1]).includes('Discard message NoteSyncModify')), 'discard still logged as before');
 }

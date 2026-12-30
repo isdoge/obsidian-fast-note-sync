@@ -2,6 +2,7 @@ import { Root, createRoot } from "react-dom/client";
 import { Modal, App, setIcon } from "obsidian";
 
 import { HistoryView } from "./history-view";
+import { historyTarget } from "./history-data";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 
@@ -25,7 +26,7 @@ export class NoteHistoryModal extends Modal {
 
         this.root = createRoot(contentEl);
         this.root.render(
-            <HistoryView plugin={this.plugin} filePath={this.filePath} mode="note" />
+            <HistoryView plugin={this.plugin} filePath={this.filePath} mode="note" openedFor={historyTarget(this.plugin, "note", this.filePath)} />
         );
     }
 
@@ -56,7 +57,7 @@ export class SettingHistoryModal extends Modal {
 
         this.root = createRoot(contentEl);
         this.root.render(
-            <HistoryView plugin={this.plugin} filePath={this.filePath} mode="setting" />
+            <HistoryView plugin={this.plugin} filePath={this.filePath} mode="setting" openedFor={historyTarget(this.plugin, "setting", this.filePath)} />
         );
     }
 

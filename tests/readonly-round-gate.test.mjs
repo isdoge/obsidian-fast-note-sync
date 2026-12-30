@@ -144,6 +144,8 @@ const scenarios = [
   for (const s of scenarios) {
     const configOps = load("src/lib/sync/operator_config.ts", proxied({
       hashContent: (x) => `p:${x}`, hashFileAsync: async () => "config-hash",
+      // operator_config hashes the in-memory buffer directly; mirror the real helper's contract.
+      hashArrayBuffer: async () => "config-hash",
       configIsPathExcluded: () => false, isPathInConfigSyncDirs: () => true,
       getSafeCtime: (stat) => stat.ctime, isLargeBinarySyncRisk: () => false,
       normalizeServerTimestamp: (v) => v,

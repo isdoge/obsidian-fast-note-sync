@@ -29,7 +29,7 @@ function loadModule(relPath, requireStub, extraGlobals = {}) {
     if (id === "../../i18n/lang") return { $: key => key };
     if (id === "../utils/helpers") return { showSyncNotice: noop };
     if (id === "./sync_log_manager") return {
-      SyncLogManager: { getInstance: () => ({ getFailedCount: () => 7 }) },
+      SyncLogManager: { getInstance: () => ({ getFailedCount: () => 7, getUnresolvedCount: () => 2, getUnreadFailedCount: () => 3 }) },
     };
     throw new Error(`Unexpected sync_health dependency: ${id}`);
   });
@@ -60,6 +60,8 @@ function loadModule(relPath, requireStub, extraGlobals = {}) {
   assert.equal(snapshot.retryCount, 2);
   assert.equal(snapshot.conflictCount, 1);
   assert.equal(snapshot.failedCount, 7, "uses the manager's retained failed-record counter");
+  assert.equal(snapshot.unresolvedCount, 2);
+  assert.equal(snapshot.unreadCount, 3);
   assert.equal(snapshot.connected, true);
   assert.equal(snapshot.autoSync, true);
   assert.equal(snapshot.cacheReady, true);
@@ -80,7 +82,7 @@ function loadModule(relPath, requireStub, extraGlobals = {}) {
     if (id === "../../i18n/lang") return { $: key => key };
     if (id === "../utils/helpers") return { showSyncNotice: msg => notices.push(msg) };
     if (id === "./sync_log_manager") return {
-      SyncLogManager: { getInstance: () => ({ getFailedCount: () => 0 }) },
+      SyncLogManager: { getInstance: () => ({ getFailedCount: () => 0, getUnresolvedCount: () => 0, getUnreadFailedCount: () => 0 }) },
     };
     throw new Error(`Unexpected sync_health dependency: ${id}`);
   });

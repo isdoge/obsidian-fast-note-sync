@@ -28,10 +28,13 @@ function restoreClientName(plugin: FastSync, previous: unknown): void {
  * 本函数不会调用任何同步入口。
  */
 export async function applySetupPlan(plugin: FastSync, plan: SetupApplyPlan): Promise<SetupApplyResult> {
-    if (plan.requiresSettingsFlow) {
+    if (plan.requiresSettingsFlow || plugin.connectionTargetBlocked || plugin.changingConnection || plugin.unloaded) {
         throw new Error("setup_use_settings_flow");
     }
 
+    if ((plan.unchanged || plan.sameConnection) &&
+        (plan.api !== plugin.settings.api.trim().replace(/\/+$/, "") || plan.apiToken !== plugin.settings.apiToken.trim() ||
+        plan.vault !== plugin.settings.vault.trim())) throw new Error("setup_stale");
     if (plan.unchanged) {
         return {
             connectionSaved: false,
@@ -59,49 +62,12 @@ export async function applySetupPlan(plugin: FastSync, plan: SetupApplyPlan): Pr
         };
     }
 
-    const previousSettings = {
-        api: plugin.settings.api,
-        apiToken: plugin.settings.apiToken,
-        vault: plugin.settings.vault,
-        manualSyncEnabled: plugin.settings.manualSyncEnabled,
-    };
-    const previousWsSettingChange = plugin.wsSettingChange;
-    const previousClientName = plan.clientNameChanged
-        ? plugin.localStorageManager.getMetadata("clientName")
-        : undefined;
-
-    if (plan.clientNameChanged) {
-        plugin.localStorageManager.setMetadata("clientName", plan.clientName);
-        if (plugin.localStorageManager.getMetadata("clientName") !== plan.clientName) {
-            restoreClientName(plugin, previousClientName);
-            throw new Error("setup_client_name_failed");
-        }
-    }
-
-    plugin.settings.api = plan.api;
-    plugin.settings.apiToken = plan.apiToken;
-    plugin.settings.vault = plan.vault;
-    // 首次配置强制手动同步模式，防止保存后自动开始首次同步。
-    // Force manual sync mode on first setup so nothing auto-transfers.
-    plugin.settings.manualSyncEnabled = plan.manualSyncEnabled;
-    plugin.wsSettingChange = true;
-
-    try {
-        await plugin.saveSettings();
-    } catch (error) {
-        // 保存失败时恢复内存，避免未落盘的新目标/令牌留在运行中的插件里。
-        // Restore in-memory settings on save failure so nothing unsaved remains live.
-        plugin.settings.api = previousSettings.api;
-        plugin.settings.apiToken = previousSettings.apiToken;
-        plugin.settings.vault = previousSettings.vault;
-        plugin.settings.manualSyncEnabled = previousSettings.manualSyncEnabled;
-        plugin.wsSettingChange = previousWsSettingChange;
-        if (plan.clientNameChanged) restoreClientName(plugin, previousClientName);
-        throw error;
-    }
-
-    plugin.reloadServices(true, "api");
-    plugin.settingTab?.refresh?.();
+    // The first-run transaction also verifies client metadata and manual mode before
+    // reconnecting. Do not expose an unsaved endpoint, even briefly, to other services.
+    await plugin.applyConnectionTarget(plan, undefined, {
+        clientName: plan.clientNameChanged ? plan.clientName : undefined,
+    });
+    plugin.settingTab?.refreshConnection?.();
 
     return {
         connectionSaved: true,

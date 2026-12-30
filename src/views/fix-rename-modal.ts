@@ -1,4 +1,4 @@
-import { Modal, TFile, normalizePath, setIcon } from "obsidian";
+import { Modal, type TFile, normalizePath, setIcon } from "obsidian";
 
 import { $ } from "../i18n/lang";
 import {
@@ -9,43 +9,41 @@ import {
   sanitizePortableFileName,
   showSyncNotice,
 } from "../lib/utils/helpers";
-import { SyncLogManager } from "../lib/sync/sync_log_manager";
+import { blockAliasedRemoteMutation } from "../lib/sync/remote_path_guard";
 import type FastSync from "../main";
 
-type RenameCategory = "note" | "attachment";
 export type RenameMode = "fix" | "rename";
 
-/**
- * 重命名弹窗：支持「修正并重命名」（清理跨平台非法字符）与普通「重命名」，
- * 本地存在文件时走 Obsidian fileManager.renameFile，仅远端存在时调用远端重命名 API。
- * Rename modal supporting "Fix & rename" (strips portable-forbidden characters) and a
- * plain "Rename" mode. Local files go through Obsidian fileManager.renameFile; remote-only
- * files use the remote rename API.
- */
+// A log is not a remote write authorization. Always bind to the exact local file selected.
 export class FixRenameModal extends Modal {
+  private readonly filePath: string;
+  private closed = false;
   private submitting = false;
   private focusTimer: number | null = null;
   private focusWin: Window | null = null;
 
   constructor(
     private plugin: FastSync,
-    private filePath: string,
-    private category: RenameCategory,
-    private mode: RenameMode = "fix"
+    private file: TFile,
+    private mode: RenameMode,
+    private current: () => boolean,
+    private canRename: (destination?: string) => boolean,
   ) {
     super(plugin.app);
+    this.filePath = file.path;
   }
 
   onOpen() {
     const { contentEl, titleEl } = this;
+    if (!this.canRename()) { this.close(); return; }
     const isFixMode = this.mode === "fix";
     titleEl.setText($(isFixMode ? "ui.log.rename_modal_title" : "ui.log.rename_modal_title_normal"));
     this.modalEl.addClass("fns-fix-rename-modal");
 
     const baseName = getPathBaseName(this.filePath) || this.filePath;
-    const cleanedName = isFixMode
-      ? (sanitizePortableFileName(baseName) || $("ui.log.rename_fallback_name"))
-      : baseName;
+    const suggested = sanitizePortableFileName(baseName);
+    const cleanedName = !isFixMode ? baseName : !suggested || suggested.startsWith(".")
+      ? $("ui.log.rename_fallback_name") + suggested : suggested;
     const stripped = isFixMode && cleanedName !== baseName;
 
     const pathEl = contentEl.createDiv({ cls: "fns-fix-rename-path" });
@@ -107,9 +105,13 @@ export class FixRenameModal extends Modal {
     });
 
     const submit = async () => {
-      if (this.submitting) return;
-      const name = input.value.trim();
-      if (!name) {
+      if (this.closed || this.submitting) return;
+      if (!this.canRename()) {
+        setError($("ui.log.more_unavailable"));
+        return;
+      }
+      const name = input.value;
+      if (!name.trim()) {
         setError($("ui.log.rename_error_empty"));
         input.focus();
         return;
@@ -132,40 +134,58 @@ export class FixRenameModal extends Modal {
         input.focus();
         return;
       }
-      const localFile = this.app.vault.getFileByPath(this.filePath);
-      const existing = this.app.vault.getAbstractFileByPath(newPath);
-      if (existing && existing !== localFile) {
+      // watchRename handles an extension change as delete + create. Never do that from the log.
+      const extension = (value: string) => value.match(/\.([^.]+)$/)?.[1] ?? "";
+      if (name.startsWith(".") || getParentDirPath(newPath) !== folder || extension(baseName) !== extension(name)) {
+        setError($("ui.log.more_extension"));
+        input.focus();
+        return;
+      }
+      // Both watchRename branches compare against the full old path (e.g. Project.v2/README).
+      if (extension(this.filePath) !== extension(getPathBaseName(newPath))) {
+        setError($("ui.log.more_unsafe_rename"));
+        return;
+      }
+      if (!this.canRename(newPath)) {
+        setError($("ui.log.more_unavailable"));
+        return;
+      }
+      const { vault } = this.app;
+      if (vault.getAbstractFileByPath(newPath)) {
         setError($("ui.log.rename_error_exists"));
         input.focus();
         return;
       }
 
       this.submitting = true;
+      input.disabled = true;
       cancelBtn.disabled = true;
       confirmBtn.disabled = true;
       setError("");
       try {
-        if (localFile instanceof TFile) {
-          await this.app.fileManager.renameFile(localFile, newPath);
-        } else {
-          const errorMessage = await this.plugin.api.renameRemote(this.category, this.filePath, newPath);
-          if (errorMessage) {
-            const message = $("ui.log.rename_failed", { message: errorMessage });
-            setError(message);
-            showSyncNotice(message);
-            return;
-          }
+        const [source, occupied] = await Promise.all([
+          vault.adapter.stat(this.filePath), vault.adapter.exists(newPath),
+        ]);
+        if (this.closed) return;
+        if (source?.type !== "file" || source.size !== this.file.stat.size || source.mtime !== this.file.stat.mtime
+            || !this.canRename(newPath)
+            || blockAliasedRemoteMutation(this.plugin, this.file, this.filePath, "LogRename")) {
+          setError($("ui.log.more_unavailable"));
+          return;
         }
-        SyncLogManager.getInstance().replaceLogPath(this.filePath, newPath);
+        if (occupied || vault.getAbstractFileByPath(newPath)) {
+          setError($("ui.log.rename_error_exists"));
+          return;
+        }
+        await this.app.fileManager.renameFile(this.file, newPath);
+        if (this.closed || !this.current()) return;
         showSyncNotice($("ui.log.rename_success"));
         this.close();
-      } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        const message = $("ui.log.rename_failed", { message: reason });
-        setError(message);
-        showSyncNotice(message);
+      } catch {
+        if (!this.closed) setError($(this.current() ? "ui.log.more_rename_failed" : "ui.log.status.stale"));
       } finally {
         this.submitting = false;
+        input.disabled = false;
         cancelBtn.disabled = false;
         confirmBtn.disabled = false;
       }
@@ -196,6 +216,7 @@ export class FixRenameModal extends Modal {
   }
 
   onClose() {
+    this.closed = true;
     if (this.focusTimer !== null) {
       const win = this.focusWin ?? this.contentEl.win;
       win.clearTimeout(this.focusTimer);

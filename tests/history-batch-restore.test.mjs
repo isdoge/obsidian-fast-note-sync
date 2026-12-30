@@ -192,10 +192,13 @@ assert.equal(formatDateTimeLocalValue(new Date(2026, 0, 2, 3, 4)), "2026-01-02T0
 
 // Restored preview content = equal + inserted segments (what the server writes back).
 assert.equal(historyRestoredContent({
-  content: "abc",
+  content: "abX",
   diffs: [{ Type: 0, Text: "ab" }, { Type: -1, Text: "X" }, { Type: 1, Text: "cd" }],
 }), "abcd");
 assert.equal(historyRestoredContent({ content: "same", diffs: [] }), "same");
+assert.equal(historyRestoredContent({ content: "abc", diffs: [{ Type: -1, Text: "abc" }] }), "");
+assert.throws(() => historyRestoredContent({ content: "abc", diffs: [{ Type: -1, Text: "a" }] }));
+assert.throws(() => historyRestoredContent({ content: "", diffs: [{ Type: 5, Text: "" }] }));
 
 const defaultRevision = (notePath, seq = 1) => `rev:${notePath}:${seq}`;
 
@@ -424,6 +427,21 @@ const historyFixture = {
 };
 const CUTOFF_TEXT = "2026-01-04T12:00";
 const CUTOFF_MS = parseDateTimeLocalValue(CUTOFF_TEXT);
+
+// A missing field cannot pass as a verified empty version, even after preview.
+{
+  const {plugin, backups, remoteStates} = makePlugin({files: {"a.md": "abc"}});
+  const empty = {...historyFixture["a.md"][1], path: "a.md", content: "", diffs: []};
+  const service = makeService(makeHistories({"a.md": [empty]}), {remoteStates});
+  const preview = await previewBatchRestore(plugin, service, ["a.md"], CUTOFF_MS);
+  assert.equal(preview.items[0].previewContent, "");
+  service.setOnDetail(() => ({...empty, content: undefined}));
+  const result = await executeBatchRestore(plugin, service, preview, ["a.md"]);
+  assert.equal(result.restored, 0);
+  const missing = await previewBatchRestore(plugin, service, ["a.md"], CUTOFF_MS);
+  assert.equal(missing.items[0].status, "unavailable");
+  assert.equal(backups.size + service.calls.write.length, 0);
+}
 
 {
   const { plugin, backups, disk, remoteStates } = makePlugin({

@@ -14,7 +14,7 @@ vm.runInNewContext(code, { module, exports: module.exports, console, Error,
   require: id => id === 'obsidian' ? { normalizePath: p => p }
     : id.includes('helpers') ? new Proxy({ isPathExcluded: () => false,
         showSyncNotice: (...args) => notices.push(args), checkAndNotifyCaseConflict: () => false }, { get: (t, k) => t[k] ?? noop })
-    : id.includes('sync_log_manager') ? { SyncLogManager: { getInstance: () => ({ addLog: (...args) => logs.push(args) }) } }
+    : id.includes('sync_log_manager') ? { SyncLogManager: { getInstance: () => ({ addLog: (...args) => logs.push(args), recordWrite: (...args) => logs.push(args) }) } }
     : id.includes('sync_state') ? { advanceLiveSyncTime: (plugin, field, lastTime) => { if (lastTime && lastTime > Number(plugin.localStorageManager.getMetadata(field))) plugin.localStorageManager.setMetadata(field, lastTime); } }
     : id.includes('i18n') ? { $: k => k } : {} });
 
@@ -42,6 +42,7 @@ for (const path of ['test:colon/note.md', 'notes/test:colon.md', 'notes/valid.md
     assert(notices[0][0].includes(path), 'notice identifies the original remote path');
     assert(notices[0][0].includes('colon'), 'notice includes the actual creation error');
     assert.equal(logs.length, 1);
+    assert.equal(logs[0][3], "failed");
   }
   assert.equal(creates, path.startsWith('test:') ? 0 : 1, 'paths are never silently rewritten');
   if (failed) {

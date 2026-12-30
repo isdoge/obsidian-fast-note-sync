@@ -22,12 +22,13 @@ let disk = { a: 1 };
 const saves = [];
 let release;
 const self = {
+  serializeSettings: FastSync.prototype.serializeSettings,
   settings: { a: 1 }, applyingExternalSettings: false, externalSettingsDirty: false,
   async loadSettings() {
     this.settings = { ...disk };
     if (!release) await new Promise(r => { release = r; });
   },
-  async saveSettings() { saves.push({ ...this.settings }); },
+  async persistSettings() { saves.push({ ...this.settings }); },
 };
 disk = { a: 2 };
 const first = onExternalSettingsChange.call(self);

@@ -1,142 +1,235 @@
-
 import * as React from "react";
-
-import { NoteHistoryItem, HttpApiService, NoteHistoryDetail as NoteHistoryDetailData } from "../../lib/api/http_api_service";
-import { HistoryCompare, readCurrentVersionContent, readHistoryVersionContent } from "./history-compare";
+import { HttpApiService } from "../../lib/api/http_api_service";
+import { HistoryCompare, readCurrentVersionContent } from "./history-compare";
+import { BinaryHistory, historyPage, historyTarget, historyVersion, InvalidHistory, sameHistoryFile,
+    type HistoryMode, type HistoryRow, type HistoryVersion } from "./history-data";
+import { HistoryRestoreFailure, prepareNoteRestore } from "./history-restore";
 import { HistoryDetail } from "./history-detail";
 import { LucideIcon } from "./lucide-icon";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
-import { showSyncNotice, dumpError } from "../../lib/utils/helpers";
+import { showSyncNotice } from "../../lib/utils/helpers";
 import { ConfirmModal } from "../confirm-modal";
-
 
 interface HistoryViewProps {
     plugin: FastSync;
     filePath: string;
-    mode?: "note" | "setting";
+    mode?: HistoryMode;
+    openedFor?: () => boolean;
 }
 
-export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, mode = "note" }) => {
-    const [historyList, setHistoryList] = React.useState<NoteHistoryItem[]>([]);
-    const [selectedHistory, setSelectedHistory] = React.useState<NoteHistoryDetailData | null>(null);
+const pageSize = 5;
+type Display = "diff" | "changes" | "before" | "after";
+const displayKeys = {
+    diff: "ui.history.diff", changes: "ui.history.diff_only", before: "ui.history.content_pre", after: "ui.history_detail.this_version",
+} as const;
+
+function historyError(error: unknown): string {
+    if (error instanceof HistoryRestoreFailure && error.reason === "unsupported") return $("ui.history_detail.blocked");
+    if (error instanceof HistoryRestoreFailure) return $(`ui.history.batch_reason.${error.reason}`);
+    if (error instanceof BinaryHistory) return $("ui.history_detail.binary");
+    if (error instanceof InvalidHistory) return $("ui.history_detail.invalid");
+    return $("ui.history.load_failed");
+}
+
+export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, mode = "note", openedFor }) => {
+    const [rows, setRows] = React.useState<HistoryRow[]>([]);
+    const [selected, setSelected] = React.useState<HistoryVersion | null>(null);
+    const [display, setDisplay] = React.useState<Display>("diff");
+    const [manualCopy, setManualCopy] = React.useState<string | null>(null);
     const [loading, setLoading] = React.useState(true);
-    const [error, setError] = React.useState<string | null>(null);
-    const [showOnlyDiff, setShowOnlyDiff] = React.useState(false);
-    const [showOriginal, setShowOriginal] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [status, setStatus] = React.useState("");
     const [page, setPage] = React.useState(1);
     const [totalRows, setTotalRows] = React.useState(0);
-    const [base, setBase] = React.useState<NoteHistoryItem | null>(null);
-    const [comparing, setComparing] = React.useState(false);
-    const pageSize = 5;
-    const service = React.useMemo(() => new HttpApiService(plugin), [plugin]);
+    const [base, setBase] = React.useState<HistoryRow | null>(null);
+    const [restoring, setRestoring] = React.useState(false);
+    const [expired, setExpired] = React.useState(false);
+    const totalPages = Math.ceil(totalRows / pageSize) || 1;
+    const session = React.useMemo(() => ({
+        active: false, sequence: 0, listing: false, locked: false, child: null as ConfirmModal | HistoryCompare | null,
+        matches: openedFor ?? historyTarget(plugin, mode, filePath), service: new HttpApiService(plugin),
+    }), [plugin, filePath, mode, openedFor]);
 
-    React.useEffect(() => {
+    const dispose = () => {
+        session.active = false;
+        session.sequence++;
+        session.child?.close();
+        session.child = null;
+    };
+    const current = () => {
+        if (!session.active) return false;
+        if (session.matches()) return true;
+        dispose();
+        setSelected(null);
+        setBase(null);
+        setRows([]);
+        setExpired(true);
+        return false;
+    };
+    // Listing, opening, comparing and confirming share one latest user intent. A
+    // cancelled operation must not even clear the next operation's loading state.
+    const begin = (listing = false) => {
+        if (!current() || session.locked || (!listing && session.listing)) return;
+        session.listing = listing;
+        const seq = ++session.sequence;
+        session.child?.close();
+        session.child = null;
+        setManualCopy(null);
+        setStatus("");
+        return () => session.sequence === seq && current();
+    };
+    const loadHistory = async (target: number) => {
+        const valid = begin(true);
+        if (!valid) return;
+        setPage(target);
+        setSelected(null);
+        setRows([]);
+        setLoading(true);
+        setError("");
+        try {
+            const data = mode === "setting"
+                ? await session.service.getSettingHistoryList(filePath, target, pageSize)
+                : await session.service.getNoteHistoryList(filePath, target, pageSize);
+            if (!valid()) return;
+            const result = historyPage(data, filePath, mode);
+            if (base && result.rows.length && !sameHistoryFile(base, result.rows[0])) setBase(null);
+            if (target > 1 && !result.rows.length && (target - 1) * pageSize >= result.total) {
+                void loadHistory(Math.max(1, Math.ceil(result.total / pageSize)));
+                return;
+            }
+            setRows(result.rows);
+            setTotalRows(result.total);
+        } catch (e) {
+            if (valid()) setError(historyError(e));
+        } finally {
+            if (valid()) { session.listing = false; setLoading(false); }
+        }
+    };
+    React.useLayoutEffect(() => {
+        session.active = true;
+        session.locked = false;
+        setExpired(false);
+        setRestoring(false);
+        setTotalRows(0);
         setBase(null);
         void loadHistory(1);
-    }, [filePath]);
+        // Target changes need not trigger a React render. Also retire an already
+        // displayed detail, comparison or confirmation when that happens.
+        const timer = window.setInterval(current, 400);
+        return () => { window.clearInterval(timer); dispose(); };
+    }, [session]);
 
-    React.useEffect(() => {
-    }, [error, loading, historyList]);
-
-    const loadHistory = async (targetPage = 1) => {
+    const handleView = async (row: HistoryRow) => {
+        const valid = begin();
+        if (!valid) return;
+        setSelected(null);
+        setStatus(`v${row.version} · ${$("ui.history.loading")}`);
         try {
-            setLoading(true);
-            setError(null);
-            const data = mode === "setting"
-                ? await service.getSettingHistoryList(filePath, targetPage, pageSize)
-                : await service.getNoteHistoryList(filePath, targetPage, pageSize);
-            setHistoryList(data?.list || []);
-            setTotalRows(data?.totalRows || 0);
-            setPage(targetPage);
+            const detail = await historyVersion(session.service, mode, row);
+            if (!valid()) return;
+            setSelected(detail);
+            setDisplay("diff");
+            setStatus("");
         } catch (e) {
-            dumpError("loadHistory error:", e);
-            const errorMessage = e instanceof Error ? e.message : $("ui.history.load_failed");
-            setError(errorMessage);
-        } finally {
-            setLoading(false);
+            if (valid()) setStatus(historyError(e));
         }
     };
-
-    const totalPages = Math.ceil(totalRows / pageSize) || 1;
-
-    const detailFor = (id: number) => mode === "setting"
-        ? service.getSettingHistoryDetail(id)
-        : service.getNoteHistoryDetail(id);
-
-    const handleView = async (id: number) => {
-        try {
-            const detail = await detailFor(id);
-            setSelectedHistory(detail);
-        } catch (e) {
-            dumpError(e);
+    const handleCompare = async (other?: HistoryRow) => {
+        const valid = begin();
+        if (!valid) return;
+        if (!base) {
+            setBase(other ?? null);
+            setStatus($("ui.history.choose"));
+            return;
         }
-    };
-
-    const handleCompare = async (other?: NoteHistoryItem) => {
-        if (!base || comparing) return;
-        setComparing(true);
+        const right = other ? `v${other.version}` : $("ui.history.current");
+        setStatus(`v${base.version} / ${right} · ${$("ui.history.loading")}`);
         try {
-            // 历史详情以差异形式保存，对比前需还原出该版本修改后的内容（与批量恢复预览一致）。
-            // History detail is stored as diffs; reconstruct each version's own content before comparing.
             const [first, second] = await Promise.all([
-                readHistoryVersionContent(() => detailFor(base.id)),
-                other
-                    ? readHistoryVersionContent(() => detailFor(other.id))
+                historyVersion(session.service, mode, base),
+                other ? historyVersion(session.service, mode, other).then(detail => detail.after)
                     : readCurrentVersionContent(plugin, filePath, mode),
             ]);
-            if (typeof first !== "string" || typeof second !== "string") {
-                throw new Error("history content unavailable");
-            }
-            new HistoryCompare(
-                plugin.app,
-                filePath,
-                `v${base.version}`,
-                other ? `v${other.version}` : $("ui.history.current"),
-                first,
-                second,
-            ).open();
+            if (!valid()) return;
+            if (typeof second !== "string") throw new InvalidHistory();
+            setStatus("");
+            session.child = new HistoryCompare(plugin.app, filePath, `v${base.version}`, right, first.after, second);
+            session.child.open();
         } catch (e) {
-            dumpError("compare history error:", e);
-            showSyncNotice($("ui.history.load_failed"), 4000);
-        } finally {
-            setComparing(false);
+            if (valid()) setStatus(historyError(e));
+        }
+    };
+    const copyVersion = async (detail: HistoryVersion, original = false) => {
+        const valid = begin();
+        if (!valid) return;
+        const body = original ? detail.before : detail.after;
+        try {
+            await navigator.clipboard.writeText(body);
+            if (valid()) setStatus(`${original ? $("ui.history.content_pre") : `v${detail.version}`} · ${$("ui.history.copied")}`);
+        } catch {
+            if (!valid()) return;
+            setStatus($("ui.history_detail.copy_failed"));
+            setManualCopy(body);
+        }
+    };
+    const handleRestore = async (row: HistoryRow) => {
+        if (mode !== "note") return;
+        const valid = begin();
+        if (!valid) return;
+        setSelected(null);
+        setStatus(`v${row.version} · ${$("ui.history.loading")}`);
+        try {
+            const detail = await historyVersion(session.service, mode, row);
+            if (!valid()) return;
+            if (selected?.id === detail.id && (selected.after !== detail.after || selected.before !== detail.before)) {
+                throw new HistoryRestoreFailure("target_changed");
+            }
+            setSelected(detail);
+            setDisplay("after");
+            const plan = await prepareNoteRestore(plugin, session.service, filePath, detail, valid);
+            if (!valid()) return;
+            setStatus("");
+            const commit = async () => {
+                if (!valid() || session.locked) return;
+                session.locked = true;
+                session.child = null;
+                setRestoring(true);
+                setStatus($("ui.history.batch_running"));
+                try {
+                    await plan.commit();
+                    if (!valid()) return;
+                    showSyncNotice(`${$("ui.history_detail.saved")}\n${$("ui.history.batch_backup_file", {path: plan.backup})}`, 8000);
+                    setBase(null);
+                    session.locked = false;
+                    setRestoring(false);
+                    void loadHistory(page);
+                } catch (e) {
+                    if (valid()) setStatus(historyError(e));
+                } finally {
+                    if (valid()) { session.locked = false; setRestoring(false); }
+                }
+            };
+            const confirm = new ConfirmModal(plugin.app, `${$("ui.history.restore")} · v${row.version}`,
+                [filePath, detail.after === "" ? $("ui.history_detail.empty_confirm") : $("ui.history.restore_confirm"),
+                    $("ui.history_detail.backup", {path: plan.backup})].join("\n\n"),
+                () => { void commit(); }, $("ui.history.batch_confirm_ok"), undefined, true, () => {
+                    if (valid()) { session.child = null; session.sequence++; }
+                });
+            confirm.renderOptions = parent => {
+                const preview = parent.createEl("textarea", { cls: "fns-history-preview", attr: {readonly: "", rows: "6", "aria-label": $("ui.history_detail.this_version")} });
+                preview.value = detail.after;
+            };
+            session.child = confirm;
+            confirm.open();
+        } catch (e) {
+            if (valid()) setStatus(historyError(e));
         }
     };
 
-    const handleRestore = async (id: number) => {
-        new ConfirmModal(plugin.app, $("ui.history.restore"), $("ui.history.restore_confirm"), () => {
-            void (async () => {
-                try {
-                    setLoading(true);
-                    const success = mode === "setting"
-                        ? await service.restoreSettingVersion(id)
-                        : await service.restoreNoteVersion(id);
-                    if (success) {
-                        showSyncNotice($("ui.history.restore_success"));
-                        void loadHistory(page);
-                    }
-                } catch (e) {
-                    dumpError("handleRestore error:", e);
-                } finally {
-                    setLoading(false);
-                }
-            })();
-        }).open();
-    };
-
-    const getClientIcon = (clientName: string) => {
-        const name = (clientName || "Unknown").toLowerCase();
-        if (name.includes("web")) return "globe";
-        if (name.includes("mac")) return "laptop";
-        if (name.includes("win") || name.includes("iwin")) return "monitor";
-        if (name.includes("android")) return "bot";
-        if (name.includes("ios") || name.includes("os")) return "smartphone";
-        return "help-circle";
-    };
-
+    if (expired) return <p role="status">{$("ui.history_detail.expired")}</p>;
     return (
-        <div className={`note-history-view ${selectedHistory ? "has-selection" : "no-selection"}`}>
+        <div className={`note-history-view ${selected ? "has-selection" : "no-selection"}`}>
             {base && (
                 <div className="fns-compare-tools">
                     <div className="fns-compare-tools-info">
@@ -144,161 +237,102 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, mode
                         <span className="fns-compare-hint">{$("ui.history.choose")}</span>
                     </div>
                     <div className="fns-compare-tools-actions">
-                        <button className="fns-compare-current-btn" disabled={comparing} onClick={() => { void handleCompare(); }}>
-                            {$("ui.history.current")}
-                        </button>
-                        <button className="fns-compare-cancel-btn" disabled={comparing} onClick={() => setBase(null)}>
-                            {$("ui.button.cancel")}
-                        </button>
+                        <button disabled={restoring || loading} onClick={() => { void handleCompare(); }}>{$("ui.history.current")}</button>
+                        <button disabled={restoring || loading} onClick={() => { if (begin()) setBase(null); }}>{$("ui.button.cancel")}</button>
                     </div>
                 </div>
             )}
             <div className="history-list-section">
-                <div className="history-table-container">
+                <div className="history-table-container" aria-busy={loading}>
                     <table className="history-table">
                         <thead>
                             <tr>
-                                <th>{$("ui.history.version")}</th>
-                                <th>{$("ui.history.client")}</th>
-                                <th>{$("ui.history.time")}</th>
-                                <th>{$("ui.history.action")}</th>
+                                <th scope="col">{$("ui.history.version")}</th>
+                                <th scope="col">{$("ui.history.client")}</th>
+                                <th scope="col">{$("ui.history_detail.device")}</th>
+                                <th scope="col">{$("ui.history.time")}</th>
+                                <th scope="col">{$("ui.history.action")}</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {error ? (
-                                <tr>
-                                    <td colSpan={4} className="state error-state">
-                                        <span>{error}</span>
+                            {error || loading || rows.length === 0 ? (
+                                <tr><td colSpan={5} className="state" aria-live="polite">
+                                    {error || $(loading ? "ui.history.loading" : "ui.history.no_history")}
+                                    {error && <button onClick={() => { void loadHistory(page); }}>{$("ui.log.retry_single")}</button>}
+                                </td></tr>
+                            ) : rows.map(row => (
+                                <tr key={row.id} className={selected?.id === row.id ? "is-selected" : ""}>
+                                    <td>v{row.version}</td>
+                                    <td className="fns-history-client">
+                                        {row.clientType || $("ui.common.na")} {row.clientVersion && `v${row.clientVersion}`}
+                                    </td>
+                                    <td className="fns-history-device">
+                                        <span>{$("ui.history_detail.device")} </span>
+                                        <bdi title={row.clientName}>{row.clientName || $("ui.history_detail.unknown_device")}</bdi>
+                                    </td>
+                                    <td>{row.createdAt || $("ui.common.na")}</td>
+                                    <td>
+                                        <div className="history-actions">
+                                            <button className="view-btn" aria-label={`${$("ui.history.view")} v${row.version}`}
+                                                disabled={restoring} onClick={() => { void handleView(row); }}>
+                                                <LucideIcon icon="eye" size={14} />{$("ui.history.view")}
+                                            </button>
+                                            <button className="view-btn" aria-label={`${$("ui.history.compare")} v${row.version}`}
+                                                disabled={restoring || base?.id === row.id} onClick={() => { void handleCompare(row); }}>
+                                                <LucideIcon icon="git-compare" size={14} />{$("ui.history.compare")}
+                                            </button>
+                                            {mode === "note" && <button className="restore-btn" aria-label={`${$("ui.history.restore")} v${row.version}`}
+                                                disabled={restoring} onClick={() => { void handleRestore(row); }}>
+                                                <LucideIcon icon="rotate-ccw" size={14} />{$("ui.history.restore")}
+                                            </button>}
+                                        </div>
                                     </td>
                                 </tr>
-                            ) : loading ? (
-                                <tr>
-                                    <td colSpan={4} className="state">{$("ui.history.loading")}</td>
-                                </tr>
-                            ) : historyList.length > 0 ? (
-                                historyList.map(item => (
-                                    <tr key={item.id} className={selectedHistory?.id === item.id ? "is-selected" : ""}>
-                                        <td>v{item.version}</td>
-                                        <td>
-                                            <div className="fns-tooltip-container" style={{ cursor: 'help' }}>
-                                                <span className="fns-badge">{item.clientType || item.clientName || $("ui.common.na")}</span>
-                                                <LucideIcon icon={getClientIcon(item.clientName)} size={14} />
-                                                <div className="fns-tooltip">
-                                                    <div className="fns-tooltip-row">
-                                                        <span className="fns-tooltip-label">{$("ui.system.wsClientName")}</span>
-                                                        <span className="fns-tooltip-value" style={{ textTransform: 'capitalize' }}>{item.clientType || $("ui.common.na")}</span>
-                                                    </div>
-                                                    <div className="fns-tooltip-row">
-                                                        <span className="fns-tooltip-label">{$("ui.history.version")}</span>
-                                                        <span className="fns-tooltip-value" style={{ fontFamily: 'var(--font-monospace)' }}>{item.clientVersion ? `v${item.clientVersion}` : $("ui.common.na")}</span>
-                                                    </div>
-                                                    <div className="fns-tooltip-row">
-                                                        <span className="fns-tooltip-label">{$("ui.common.name")}</span>
-                                                        <span className="fns-tooltip-value">{item.clientName || $("ui.common.na")}</span>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        </td>
-                                        <td>{item.createdAt}</td>
-                                        <td>
-                                            <div className="history-actions">
-                                                <button className="view-btn" onClick={() => { void handleView(item.id); }}>
-                                                    <LucideIcon icon="eye" size={14} />
-                                                    {$("ui.history.view")}
-                                                </button>
-                                                <button
-                                                    className="view-btn"
-                                                    disabled={comparing || base?.id === item.id}
-                                                    onClick={() => { if (base) { void handleCompare(item); } else { setBase(item); } }}
-                                                >
-                                                    <LucideIcon icon="git-compare" size={14} />
-                                                    {$("ui.history.compare")}
-                                                </button>
-                                                <button className="restore-btn" onClick={() => { void handleRestore(item.id); }}>
-                                                    <LucideIcon icon="rotate-ccw" size={14} />
-                                                    {$("ui.history.restore")}
-                                                </button>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                ))
-                            ) : (
-                                <tr>
-                                    <td colSpan={4} className="state">{$("ui.history.no_history")}</td>
-                                </tr>
-                            )}
+                            ))}
                         </tbody>
                     </table>
                 </div>
-
                 <div className="history-pagination">
-                    <button
-                        className="pagination-btn"
-                        disabled={page <= 1 || loading}
-                        onClick={() => { void loadHistory(page - 1); }}
-                        title={$("ui.history.page_prev")}
-                    >
+                    <button className="pagination-btn" disabled={page <= 1 || restoring} onClick={() => { void loadHistory(page - 1); }}
+                        aria-label={$("ui.history.page_prev")} title={$("ui.history.page_prev")}>
                         <LucideIcon icon="chevron-left" size={14} />
                     </button>
-                    <span className="pagination-info">
-                        {$("ui.history.page_info")
-                            .replace("{page}", page.toString())
-                            .replace("{total}", totalPages.toString())}
+                    <span className="pagination-info" aria-live="polite">
+                        {$("ui.history.page_info").replace("{page}", String(page)).replace("{total}", String(totalPages))}
                     </span>
-                    <button
-                        className="pagination-btn"
-                        disabled={page >= totalPages || loading}
-                        onClick={() => { void loadHistory(page + 1); }}
-                        title={$("ui.history.page_next")}
-                    >
+                    <button className="pagination-btn" disabled={page >= totalPages || restoring} onClick={() => { void loadHistory(page + 1); }}
+                        aria-label={$("ui.history.page_next")} title={$("ui.history.page_next")}>
                         <LucideIcon icon="chevron-right" size={14} />
                     </button>
                 </div>
             </div>
-
-            {selectedHistory && (
+            {mode === "setting" && <div className="fns-history-message">{$("ui.history_detail.setting_help")}</div>}
+            <div className="fns-history-message" role="status" aria-atomic="true">{status}</div>
+            {selected && (
                 <div className="history-detail-section">
                     <div className="detail-controls">
-                        <div className="detail-title">
-                            <LucideIcon icon="file-diff" size={16} className="title-icon" />
-                            {$("ui.history.version")} v{selectedHistory.version} {$("ui.history.diff")}
-                            <span className="type-badge badge-add">{$("ui.history.added")}</span>
-                            <span className="type-badge badge-delete">{$("ui.history.deleted")}</span>
+                        <div className="detail-title" aria-live="polite">
+                            <strong>v{selected.version}</strong>
+                            <bdi>{selected.clientName || $("ui.history_detail.unknown_device")}</bdi>
+                            {selected.after === "" && <span>{$("ui.history_detail.empty")}</span>}
+                            {display === "before" && <button disabled={restoring} onClick={() => { void copyVersion(selected, true); }}>{$("ui.history_detail.copy_before")}</button>}
+                            <button disabled={restoring} onClick={() => { void copyVersion(selected); }}>{$("ui.history_detail.copy_version")}</button>
                         </div>
                         <div className="detail-toggles">
-                            <label className="detail-toggle-item">
-                                <input
-                                    type="checkbox"
-                                    checked={showOnlyDiff}
-                                    onChange={(e) => {
-                                        setShowOnlyDiff(e.target.checked);
-                                        if (e.target.checked) setShowOriginal(false);
-                                    }}
-                                />
-                                {$("ui.history.diff_only")}
-                            </label>
-                            <label className="detail-toggle-item">
-                                <input
-                                    type="checkbox"
-                                    checked={showOriginal}
-                                    onChange={(e) => {
-                                        setShowOriginal(e.target.checked);
-                                        if (e.target.checked) setShowOnlyDiff(false);
-                                    }}
-                                />
-                                {$("ui.history.content_pre")}
-                            </label>
+                            {(Object.keys(displayKeys) as Display[]).map(key => (
+                                <button key={key} disabled={restoring} aria-pressed={display === key} onClick={() => { if (begin()) setDisplay(key); }}>{$(displayKeys[key])}</button>
+                            ))}
+                            {(display === "diff" || display === "changes") && <>
+                                <span className="type-badge badge-add">+ {$("ui.history.added")}</span>
+                                <span className="type-badge badge-delete">− {$("ui.history.deleted")}</span>
+                            </>}
                         </div>
                     </div>
-                    <div className="history-detail-container">
-                        <HistoryDetail
-                            content={selectedHistory.content}
-                            diffs={selectedHistory.diffs}
-                            showOnlyDiff={showOnlyDiff}
-                            showOriginal={showOriginal}
-                            path={selectedHistory.path}
-                        />
-                    </div>
+                    {manualCopy !== null && <textarea className="fns-history-preview" aria-label={$("ui.history.copy")}
+                        rows={3} value={manualCopy} readOnly onFocus={e => e.currentTarget.select()} />}
+                    <HistoryDetail key={selected.id} content={display === "after" ? selected.after : selected.before}
+                        diffs={selected.diffs} showOnlyDiff={display === "changes"}
+                        showOriginal={display === "before" || display === "after"} path={selected.path} />
                 </div>
             )}
         </div>

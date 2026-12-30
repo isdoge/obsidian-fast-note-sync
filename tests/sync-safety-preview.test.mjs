@@ -1383,7 +1383,10 @@ const opFileModule = new Proxy({
   isAttachmentUploadActive: () => false,
 }, { get(t, p) { return p in t ? t[p] : (() => undefined); } });
 const opNoteModule = new Proxy({
-  noteModify: async (file) => { opCalls.noteModify.push(file?.path); },
+  noteModify: async (file, plugin, _event, options) => {
+    opCalls.noteModify.push(file?.path);
+    if (options?.canSend()) await plugin.websocket.SendMessage("NoteModify", { path: file.path }, undefined, options.onSent);
+  },
   probeEmptyNoteInsteadOfUpload: () => false,
   receiveNoteSyncEnd: async (data, plugin) => {
     opCalls.noteEnd.push({ data });
@@ -1754,15 +1757,19 @@ const safetyLogs = () => opLogs.filter((e) => e.action === "SyncSafetyBlocked");
   const tracked = Array.from({ length: 20 }, (_, i) => `n${i}.md`);
   const live = [new TFile("n0.md")];
   const plugin = makeOpPlugin({ tracked, liveFiles: live });
+  const failedUpload = { id: "safety-retry", action: "NoteModify", path: "n0.md", category: "note", status: "error", behavior: "upload" };
+  opLogManager.isCurrent = log => log === failedUpload;
   plugin.syncSafety.setRetryHold(true);
-  const blocked = await op.retrySingleFile(plugin, "n0.md", "note");
+  const blocked = await op.retrySingleFile(plugin, "n0.md", "note", failedUpload);
   assert.equal(blocked, false);
   assert.ok(opNotices.some((n) => n.msg.includes("ui.sync_preview.blocked_retry")), "manual single retry reports safety hold");
   assert.equal(opCalls.noteModify.length, 0, "manual retry does not bypass hold");
   plugin.syncSafety.setRetryHold(false);
-  const allowed = await op.retrySingleFile(plugin, "n0.md", "note");
+  const allowed = await op.retrySingleFile(plugin, "n0.md", "note", failedUpload);
   assert.equal(allowed, true);
   assert.equal(opCalls.noteModify.length, 1);
+  assert.equal(opSent.filter(s => s.action === "NoteModify").length, 1);
+  delete opLogManager.isCurrent;
 }
 
 console.log("PASS: operator outbound safety gate integration");

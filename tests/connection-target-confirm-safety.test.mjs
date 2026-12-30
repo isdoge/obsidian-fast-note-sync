@@ -1,3 +1,4 @@
+import { connectionModules, mockAppStorage } from "./ux-connection-transaction.test.mjs";
 // B03：连接分叉必须先阻断再装载；确认必须明确选一侧，成功清理旧目标队列/基线后才能放行。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -51,7 +52,9 @@ const helpers = {
   obfuscateToken: (app, value) => enc(value), deobfuscateToken: (app, value) => dec(value),
   showSyncNotice: value => calls.notices.push(value),
 };
+const connModules = connectionModules(helpers);
 const main = load('src/main.ts', new Proxy({}, { get: (_, id) => {
+  if (id in connModules) return connModules[id];
   if (id === 'obsidian') return { Plugin: class {}, Platform: {}, normalizePath: x => x };
   if (id.includes('helpers')) return new Proxy(helpers, { get: (t, k) => k in t ? t[k] : stub });
   if (id.includes('connection_divergence')) return { detectConnectionDivergence };
@@ -68,7 +71,7 @@ function makePlugin() {
   p.syncState = { activeSyncContext: null, pendingSyncType: null, pendingFullIntent: null,
     clearFullIntent() { this.pendingFullIntent = null; } };
   // 冷启动默认可连：unRegister(true) 是保护性断开，不置 userDisabledSync（只有菜单禁用才置位）。
-  p.websocket = { unRegister: force => { calls.unRegister.push(force); }, register: () => { calls.registered++; return Promise.resolve(); }, isRegister: true, userDisabledSync: false };
+  p.websocket = { drainDispatched: async () => true, unRegister: force => { calls.unRegister.push(force); }, register: () => { calls.registered++; return Promise.resolve(); }, isRegister: true, userDisabledSync: false };
   p.connectionTargetBlocked = false;
   p.connectionTargetEpoch = 0;
   p.connectionTargetReconnectPending = false;
@@ -78,6 +81,8 @@ function makePlugin() {
   p.updateStatusBar = noop;
   p.retryQueue = { entries: [{ path: 'old-target.md' }], clear() { this.entries = []; } };
   p.localStorageManager = { getMetadata: k => store.ls[k] ?? '', getInternalExcludes: () => [], setInternalExcludes: noop };
+  mockAppStorage(p.app);
+  p.localStorageManager.setMetadata = (k, v) => { store.ls[k] = v; };
   p.settings = {};
   p.loadData = async () => store.data ? JSON.parse(JSON.stringify(store.data)) : null;
   p.saveData = async data => { store.data = JSON.parse(JSON.stringify(data)); };
@@ -170,13 +175,13 @@ console.log('PASS: connection-target epoch changes once per new block');
 {
   const source = fs.readFileSync(path.join(root, 'src/setting.tsx'), 'utf8');
   const blockStart = source.indexOf('    // 连接目标分叉阻断', source.indexOf('  private renderRemoteSettings('));
-  const blockEnd = source.indexOf('    new Setting(set)\n      .setClass("fns-setting-item-vertical")\n      .setName($("setting.remote.api_url"))', blockStart);
+  const blockEnd = source.indexOf('    // Keep the three fields', blockStart);
   const divergedUiSource = source.slice(blockStart, blockEnd).replace(/^    /gm, '');
-  const divergedUiCode = ts.transpileModule(`function renderDivergedTargetUI() {\nconst set = this.set;\n${divergedUiSource}\n}\nmodule.exports = { renderDivergedTargetUI };`, {
+  const divergedUiCode = ts.transpileModule(`function renderDivergedTargetUI() {\nconst set = this.set, root = this.roots[0];\n${divergedUiSource}\n}\nmodule.exports = { renderDivergedTargetUI };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   assert.match(source, /getConnectionTargetComparison\s*\(/, 'settings renders both stored targets');
-  assert.match(source, /confirmConnectionTarget\(side\)/, 'each button passes its own selected source');
+  assert.match(source, /confirmConnectionTarget\(side, comparison.matches\)/, 'each button passes its own selected source');
   assert.doesNotMatch(source, /apiToken[^\n]*(?:textContent|setText|createEl|createDiv)/, 'never print credentials');
 
   function element() { return { createDiv: () => element(), createEl: () => element(), setText: noop, addClass: noop }; }
@@ -205,7 +210,7 @@ console.log('PASS: connection-target epoch changes once per new block');
     vm.runInNewContext(divergedUiCode, { module: renderModule, exports: renderModule.exports,
       Setting: UiSetting, ConfirmModal: class { constructor(app, title, desc, confirm) { this.confirm = confirm; } open() { this.confirm(); } },
       $: key => key, showSyncNotice: key => uiNotices.push(key), dumpError: (m, e) => { throw e; }, console });
-    await renderModule.exports.renderDivergedTargetUI.call({ plugin, set: element(), display: noop });
+    await renderModule.exports.renderDivergedTargetUI.call({ plugin, set: element(), roots: [{}], refreshConnection: noop });
     // 比较结果是异步读取两存储的，渲染按钮前必须等真实 Promise 链落定。
     for (let attempt = 0; attempt < 10 && buttons.length === 0; attempt++) await new Promise(r => setTimeout(r, 0));
     assert.equal(buttons.length, 2, 'both stored targets have a confirmation button');

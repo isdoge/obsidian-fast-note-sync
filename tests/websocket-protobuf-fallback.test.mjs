@@ -72,7 +72,9 @@ const requireStub = id => {
     case "./sync_log_manager":
       return { SyncLogManager: { getInstance: () => ({
         addLog: (...args) => logs.push(args),
-        logReceivedMessage: noop,
+        logReceivedMessage: (action, frame) => {
+          if (frame.code <= 0 || frame.code >= 300) logs.push(["receive", action, frame.code, "error"]);
+        },
         logSentMessage: noop,
       }) } };
     case "./websocket_client":

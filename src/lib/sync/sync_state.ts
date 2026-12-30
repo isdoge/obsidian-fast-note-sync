@@ -93,6 +93,8 @@ export class SyncState {
    * advertisement and must never switch this connection to the new mode by itself.
    */
   serverAdvertisedBaselineVersion = 0;
+  /** 此连接支持同采样大附件的显式冲突提交；仍须成功协商基线。 */
+  largeFileConflictUpload = false;
   /**
    * 本连接经 ClientInfo 应答确认的基线版本：0 = 兼容模式，>=1 = 基线模式。
    * 每次新建连接/断线都重置为 0；后台版本广播不得修改它。
@@ -117,6 +119,7 @@ export class SyncState {
    */
   resetSyncBaselineNegotiation(): void {
     this.serverAdvertisedBaselineVersion = 0;
+    this.largeFileConflictUpload = false;
     this.negotiatedSyncBaselineVersion = 0;
     this.clientInfoConfirmed = false;
   }

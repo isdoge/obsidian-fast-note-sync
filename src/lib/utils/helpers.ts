@@ -282,10 +282,10 @@ export const isPathExcluded = function (path: string, plugin: FastSync): boolean
   }
   // Recovery copies must never be uploaded or deleted by remote sync, even with a whitelist.
   if (normalizedPath === '.trash' || normalizedPath.startsWith('.trash/')) return true
-  // 恢复备份和下载临时文件不能被白名单放行。
-  if (normalizedPath.includes("/history-restore-backups") || normalizedPath.includes("/download-center")) {
+  // 恢复备份、冲突败方归档和下载临时文件不能被白名单放行。
+  if (normalizedPath.includes("/history-restore-backups") || normalizedPath.includes("/download-center") || normalizedPath.includes("/conflict-archive")) {
     const dir = getPluginDir(plugin)
-    if (["history-restore-backups", "download-center"].some(name =>
+    if (["history-restore-backups", "download-center", "conflict-archive"].some(name =>
       normalizedPath === `${dir}/${name}` || normalizedPath.startsWith(`${dir}/${name}/`))) return true
   }
 
@@ -400,6 +400,9 @@ export const matchConfigSelfExclusion = function (normalizedPath: string, plugin
     normalizedPath.startsWith(`${pluginSelfDir}/conflict-notes/`)
   ) {
     return { kind: "plugin_state", pattern: `${pluginSelfDir}/conflict-notes` }
+  }
+  if (normalizedPath === `${pluginSelfDir}/conflict-archive` || normalizedPath.startsWith(`${pluginSelfDir}/conflict-archive/`)) {
+    return { kind: "plugin_state", pattern: `${pluginSelfDir}/conflict-archive` }
   }
   if (normalizedPath === `${pluginSelfDir}/download-center` || normalizedPath.startsWith(`${pluginSelfDir}/download-center/`)) {
     return { kind: "plugin_state", pattern: `${pluginSelfDir}/download-center` }
@@ -567,6 +570,66 @@ export const hashContentAsync = async function (content: string): Promise<string
 
 const FILE_HASH_THRESHOLD = 10 * 1024 * 1024 // 10MB
 const FILE_HASH_SLICE_SIZE = 5 * 1024 * 1024 // 5MB
+
+// 三段采样能完整覆盖的上限。协议继续使用 hashArrayBuffer，完整摘要只用于本地判定。
+export const COMPLETE_SAMPLE_LIMIT = 3 * FILE_HASH_SLICE_SIZE
+
+export async function fullContentDigest(bytes: ArrayBuffer): Promise<string | undefined> {
+  if (bytes.byteLength <= COMPLETE_SAMPLE_LIMIT) return undefined
+  try {
+    return await sha256Hex(bytes)
+  } catch {
+    // 旧 WebView 或内存不足时不能以采样值冒充完整摘要。
+    return undefined
+  }
+}
+
+export async function readAttachmentSnapshot(
+  plugin: FastSync, path: string, stat?: { size: number; mtime: number; ctime?: number } | null,
+) {
+  const adapter = plugin.app.vault.adapter
+  const initial = stat ?? await adapter.stat(path)
+  if (!initial) throw new Error(`Attachment unavailable: ${path}`)
+  const { size, mtime, ctime } = initial
+  const bytes = await adapter.readBinary(path)
+  const hash = await hashArrayBuffer(bytes)
+  const digest = await fullContentDigest(bytes)
+  const current = await adapter.stat(path)
+  if (!current || current.mtime !== mtime || current.size !== size ||
+      (size !== bytes.byteLength && !(size === 0 && isAndroidApp()))) {
+    throw new Error(`Attachment changed during read: ${path}`)
+  }
+  return { hash, digest, size: bytes.byteLength, mtime, ctime: ctime ?? current.ctime, bytes }
+}
+
+// 与 computeRemoteScope 同口径；避免 helpers 与 baseline_scope 循环依赖。
+// 镜像指纹只用于分类，冒号不能用于跨平台文件名。
+function computeConflictArchiveScope(plugin: FastSync): string {
+  const api = (plugin?.settings?.api ?? "").trim().replace(/\/+$/, "").toLowerCase()
+  const vault = (plugin?.settings?.vault ?? "").trim()
+  const token = (plugin?.settings?.apiToken ?? "").trim()
+  return computeMirrorDigest(`${api}\0${vault}\0${token}`).replace(/:/g, "_")
+}
+
+// 冲突副本只用于人工恢复。不按远端传入的路径创建子目录，也不覆盖旧副本。
+// 目标切换后作用域前缀变化，历史副本继续保留在旧作用域下，不清空、不删除。
+export async function archiveAttachmentConflict(
+  plugin: FastSync, path: string, bytes: ArrayBuffer, side: "local" | "remote",
+): Promise<string> {
+  // 作用域在 await 前同步取出：目标配置可能在后续等待中被用户改动。
+  const scope = computeConflictArchiveScope(plugin)
+  const adapter = plugin.app.vault.adapter
+  const dir = `${getPluginDir(plugin)}/conflict-archive`
+  if (!await adapter.exists(dir)) {
+    try { await adapter.mkdir(dir) } catch (error) {
+      if (!await adapter.exists(dir)) throw error
+    }
+  }
+  const name = sanitizeFileName(path.split(/[\\/]/).pop() || "attachment").slice(-48)
+  const target = `${dir}/${scope}-${Date.now()}-${side}-${hashContent(path)}-${generateUUID()}-${name}.bin`
+  await adapter.writeBinary(target, bytes)
+  return target
+}
 
 /**
  * 计算大文件中段采样起始偏移：以文件中点为中心取一个切片长度的区间，并夹紧到有效范围内
@@ -1138,12 +1201,15 @@ export interface SyncNotice {
   hide(): void
 }
 
+const mobileToastDisposers = new WeakMap<HTMLElement, () => void>()
+
 /**
  * 显示同步状态通知（桌面端用标准 Notice，移动端用右上角小型 toast）
  * Show sync status notification (desktop: standard Notice, mobile: compact floating toast)
  */
 export function showSyncNotice(message: string, duration: number = 2500): SyncNotice {
-  if (!Platform.isMobile) {
+  const doc = typeof activeDocument !== "undefined" && activeDocument ? activeDocument : null
+  if (!Platform.isMobile || !doc) {
     const notice = new Notice(message, duration)
     return {
       setMessage: (msg: string) => notice.setMessage(msg),
@@ -1151,21 +1217,53 @@ export function showSyncNotice(message: string, duration: number = 2500): SyncNo
     }
   }
   // 移除已有 toast 避免堆叠 / Remove existing toast to avoid stacking
-  const existing = activeDocument.querySelector(".fns-mobile-toast")
-  if (existing) existing.remove()
+  const existing = doc.querySelector<HTMLElement>(".fns-mobile-toast")
+  if (existing) {
+    const disposeExisting = mobileToastDisposers.get(existing)
+    if (disposeExisting) disposeExisting()
+    else existing.remove()
+  }
 
-  const toast = activeDocument.body.createDiv()
+  const toast = doc.body.createDiv()
   toast.className = "fns-mobile-toast"
   toast.textContent = message
 
-  let hideTimeout: number | null = null;
+  let hideTimeout: number | null = null
+  let fallbackTimer: number | null = null
+  let isHiding = false
+  let removed = false
+
+  const cleanup = () => {
+    if (hideTimeout !== null) {
+      window.clearTimeout(hideTimeout)
+      hideTimeout = null
+    }
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer)
+      fallbackTimer = null
+    }
+    toast.removeEventListener("animationend", removeToast)
+  }
+
+  const removeToast = () => {
+    if (removed) return
+    removed = true
+    cleanup()
+    mobileToastDisposers.delete(toast)
+    toast.remove()
+  }
 
   const startHide = () => {
-    if (toast.parentElement) {
-      toast.classList.add("fns-mobile-toast-hiding")
-      toast.addEventListener("animationend", () => toast.remove(), { once: true })
-    }
+    if (isHiding) return
+    isHiding = true
+    cleanup()
+    if (!toast.parentElement) return
+    fallbackTimer = window.setTimeout(removeToast, 400)
+    toast.classList.add("fns-mobile-toast-hiding")
+    toast.addEventListener("animationend", removeToast, { once: true })
   }
+
+  mobileToastDisposers.set(toast, removeToast)
 
   if (duration > 0) {
     hideTimeout = window.setTimeout(startHide, duration)
@@ -1176,7 +1274,6 @@ export function showSyncNotice(message: string, duration: number = 2500): SyncNo
       toast.textContent = msg
     },
     hide: () => {
-      if (hideTimeout) window.clearTimeout(hideTimeout)
       startHide()
     },
   }

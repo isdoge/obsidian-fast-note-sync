@@ -127,7 +127,9 @@ for (const name of ['download-center/a.part', 'history-restore-backups/vault/bac
   assert.equal(isPathExcluded(`${privateDir}/${name}`, self), true, name);
   assert.equal(helpers.configIsPathExcluded(`${privateDir}/${name}`, self), true, name);
 }
+const log = {currentScope:()=>1,recordWrite:()=>assert.fail('excluded cache files must not be reported as applied')};
 const configOps = loadModule('src/lib/sync/operator_config.ts', id =>
+  id === './sync_log_manager' ? {SyncLogManager:{getInstance:()=>log}} :
   id === 'obsidian' ? { normalizePath: p => p } : id.includes('helpers') ? helpers : {});
 const scanned = await configOps.configAllPaths(['.custom'], {
   ...self, app: { vault: { configDir: '.custom', adapter: {

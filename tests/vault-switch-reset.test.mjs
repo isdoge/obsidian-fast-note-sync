@@ -1,3 +1,4 @@
+import { connectFixture } from "./ux-connection-transaction.test.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -89,8 +90,11 @@ function makePlugin() {
     pendingNoteRenames: sets.pendingNoteRenames,
     pendingFileRenames: sets.pendingFileRenames,
     async clearVaultConflictBackups() { calls.conflictBackups++; calls.order.push("conflictBackups"); },
-    async saveAndReloadServices() { calls.saveReload++; calls.order.push("saveReload"); },
+
   };
+  connectFixture(plugin);
+  const register = plugin.websocket.register;
+  plugin.websocket.register = () => { calls.saveReload++; calls.order.push("saveReload"); register.call(plugin.websocket); };
   return { plugin, calls, maps, sets, syncState };
 }
 
@@ -108,7 +112,7 @@ function makePlugin() {
   await updateVaultName(plugin, "my-notes");
 
   assert.equal(plugin.settings.vault, "my-notes");
-  assert.equal(plugin.wsSettingChange, true);
+  assert.ok(plugin.steps.indexOf("file") < plugin.steps.indexOf("disconnect"));
 
   // 时间戳 / isInitSync / 持久化冲突路径
   assert.equal(calls.clearSyncTime, 1, "sync times, isInitSync and persisted conflicts are cleared");
@@ -135,7 +139,9 @@ function makePlugin() {
     assert.equal(set.size, 0, `${name} is emptied`);
   }
   for (const [name, value] of Object.entries(syncState)) {
-    if (name === "configSyncedThisConnection" || name === "configSyncParticipatedThisRound") {
+    if (name === "pendingSyncType") {
+      assert.equal(value, null, "pending sync intent reset");
+    } else if (name === "configSyncedThisConnection" || name === "configSyncParticipatedThisRound") {
       assert.equal(value, false, `syncState.${name} is reset`);
     } else {
       assert.equal(value.size, 0, `syncState.${name} is emptied`);
@@ -162,7 +168,7 @@ function makePlugin() {
     localStorageManager: { clearSyncTime() {} },
     async saveAndReloadServices() {},
   };
-  await updateVaultName(plugin, "B");
+  await updateVaultName(connectFixture(plugin), "B");
   assert.equal(plugin.settings.vault, "B");
 }
 

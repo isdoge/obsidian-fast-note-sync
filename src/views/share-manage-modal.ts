@@ -1,8 +1,8 @@
 import { App, Modal, setIcon, ButtonComponent, setTooltip } from "obsidian";
 
 import { ConfirmModal } from "./confirm-modal";
-import { ShareModal } from "./share-modal";
-import { showSyncNotice, dumpError } from "../lib/utils/helpers";
+import { ShareModal, copyShareLink, shareTarget } from "./share-modal";
+import { showSyncNotice } from "../lib/utils/helpers";
 import { HttpApiService, ShareListItem } from "../lib/api/http_api_service";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
@@ -31,11 +31,28 @@ export class ShareManageModal extends Modal {
         this.api = new HttpApiService(plugin);
     }
 
+    private list?: HTMLElement;
+    private failed = false;
+    private cancelling = new Set<number>();
+    private generation = 0;
+    private current = () => false;
+
     onOpen() {
+        const generation = ++this.generation;
+        const target = shareTarget(this.plugin);
+        this.current = () => generation === this.generation && target();
+        this.items = [];
+        this.page = 1;
+        this.totalRows = 0;
+        this.failed = this.loading = false;
         void this.loadData();
     }
 
     onClose() {
+        this.generation++;
+        this.list = undefined;
+        this.items = [];
+        this.cancelling.clear();
         if (this.abortController) {
             this.abortController.abort();
             this.abortController = null;
@@ -46,6 +63,7 @@ export class ShareManageModal extends Modal {
 
     private render() {
         const { contentEl } = this;
+        const scroll = this.list?.scrollTop ?? 0;
         contentEl.empty();
         contentEl.addClass("fns-share-manage-modal");
         this.containerEl.addClass("fns-modal-wide");
@@ -53,7 +71,9 @@ export class ShareManageModal extends Modal {
         this.titleEl.innerText = $("ui.share_manage.title");
 
         const listContainer = contentEl.createDiv("fns-list-container");
+        this.list = listContainer;
         this.renderList(listContainer);
+        listContainer.scrollTop = scroll;
     }
 
     private renderList(listContainer: HTMLElement) {
@@ -78,6 +98,13 @@ export class ShareManageModal extends Modal {
             return;
         }
 
+        if (this.failed) {
+            listContainer.createDiv({ text: $("ui.share.refresh_failed"), attr: { role: "alert" } });
+            new ButtonComponent(listContainer).setButtonText($("ui.share.retry")).onClick(() => {
+                if (this.list === listContainer) void this.loadData();
+            });
+            if (!this.items.length) return;
+        }
         if (this.loading && (!this.items || this.items.length === 0)) {
             const loadingDiv = listContainer.createDiv("fns-loading");
             loadingDiv.addClass("fns-padding-40", "fns-text-center");
@@ -85,7 +112,7 @@ export class ShareManageModal extends Modal {
             return;
         }
 
-        if (!this.items || this.items.length === 0) {
+        if (!this.items.length && this.page * this.pageSize >= this.totalRows) {
             const emptyState = listContainer.createDiv({ cls: "fns-empty-state" });
             emptyState.addClass("fns-text-center", "fns-muted-text");
             emptyState.setCssProps({
@@ -109,14 +136,13 @@ export class ShareManageModal extends Modal {
         });
 
         listContainer.addEventListener("scroll", () => {
-            if (this.loading || this.items.length >= this.totalRows) return;
+            if (this.list !== listContainer || this.failed || this.loading || this.page * this.pageSize >= this.totalRows) return;
             if (listContainer.scrollTop + listContainer.clientHeight >= listContainer.scrollHeight - 50) {
-                this.page++;
                 void this.loadData(true);
             }
         });
 
-        if (this.items.length < this.totalRows) {
+        if (!this.failed && this.page * this.pageSize < this.totalRows) {
             const loadMoreDiv = listContainer.createDiv("fns-load-more");
             loadMoreDiv.addClass("fns-text-center", "fns-padding-20");
             if (this.loading) {
@@ -125,8 +151,7 @@ export class ShareManageModal extends Modal {
                 new ButtonComponent(loadMoreDiv)
                     .setButtonText($("ui.recycle_bin.load_more"))
                     .onClick(() => {
-                        this.page++;
-                        void this.loadData(true);
+                        if (this.list === listContainer) void this.loadData(true);
                     });
             }
         }
@@ -160,84 +185,97 @@ export class ShareManageModal extends Modal {
         const rightDiv = itemDiv.createDiv();
         rightDiv.addClass("fns-flex", "fns-gap-5");
 
-        const shareUrl = `${item.baseUrl || ""}${item.url || ""}`;
+        const current = this.current;
+        const active = () => current() && this.list === container;
+        // List is account-wide, but edit/cancel APIs use the active vault and path.
+        const local = Number.isSafeInteger(item.id) && item.id > 0 && !!item.notePath && !!item.vaultName && item.vaultName === this.plugin.settings.vault;
+        if (!local) metaEl.createSpan({ text: " · " + $("ui.share.other_vault") });
+        const enabled = () => active() && !this.cancelling.has(item.id) && !this.loading && !this.failed && !isCancelled && local && !!this.plugin.websocket?.isAuth;
+        const shareUrl = item.url ? `${item.baseUrl || this.plugin.runApi || this.plugin.settings.api}${item.url}` : "";
+        new ButtonComponent(rightDiv).setIcon("copy").setTooltip($("ui.share.copy"))
+            .setDisabled(!shareUrl || isCancelled || this.failed)
+            .onClick(() => { if (active() && !isCancelled && !this.failed) void copyShareLink(itemDiv, shareUrl, active); });
 
-        new ButtonComponent(rightDiv)
-            .setIcon("copy")
-            .setTooltip($("ui.share.copy"))
-            .onClick(() => {
-                void navigator.clipboard.writeText(shareUrl);
-                showSyncNotice($("ui.share.copy_success"));
-            });
-
-        const editBtn = new ButtonComponent(rightDiv)
-            .setButtonText($("ui.share_manage.edit"))
-            .setDisabled(isCancelled);
+        const editBtn = new ButtonComponent(rightDiv).setButtonText($("ui.share_manage.edit")).setDisabled(!enabled());
         setTooltip(editBtn.buttonEl, $("ui.share_manage.edit"));
         editBtn.onClick(() => {
-            new ShareModal(this.app, this.plugin, item.notePath).open();
+            if (!enabled()) return;
+            new ShareModal(this.app, this.plugin, item.notePath, () => {
+                if (current()) void this.loadData();
+            }, item.id).open();
         });
-
-        const cancelBtn = new ButtonComponent(rightDiv)
-            .setButtonText($("ui.share.cancel"))
-            .setCta()
-            .setDisabled(isCancelled);
-        cancelBtn.onClick(() => {
-            new ConfirmModal(
-                this.app,
-                $("ui.share.cancel"),
-                $("ui.share_manage.cancel_confirm"),
-                () => {
-                    void this.cancelItem(item);
-                },
-                undefined,
-                undefined,
-                false
-            ).open();
-        });
+        new ButtonComponent(rightDiv).setButtonText($("ui.share.cancel")).setCta().setDisabled(!enabled())
+            .onClick(() => {
+                if (!enabled()) return;
+                new ConfirmModal(this.app, $("ui.share.cancel"), $("ui.share_manage.cancel_confirm"), () => {
+                    if (enabled()) void this.cancelItem(item);
+                }, undefined, undefined, false).open();
+            });
     }
 
     private async cancelItem(item: ShareListItem) {
-        const success = await this.api.cancelShare(item.notePath);
-        if (success) {
+        const current = this.current;
+        if (!current() || this.cancelling.has(item.id)) return;
+        this.cancelling.add(item.id);
+        try {
+            const success = await this.api.cancelShare(item.notePath, item.id);
+            if (!current() || !success) return;
+            this.cancelling.delete(item.id);
             showSyncNotice($("ui.share.cancel_success"));
             void this.plugin.shareIndicatorManager?.removeSharedPath(item.notePath);
-            this.page = 1;
             await this.loadData();
+        } catch {
+            if (current()) showSyncNotice($("ui.notice.cancel_share_failed"));
+        } finally {
+            if (current() && this.cancelling.delete(item.id) && !this.loading) this.render();
         }
     }
 
-    private async loadData(append: boolean = false) {
-        if (this.abortController) {
-            this.abortController.abort();
-        }
-
-        if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
+    private async loadData(append = false) {
+        const current = this.current;
+        if (!current() || (append && this.loading)) return;
+        this.abortController?.abort();
+        if (!this.plugin.websocket?.isAuth) {
+            this.loading = false;
             this.render();
             return;
         }
-
-        this.abortController = new AbortController();
-        const signal = this.abortController.signal;
+        const controller = this.abortController = new AbortController();
+        const signal = controller.signal;
+        const active = () => current() && this.abortController === controller && !signal.aborted;
         this.loading = true;
-        this.render();
-
+        if (!this.list || this.failed) this.render();
         try {
-            const res = await this.api.listShares(this.page, this.pageSize, "created_at", "desc", signal);
-            if (append) {
-                this.items = [...(this.items || []), ...res.list];
-            } else {
-                this.items = res.list;
+            // Refresh the loaded prefix atomically: cancellation can shift every subsequent page.
+            const last = append ? this.page + 1 : this.page;
+            const entries = new Map((append ? this.items : []).map(item => [item.id, item]));
+            let total = this.totalRows;
+            let page = append ? this.page : 1;
+            for (let index = append ? last : 1; index <= last; index++) {
+                const res = await this.api.listShares(index, this.pageSize, "created_at", "desc", signal);
+                if (!active()) return;
+                if (!Array.isArray(res.list)) throw new Error("invalid_share_list");
+                total = Math.max(0, res.pager?.totalRows || 0);
+                if (index > 1 && !res.list.length && (index - 1) * this.pageSize >= total) {
+                    if (append) { await this.loadData(); return; }
+                    break;
+                }
+                for (const item of res.list) entries.set(item.id, item);
+                page = index;
+                if (page * this.pageSize >= total) break;
             }
-            this.totalRows = res.pager?.totalRows || 0;
-        } catch (e) {
-            if (e instanceof Error && e.name === 'AbortError') {
-                return;
+            if (!active()) return;
+            this.failed = false;
+            this.items = Array.from(entries.values());
+            this.page = page;
+            this.totalRows = total;
+        } catch {
+            if (active()) {
+                this.failed = true;
+                showSyncNotice($("ui.share.refresh_failed"));
             }
-            showSyncNotice($("ui.history.load_failed"));
-            dumpError("Failed to load share list", e);
         } finally {
-            if (!signal.aborted) {
+            if (active()) {
                 this.loading = false;
                 this.render();
             }

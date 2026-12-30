@@ -1,11 +1,16 @@
 import { App, Modal, setIcon, TFile, Platform, Notice, normalizePath } from "obsidian";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
-import { hashContent, hashContentAsync } from "../lib/utils/helpers";
-import { removeConflictBackups } from "../lib/sync/operator_note";
+import { hashContent, hashContentAsync, isPathExcluded, isPathInConfigSyncDirs } from "../lib/utils/helpers";
+import { conflictBackupPaths, hasNoteResolution, readConflictMeta, removeConflictBackups, watchNoteResolution } from "../lib/sync/operator_note";
 import { configModify } from "../lib/sync/operator_config";
 import { acceptMissingNote, readonlyResolutionBlocked, resolveConflictEntry, resolvedSubmitBaseline } from "../lib/sync/conflict_resolve";
 import { baselineFieldsFromDeleteRecord } from "../lib/storage/baseline_scope";
+import { SyncLogManager } from "../lib/sync/sync_log_manager";
+import { DIFF_CELLS, DIFF_LINES, EDIT_LIMIT, NOTE_LIMIT, invalidNoteText, needsSections, planSections, readPage, restoreBreaks } from "./long-note-merge";
+import type { MergeSection, SectionPlan } from "./long-note-merge";
+
+let conflictResolveModalSeq = 0;
 
 /**
  * ConflictResolveModal provides a 3-column diff view for manual note conflict resolution.
@@ -39,8 +44,15 @@ export class ConflictResolveModal extends Modal {
   private conflictReason: string;
 
   private editorEl: HTMLTextAreaElement;
+  private editorSource: string;
   private editorContainerEl: HTMLElement;
   private resolved: boolean = false;
+  private readonly mergeScope = SyncLogManager.getInstance().currentScope();
+  private readonly epoch: number;
+  private viewId = 0;
+  private closed = false;
+  private writtenNote?: string;
+  private pendingAck?: ReturnType<typeof watchNoteResolution>;
 
   public static activePaths: Set<string> = new Set();
 
@@ -57,8 +69,10 @@ export class ConflictResolveModal extends Modal {
   ) {
     super(app);
     this.plugin = plugin;
+    this.epoch = plugin.connectionTargetEpoch;
     this.file = file;
     this.localContent = localContent;
+    this.editorSource = localContent;
     this.serverContent = serverContent;
     this.baseContent = baseContent;
     this.serverHash = serverHash;
@@ -71,6 +85,129 @@ export class ConflictResolveModal extends Modal {
     this.conflictReason = options.conflictReason || "";
   }
 
+  private currentTarget(): boolean {
+    return !this.closed && !this.plugin.unloaded && !this.plugin.connectionTargetBlocked &&
+      this.plugin.connectionTargetEpoch === this.epoch && SyncLogManager.getInstance().currentScope() === this.mergeScope;
+  }
+
+  private async sameNoteVersion(): Promise<boolean> {
+    const meta = await readConflictMeta(this.plugin, this.targetPath);
+    if (!meta || (meta.kind && meta.kind !== "note") ||
+        (meta.serverHash || meta.remoteHash || "") !== this.serverHash ||
+        (meta.serverRevision || "") !== this.serverRevision || !!meta.serverDeleted !== this.serverDeleted ||
+        (meta.baseMissing !== undefined && meta.baseMissing !== this.baseMissing)) return false;
+    if (this.missingNoteHash !== undefined) {
+      return meta.reason === "server_missing" && !!this.missingNoteHash && meta.localHashAtDetection === this.missingNoteHash;
+    }
+    return meta.reason !== "server_missing" && (this.serverDeleted ? !!this.serverRevision : !!(this.serverRevision || this.serverHash));
+  }
+
+  private canSubmitNote(): boolean {
+    const { plugin: p, targetPath: path } = this;
+    const ws = p.websocket;
+    const caps = p.tokenCapabilities?.get();
+    return this.currentTarget() && !readonlyResolutionBlocked(p) && p.settings.syncEnabled === true &&
+      !!p.settings.api && !!p.settings.apiToken && !!p.settings.vault && !!ws?.ws && ws.isConnected() && ws.isOpen && ws.isAuth && ws.isRegister && !ws.userDisabledSync &&
+      p.isSyncBaselineModeEnabled?.() === true && caps?.readOnly === false && caps.permissions?.noteWrite === true &&
+      Array.isArray(caps.vaults) && (!caps.vaults.length || caps.vaults.includes(p.settings.vault)) &&
+      !p.mirrorSession && !p.mirrorPreviewing && !p.syncSafety?.isRetryHeld() && !p.trafficPolicy?.shouldPauseSync() &&
+      p.syncState.conflictedPaths.has(path) && !p.pendingNoteDeleteAcks.has(path) && !p.pendingDeleteNotePaths.has(path) &&
+      !p.retryQueue?.ownsPendingPath(path) && !!p.fileHashManager?.isReady() && !p.fileHashManager.repairActive &&
+      !p.fileHashManager.awaitingRepair(path) && !p.fileHashManager.requiresVerification(path) &&
+      path.endsWith(".md") && !isPathExcluded(path, p) && !isPathInConfigSyncDirs(path, p);
+  }
+
+  /** Both editors submit the exact reviewed string. Acquire the slot before
+   * touching disk; failure or cancellation must leave the conflict frozen. */
+  private async submitResolvedNote(finalContent: string): Promise<boolean> {
+    const { plugin, targetPath: path, file } = this;
+    const { vault } = this.app;
+    const view = this.viewId;
+    const ws = plugin.websocket;
+    const socket = ws?.ws;
+    const connection = ws?.unregisterGenerationValue;
+    const current = () => view === this.viewId && plugin.websocket === ws && ws?.ws === socket &&
+      ws?.unregisterGenerationValue === connection && this.canSubmitNote() &&
+      file.path === path && vault.getFileByPath(path) === file && this.app.vault === vault;
+    const ready = () => current() && !plugin.isSyncing && !plugin.isSyncRequesting && !plugin.syncState.activeSyncContext;
+    if (!ready() || hasNoteResolution(plugin, path) || invalidNoteText(finalContent)) return false;
+    const logs = SyncLogManager.getInstance();
+    const originalConflict = logs.latestForPath(path);
+    if (!this.serverDeleted && this.serverHash && await hashContentAsync(this.serverContent) !== this.serverHash) return false;
+    const contentHash = await hashContentAsync(finalContent);
+    if (!ready()) return false;
+    const limiter = plugin.concurrencyLimiter;
+    const slot = await limiter.waitForSlotWithLease(path);
+    if (!slot.granted || (plugin.settings.concurrencyControlEnabled && !slot.lease)) return false;
+    try {
+      const pending = await plugin.lockManager.withLock(path, async () => {
+        if (!ready() || hasNoteResolution(plugin, path)) return false;
+        // Compare the exact note the user reviewed, not its mtime or a cached hash.
+        // On retry after a failed send, only our own preceding write can replace it.
+        const expected = this.writtenNote ?? this.localContent;
+        if (!await this.sameNoteVersion() || await vault.read(file) !== expected || !ready()) return false;
+        if (expected !== finalContent) {
+          if (this.writtenNote === undefined) {
+            const { localBackupPath } = conflictBackupPaths(plugin, path);
+            const adapter = vault.adapter;
+            let backup = localBackupPath;
+            if (await adapter.exists(backup) && await adapter.read(backup) !== expected) {
+              // Never replace an earlier recovery copy.
+              backup += "." + Date.now() + ".md";
+            }
+            if (!await adapter.exists(backup)) {
+              if (!ready()) return false;
+              await adapter.write(backup, expected);
+            }
+            if (await adapter.read(backup) !== expected) return false;
+          }
+          if (!await this.sameNoteVersion() || !ready()) return false;
+          await vault.process(file, value => {
+            if (!ready() || value !== expected) throw Error("Note changed before merge");
+            return finalContent;
+          });
+          this.writtenNote = finalContent;
+        }
+        if (!ready() || !await this.sameNoteVersion() || await vault.read(file) !== finalContent || !ready()) return false;
+        const baseline = resolvedSubmitBaseline({ serverHash: this.serverHash, serverRevision: this.serverRevision, serverDeleted: this.serverDeleted });
+        const data = {
+          vault: plugin.settings.vault, path, pathHash: hashContent(path),
+          ...baselineFieldsFromDeleteRecord(baseline),
+          ...(this.serverRevision ? { baseRevision: this.serverRevision } : {}),
+          content: finalContent, contentHash, ctime: file.stat.ctime, mtime: file.stat.mtime, isConflictResolved: true,
+        };
+        const adoptedRemote = this.missingNoteHash === undefined && !this.serverDeleted &&
+          this.serverHash === contentHash && this.serverContent === finalContent;
+        const ack = watchNoteResolution(plugin, path, contentHash, this.serverRevision, adoptedRemote,
+          () => current() && file.stat.mtime === data.mtime);
+        this.pendingAck = ack;
+        const sent = await ws.SendMessage("NoteModify", data, () => !ready() || !ack.current(), ack.sent, ack.context);
+        return sent ? ack : false;
+      });
+      // Do not hold the path lock while awaiting the ACK. Only a matching ACK can
+      // retire this freeze; check the reviewed file and metadata once more.
+      if (!pending || !await pending.result || !current()) return false;
+      const cleaned = await plugin.lockManager.withLock(path, async () => {
+        if (!current() || await vault.read(file) !== finalContent || !await this.sameNoteVersion() ||
+            !current() || hasNoteResolution(plugin, path)) return false;
+        // An intervening conflict can have the same remote revision. Never unfreeze
+        // a replacement record, or turn a different attempt into a resolved one.
+        const latest = logs.latestForPath(path);
+        if (latest && latest.id !== originalConflict?.id) return false;
+        plugin.menuManager.removeConflictedPath(path);
+        const evidence = latest?.action === "NoteManualMergeConflict" ? this.serverHash : this.serverRevision;
+        if (latest?.conflictKind === "note" && evidence && latest.revision === evidence) logs.resolveConflict(latest);
+        await removeConflictBackups(plugin, path, { keepLocalBackup: true });
+        return true;
+      });
+      return cleaned === true;
+    } finally {
+      this.pendingAck?.cancel();
+      this.pendingAck = undefined;
+      limiter.releaseSlotIfOwned(slot.lease);
+    }
+  }
+
   /**
    * 应用文本配置的合并结果：虚拟配置必须写回 localStorage，否则随后 receiveConfigModifyAck
    * 读到的本地哈希仍是被合并前的旧值，会被当成“上传途中又编辑”并触发一次回环重传。
@@ -80,63 +217,6 @@ export class ConflictResolveModal extends Modal {
    * during upload and schedules a loop resend. handleReceivedUpdate records the hash/mtime and
    * breaks the loop. Disk configs are still written to their file.
    */
-  /**
-   * 笔记“解决冲突”的提交：先覆写本地文件，再以冲突窗口核对过的远端版本为基线向服务端提交。
-   * 这条提交由本窗口直接发送，不经过 noteModify。
-   * Submit a resolved note: overwrite the local file, then commit against the remote version
-   * verified in this window. Sent directly by this modal; it does not go through noteModify.
-   */
-  private async submitResolvedNote(finalContent: string): Promise<void> {
-    // 1. Overwrite local file // 覆写本地文件
-    await this.app.vault.modify(this.file, finalContent);
-
-    // 2. Repush NoteModify marked as resolved // 向服务器发起携带 resolved 标志的推送
-    const contentHash = await hashContentAsync(finalContent);
-    // 基线取用户在本窗口核对过的远端版本，与保留本地/保留双份（resolveNote）一致：
-    // 远端已删时不带内容哈希，只凭墓碑版本号完成条件校验，墓碑哈希不冒充有效基线。
-    // The baseline is the remote version verified in this window, same as "use local" /
-    // "keep both" (resolveNote): with a deleted remote no content hash is sent and the
-    // tombstone revision alone performs the conditional check.
-    const baseline = resolvedSubmitBaseline({ serverHash: this.serverHash, serverRevision: this.serverRevision, serverDeleted: this.serverDeleted });
-    const data = {
-      vault: this.plugin.settings.vault,
-      path: this.targetPath,
-      pathHash: hashContent(this.targetPath),
-      ...baselineFieldsFromDeleteRecord(baseline),
-      ...(this.serverRevision ? { baseRevision: this.serverRevision } : {}),
-      content: finalContent,
-      contentHash: contentHash,
-      ctime: this.file.stat.ctime,
-      mtime: this.file.stat.mtime,
-      isConflictResolved: true,
-    };
-
-    // Remove path from suppressed collection // 解除路径抑制
-    this.plugin.menuManager.removeConflictedPath(this.targetPath);
-
-    if (!await this.plugin.concurrencyLimiter.waitForSlot(this.targetPath)) {
-      this.close();
-      return;
-    }
-    // 冲突解决提交记下依据的远端版本：采用远端时内容与远端相同，服务端按“内容未变”回执，
-    // 不带哈希与版本号，回执处理据此刷新基线（见 receiveNoteModifyAck）。这条提交不经过 noteModify，
-    // 所以在这里登记。
-    // Record the remote revision this resolved submit is anchored to: adopting the remote
-    // content is a no-change on the server, whose ack carries no hash/revision, so the ack
-    // handler refreshes the baseline from this record (see receiveNoteModifyAck). This submit
-    // does not go through noteModify, hence the record here.
-    this.plugin.fileHashManager?.recordResolvedSubmit?.(this.targetPath, contentHash, this.serverRevision);
-    // 先受控提交（等消息写入连接），再由调用方清理备份：提交失败时保留冲突备份与元数据，便于重新打开解决窗口
-    // Submit under control (wait until the frame is written); the caller cleans up backups
-    // afterwards so a failed submit keeps them and the resolver can be reopened
-    try {
-      await this.plugin.websocket.SendMessage("NoteModify", data);
-    } catch (err) {
-      this.plugin.fileHashManager?.clearResolvedSubmit?.(this.targetPath);
-      throw err;
-    }
-  }
-
   private async applySettingResolution(finalContent: string): Promise<void> {
     const isVirtual = this.plugin.localStorageManager.isVirtualPath(this.targetPath);
     if (isVirtual) {
@@ -172,7 +252,7 @@ export class ConflictResolveModal extends Modal {
 
   // 无基线配置：采用远端是本地动作，不发 SettingModify；暂留则保持冲突冻结。
   private async acceptRemoteSetting() {
-    if (this.resolved) return;
+    if (this.resolved || !this.currentTarget()) return;
     this.resolved = true;
     try {
       const result = await this.plugin.lockManager.withLock(this.targetPath,
@@ -196,7 +276,7 @@ export class ConflictResolveModal extends Modal {
   private async confirmMissingNote(expectedHash: string) {
     const { ConfirmModal } = await import("./confirm-modal");
     const apply = async () => {
-      if (this.resolved) return;
+      if (this.resolved || !this.currentTarget()) return;
       this.resolved = true;
       try {
         const result = await acceptMissingNote(this.plugin, this.targetPath, expectedHash);
@@ -218,7 +298,9 @@ export class ConflictResolveModal extends Modal {
   }
 
   onOpen() {
-    ConflictResolveModal.activePaths.add(this.file.path);
+    this.closed = false;
+    this.viewId++;
+    ConflictResolveModal.activePaths.add(this.targetPath);
     this.containerEl.addClass("note-history-modal");
     this.modalEl.addClass("conflict-resolve-modal");
     if (Platform.isMobile) {
@@ -231,6 +313,14 @@ export class ConflictResolveModal extends Modal {
     titleEl.createDiv({ cls: "title-path", text: ` - ${this.targetPath}` });
 
     const container = contentEl.createDiv({ cls: "conflict-resolve-container" });
+
+    const isNote = this.kind === "note";
+    if ((isNote && needsSections(this.baseContent, this.localContent, this.serverContent)) ||
+        (!isNote && this.kind !== "setting") || invalidNoteText(this.localContent) ||
+        invalidNoteText(this.serverContent) || invalidNoteText(this.baseContent)) {
+      void this.openSections(container);
+      return;
+    }
 
     // Render description bar // 渲染描述文案栏
     // 缺少共同祖先时不能用“对比 Base”的措辞，否则用户会误以为空文本就是真实祖先
@@ -262,7 +352,7 @@ export class ConflictResolveModal extends Modal {
       ($("ui.conflict.use_local") || "使用本地->"),
       () => {
         if (this.editorEl) {
-          this.editorEl.value = this.localContent;
+          this.editorEl.value = this.editorSource = this.localContent;
           this.editorEl.dispatchEvent(new Event("input"));
           this.triggerFlashEffect();
         }
@@ -285,7 +375,7 @@ export class ConflictResolveModal extends Modal {
           return;
         }
         if (this.editorEl) {
-          this.editorEl.value = this.serverContent;
+          this.editorEl.value = this.editorSource = this.serverContent;
           this.editorEl.dispatchEvent(new Event("input"));
           this.triggerFlashEffect();
         }
@@ -304,36 +394,15 @@ export class ConflictResolveModal extends Modal {
       });
     }
 
-    const { textarea, lineNumbers } = this.createEditorColumn(diffWrap);
+    const { textarea, lineNumbers, updateLineNumbers } = this.createEditorColumn(diffWrap);
     this.editorEl = textarea;
 
-    // Mobile tab switcher: insert a tab bar before the diff columns
-    // 移动端 Tab 切换器：在差异列之前插入标签栏，窄屏每次只显示一列
-    const tabBar = container.createDiv({ cls: "conflict-resolve-tab-bar" });
-    container.insertBefore(tabBar, diffWrap);
-
-    const colEls = Array.from(diffWrap.children) as HTMLElement[];
-    const tabLabels = [
-      $("ui.conflict.local_title") || "本地版本",
-      $("ui.conflict.server_title") || "远端版本",
-      $("ui.conflict.final_title") || "解决冲突内容",
-    ];
-    const tabBtns: HTMLElement[] = [];
-
-    const setActiveTab = (idx: number) => {
-      tabBtns.forEach((btn, i) => btn.toggleClass("is-active", i === idx));
-      colEls.forEach((col, i) => col.toggleClass("tab-active", i === idx));
-    };
-
-    tabLabels.forEach((label, idx) => {
-      const btn = tabBar.createEl("button", { text: label, cls: "conflict-tab-btn" });
-      tabBtns.push(btn);
-      btn.onClickEvent(() => setActiveTab(idx));
+    let alignActiveHunk: (() => void) | undefined;
+    const { tabBar } = this.createTabs(container, diffWrap, () => {
+      if (alignActiveHunk) window.requestAnimationFrame(alignActiveHunk);
     });
-
-    // Default: show the editor column (right, index 2) so user can immediately edit
-    // 默认激活右侧编辑列，用户可直接开始编辑
-    setActiveTab(2);
+    // The mobile editor has zero-height rows until its panel becomes visible.
+    updateLineNumbers();
 
     // 差异块定位与上下跳转：打开弹窗后自动滚动到第一个差异行，长笔记无需手工翻找
     // Diff hunk navigation: auto-scroll to the first diff line on open and allow prev/next jumps
@@ -354,7 +423,7 @@ export class ConflictResolveModal extends Modal {
       });
 
       const scrollColumnToLine = (scrollEl: HTMLDivElement, lineIndex: number) => {
-        if (lineIndex < 0 || lineIndex >= scrollEl.children.length) return;
+        if (!scrollEl.clientHeight || lineIndex < 0 || lineIndex >= scrollEl.children.length) return;
         const child = scrollEl.children[lineIndex] as HTMLElement;
         if (!child) return;
         scrollEl.scrollTop = Math.max(0, child.offsetTop - 48);
@@ -372,7 +441,7 @@ export class ConflictResolveModal extends Modal {
         activeSource = null;
         if (anchor.localIndex >= 0) scrollColumnToLine(localScrollEl, anchor.localIndex);
         if (anchor.remoteIndex >= 0) scrollColumnToLine(remoteScrollEl, anchor.remoteIndex);
-        if (anchor.editorLineNumber !== undefined && anchor.editorLineNumber >= 1) {
+        if (textarea.clientHeight && anchor.editorLineNumber !== undefined && anchor.editorLineNumber >= 1) {
           const editorChild = lineNumbers.children[anchor.editorLineNumber - 1] as HTMLElement | undefined;
           if (editorChild) {
             textarea.scrollTop = Math.max(0, editorChild.offsetTop - 48);
@@ -384,11 +453,14 @@ export class ConflictResolveModal extends Modal {
       prevBtn.onClickEvent(() => jumpToHunk(currentHunkIdx - 1));
       nextBtn.onClickEvent(() => jumpToHunk(currentHunkIdx + 1));
 
-      window.requestAnimationFrame(() => jumpToHunk(0));
+      // 隐藏列没有可测行高。等切换后的布局生效，再将新列定位到当前差异。
+      alignActiveHunk = () => jumpToHunk(currentHunkIdx);
+      window.requestAnimationFrame(alignActiveHunk);
     }
 
     const scrollContainers = [localScrollEl, remoteScrollEl, textarea];
     let activeSource: HTMLElement | null = null;
+    const singleColumn = () => tabBar.clientHeight > 0;
 
     // Helper to force sync all scroll containers to top or bottom edges
     // 边缘同步的快速处理辅助函数，用来解决首尾有大段差异行时，单纯依靠行映射查找无法滚到顶部/底部死角的问题
@@ -440,6 +512,7 @@ export class ConflictResolveModal extends Modal {
 
     // 1. Scroll Left Column // 滚动左栏
     localScrollEl.addEventListener("scroll", () => {
+      if (singleColumn()) return;
       if (activeSource && activeSource !== localScrollEl) return;
       if (!activeSource) activeSource = localScrollEl;
 
@@ -487,6 +560,7 @@ export class ConflictResolveModal extends Modal {
 
     // 2. Scroll Middle Column // 滚动中栏
     remoteScrollEl.addEventListener("scroll", () => {
+      if (singleColumn()) return;
       if (activeSource && activeSource !== remoteScrollEl) return;
       if (!activeSource) activeSource = remoteScrollEl;
 
@@ -539,6 +613,7 @@ export class ConflictResolveModal extends Modal {
       // Sync its own line numbers column // 同步滚动右栏自己左侧的行号条
       lineNumbers.scrollTop = textarea.scrollTop;
 
+      if (singleColumn()) return;
       if (activeSource && activeSource !== textarea) return;
       if (!activeSource) activeSource = textarea;
 
@@ -572,6 +647,322 @@ export class ConflictResolveModal extends Modal {
       }
     });
 
+    this.createActions(container, () => this.kind === "note" ? restoreBreaks(this.editorSource, textarea.value) : textarea.value);
+  }
+
+  private async openSections(container: HTMLElement) {
+    const view = this.viewId;
+    container.addClass("fns-long-merge");
+    const status = container.createDiv({ cls: "conflict-resolve-desc", attr: { role: "status" } });
+    status.setText($("ui.long_merge.loading"));
+    const cancel = container.createEl("button", { text: $("ui.button.cancel") });
+    cancel.onClickEvent(() => this.close());
+    const cancelled = () => this.closed || view !== this.viewId;
+    const absent = this.missingNoteHash !== undefined || this.serverDeleted;
+    const plan = this.kind === "note" && (this.baseContent.length > NOTE_LIMIT || !invalidNoteText(this.baseContent))
+      ? await planSections(this.localContent, absent ? "" : this.serverContent, cancelled)
+      : { reason: "binary" as const };
+    if (!plan || cancelled()) return;
+    if (!this.currentTarget()) {
+      status.setText($("ui.long_merge.stale"));
+      return;
+    }
+    if (this.baseMissing && this.missingNoteHash === undefined) {
+      container.createDiv({ cls: "conflict-resolve-base-missing-badge", text: $("ui.conflict.base_missing_badge") });
+    }
+    if ("reason" in plan && plan.reason === "binary") {
+      status.setText($("ui.long_merge.binary"));
+      return;
+    }
+    if (absent || "reason" in plan) {
+      // Never display a tombstone / an unavailable body as selectable empty text.
+      const pages = container.createDiv({ cls: "fns-long-pages" });
+      this.createReader(pages, $("ui.conflict.local_title"), this.localContent);
+      if (absent) {
+        status.setText((this.serverDeleted ? $("ui.conflict.reason_remote_deleted") : $("ui.conflict.reason_server_missing")) +
+          " · " + $("ui.long_merge.keep_local"));
+        cancel.remove();
+        if (this.missingNoteHash !== undefined) {
+          const hash = this.missingNoteHash;
+          container.createEl("button", { text: $("ui.conflict.accept_missing_note") })
+            .onClickEvent(() => { if (this.currentTarget() && !this.resolved) void this.confirmMissingNote(hash); });
+        }
+        this.createActions(container, () => this.localContent);
+      } else if ("reason" in plan) {
+        status.setText(plan.reason === "line" ? $("ui.long_merge.line") : plan.reason === "size"
+          ? $("ui.long_merge.size") : $("ui.long_merge.ambiguous"));
+        this.createReader(pages, $("ui.conflict.server_title"), this.serverContent);
+      }
+      return;
+    }
+    cancel.remove();
+    status.setText($("ui.long_merge.help"));
+    this.createSectionEditor(container, plan, status);
+  }
+
+  /** Read-only pages are display cuts, never inputs to the merge model. */
+  private createReader(container: HTMLElement, title: string, text: string) {
+    const col = container.createDiv({ cls: "fns-long-reader" });
+    const nav = col.createDiv({ cls: "conflict-diff-nav" });
+    nav.createEl("strong", { text: title });
+    const prev = nav.createEl("button", { text: $("ui.long_merge.prev_page") });
+    const counter = nav.createSpan({ attr: { role: "status" } });
+    const next = nav.createEl("button", { text: $("ui.long_merge.next_page") });
+    const content = col.createEl("pre", { cls: "fns-long-text", attr: { tabindex: "0", "aria-label": title } });
+    let index = 0;
+    const render = () => {
+      const page = readPage(text, index);
+      content.setText(page.text);
+      content.scrollTop = 0;
+      counter.setText((index + 1) + " / " + page.total + (index + 1 === page.total ? " · " + this.ending(text) : ""));
+      prev.disabled = index === 0;
+      next.disabled = index + 1 >= page.total;
+    };
+    prev.onClickEvent(() => { if (!prev.disabled) { index--; render(); } });
+    next.onClickEvent(() => { if (!next.disabled) { index++; render(); } });
+    render();
+  }
+
+  private ending(value: string) {
+    if (!value) return $("ui.long_merge.empty");
+    return value.endsWith("\r\n") ? "CRLF" : value.endsWith("\n") ? "LF" : value.endsWith("\r") ? "CR" : $("ui.long_merge.no_break");
+  }
+
+  private createSectionEditor(container: HTMLElement, plan: Extract<SectionPlan, { sections: MergeSection[] }>, status: HTMLElement) {
+    const { sections, changes } = plan;
+    const form = container.createDiv({ cls: "fns-long-form" });
+    const nav = form.createDiv({ cls: "conflict-diff-nav" });
+    const prev = nav.createEl("button", { text: $("ui.long_merge.prev") });
+    const count = nav.createSpan({ attr: { role: "status" } });
+    const next = nav.createEl("button", { text: $("ui.long_merge.next") });
+    const prevChange = nav.createEl("button", { text: $("ui.conflict.prev_diff") });
+    const nextChange = nav.createEl("button", { text: $("ui.conflict.next_diff") });
+    const wrap = form.createDiv({ cls: "conflict-resolve-diff-wrap" });
+    const column = (title: string) => {
+      const col = wrap.createDiv({ cls: "conflict-diff-col" });
+      const header = col.createDiv({ cls: "conflict-col-header" });
+      header.createEl("strong", { text: title });
+      const label = col.createDiv({ cls: "fns-long-label" });
+      return { col, header, label };
+    };
+    const sides = (["local", "remote"] as const).map(side => {
+      const title = side === "local" ? $("ui.conflict.local_title") : $("ui.conflict.server_title");
+      const { col, header, label } = column(title);
+      const apply = header.createEl("button", { text: side === "local" ? $("ui.long_merge.use_local") : $("ui.long_merge.use_remote") });
+      const text = col.createEl("pre", { cls: "fns-long-text", attr: { tabindex: "0", "aria-label": title } });
+      return { side, label, apply, text };
+    });
+    const title = $("ui.conflict.final_title");
+    const { col, header, label } = column(title);
+    const undo = header.createEl("button", { text: $("ui.long_merge.draft") });
+    const editor = col.createEl("textarea", { cls: "fns-long-text", attr: { "aria-label": title } });
+    const { setActiveTab } = this.createTabs(form, wrap);
+    const actions = form.createDiv({ cls: "conflict-resolve-actions" });
+    const review = actions.createEl("button", { text: $("ui.long_merge.review"), cls: "mod-cta" });
+    actions.createEl("button", { text: $("ui.button.cancel") }).onClickEvent(() => this.close());
+
+    let index = changes[0] ?? 0;
+    let size = this.localContent.length;
+    let invalid = false;
+    const showChoice = () => {
+      const part = sections[index];
+      const source = part.merged === part.local ? $("ui.conflict.local_title") :
+        part.merged === part.remote ? $("ui.conflict.server_title") : $("ui.long_merge.edited");
+      label.setText(source + " · " + this.ending(part.merged));
+      undo.disabled = part.draft === undefined || part.draft === part.merged || invalid;
+      review.disabled = invalid;
+      for (const item of sides) item.apply.disabled = invalid;
+      prev.disabled = invalid || index === 0;
+      next.disabled = invalid || index + 1 === sections.length;
+      prevChange.disabled = nextChange.disabled = invalid || changes.length === 0;
+      editor.setAttribute("aria-invalid", String(invalid));
+    };
+    const render = () => {
+      const part = sections[index];
+      const change = changes.indexOf(index);
+      const mark = change < 0 ? $("ui.long_merge.same") : $("ui.conflict.diff_position", { current: change + 1, total: changes.length });
+      count.setText((index + 1) + " / " + sections.length + " · " + mark);
+      for (const item of sides) {
+        const source = part[item.side];
+        const line = item.side === "local" ? part.localLine : part.remoteLine;
+        item.label.setText($("ui.long_merge.start", { line }) + " · " + this.ending(source));
+        item.text.setText(source);
+        item.text.scrollTop = 0;
+      }
+      editor.value = part.merged.replace(/\r\n?/g, "\n");
+      editor.scrollTop = 0;
+      showChoice();
+    };
+    const setValue = (raw: string, manual: boolean) => {
+      const part = sections[index];
+      const nextSize = size - part.merged.length + raw.length;
+      if (raw.length > EDIT_LIMIT || nextSize > NOTE_LIMIT || invalidNoteText(raw)) {
+        if (!manual) {
+          new Notice($("ui.long_merge.edit_limit"));
+          return;
+        }
+        if (!invalid) status.setText($("ui.long_merge.edit_limit"));
+        invalid = true;
+        showChoice();
+        return;
+      }
+      if (invalid) status.setText($("ui.long_merge.help"));
+      invalid = false;
+      size = nextSize;
+      part.merged = raw;
+      if (manual) {
+        part.draft = raw;
+        showChoice();
+      } else {
+        render();
+        setActiveTab(2);
+        editor.focus();
+      }
+    };
+    editor.addEventListener("input", () => {
+      const value = editor.value;
+      setValue(value.length > EDIT_LIMIT ? value : restoreBreaks(sections[index].merged, value), true);
+    });
+    for (const item of sides) {
+      item.apply.onClickEvent(() => { if (!invalid) setValue(sections[index][item.side], false); });
+    }
+    undo.onClickEvent(() => {
+      const draft = sections[index].draft;
+      if (draft !== undefined && !invalid) setValue(draft, false);
+    });
+    const move = (target: number) => {
+      if (invalid || target < 0 || target >= sections.length) return;
+      index = target;
+      render();
+    };
+    prev.onClickEvent(() => move(index - 1));
+    next.onClickEvent(() => move(index + 1));
+    prevChange.onClickEvent(() => {
+      const i = changes.findIndex(n => n >= index);
+      move(changes[i <= 0 ? changes.length - 1 : i - 1] ?? index);
+    });
+    nextChange.onClickEvent(() => move(changes.find(n => n > index) ?? changes[0] ?? index));
+    review.onClickEvent(() => {
+      if (invalid || this.resolved) return;
+      // Freeze exactly what the user will inspect. The submit path never reads
+      // the currently visible textarea/page as if it were the entire document.
+      // An edited blank line immediately after a CR must stay a second
+      // newline. Unedited cuts (always complete lines) never need this.
+      let previousCR = false;
+      const merged = sections.map(part => {
+        const text = part.merged;
+        if (!text) return "";
+        const separate = previousCR && text.startsWith("\n");
+        previousCR = text.endsWith("\r");
+        return separate ? "\r" + text : text;
+      }).join("");
+      if (merged.length > NOTE_LIMIT) {
+        new Notice($("ui.long_merge.edit_limit"));
+        return;
+      }
+      form.addClass("fns-long-hidden");
+      const preview = container.createDiv({ cls: "fns-long-form" });
+      status.setText($("ui.long_merge.preview"));
+      this.createReader(preview, title, merged);
+      const back = preview.createEl("button", { text: $("ui.long_merge.back") });
+      back.onClickEvent(() => {
+        if (this.resolved) return;
+        preview.remove();
+        form.removeClass("fns-long-hidden");
+        status.setText($("ui.long_merge.help"));
+        review.focus();
+      });
+      this.createActions(preview, () => merged);
+      back.focus();
+    });
+    render();
+  }
+
+  private createTabs(container: HTMLElement, diffWrap: HTMLElement, onSelect?: () => void) {
+    // Compact tab switcher for narrow windows and mobile: insert a tab bar before the diff columns
+    // 窄屏与移动端标签切换器：在差异列之前插入标签栏，窄屏每次只显示一列
+    const tabBar = container.createDiv({
+      cls: "conflict-resolve-tab-bar",
+      attr: {
+        role: "tablist",
+        "aria-label": $("ui.conflict.tabs_label") || "版本切换",
+      },
+    });
+    container.insertBefore(tabBar, diffWrap);
+
+    const colEls = Array.from(diffWrap.children) as HTMLElement[];
+    const tabLabels = [
+      $("ui.conflict.local_title") || "本地版本",
+      $("ui.conflict.server_title") || "远端版本",
+      $("ui.conflict.final_title") || "解决冲突内容",
+    ];
+    const tabBtns: HTMLElement[] = [];
+    const idPrefix = `conflict-resolve-${++conflictResolveModalSeq}`;
+    const tabIds = colEls.map((_, idx) => `${idPrefix}-tab-${idx}`);
+    const panelIds = colEls.map((_, idx) => `${idPrefix}-panel-${idx}`);
+
+    // Wide screens keep all three columns visible. Only the narrow-screen CSS hides
+    // inactive columns, so never mark them aria-hidden here.
+    // 宽屏三栏始终可见，仅窄屏样式通过 display 隐藏非当前列，不设置 aria-hidden。
+    colEls.forEach((col, idx) => {
+      col.setAttribute("role", "tabpanel");
+      col.id = panelIds[idx];
+      col.setAttribute("aria-labelledby", tabIds[idx]);
+    });
+
+    const setActiveTab = (idx: number, options: { focus?: boolean } = {}) => {
+      const nextIdx = ((idx % tabBtns.length) + tabBtns.length) % tabBtns.length;
+      tabBtns.forEach((btn, i) => {
+        const active = i === nextIdx;
+        btn.toggleClass("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+        btn.tabIndex = active ? 0 : -1;
+      });
+      colEls.forEach((col, i) => col.toggleClass("tab-active", i === nextIdx));
+      if (options.focus) tabBtns[nextIdx]?.focus();
+      onSelect?.();
+    };
+
+    tabLabels.forEach((label, idx) => {
+      const btn = tabBar.createEl("button", {
+        text: label,
+        cls: "conflict-tab-btn",
+        attr: {
+          type: "button",
+          role: "tab",
+          id: tabIds[idx],
+          "aria-selected": "false",
+          "aria-controls": panelIds[idx],
+          tabindex: "-1",
+        },
+      });
+      tabBtns.push(btn);
+      btn.onClickEvent(() => setActiveTab(idx));
+      btn.addEventListener("keydown", (e: KeyboardEvent) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabBtns.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabBtns.length - 1;
+        else if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          setActiveTab(idx);
+          return;
+        }
+        if (nextIdx !== -1) {
+          e.preventDefault();
+          setActiveTab(nextIdx, { focus: true });
+        }
+      });
+    });
+
+    // Default: show the editor column (right, index 2) so user can immediately edit
+    // 默认激活右侧编辑列，用户可直接开始编辑
+    setActiveTab(2);
+    return { tabBar, setActiveTab };
+  }
+
+  private createActions(container: HTMLElement, read: () => string) {
     // Bottom Actions // 底部功能按钮行
     const actionEl = container.createDiv({ cls: "conflict-resolve-actions" });
 
@@ -582,11 +973,19 @@ export class ConflictResolveModal extends Modal {
     });
     resolveBtn.onClickEvent(async () => {
       if (this.resolved) return;
+      if (!this.currentTarget()) {
+        new Notice($("ui.long_merge.stale"));
+        return;
+      }
       // 只读模式下冲突处置会上传/改远端：整体拒绝，先于任何本地覆盖（含配置写回与备份清理）
       // In read-only mode conflict resolution would upload / change the remote: reject it before
       // any local overwrite (including the config write-back and backup cleanup)
       if (readonlyResolutionBlocked(this.plugin)) {
         new Notice($("ui.conflict.readonly_blocked") || "只读同步模式已开启，请先关闭后再处理冲突");
+        return;
+      }
+      if (this.kind === "note" && !this.canSubmitNote()) {
+        new Notice($("ui.long_merge.unavailable"));
         return;
       }
       this.resolved = true;
@@ -597,10 +996,11 @@ export class ConflictResolveModal extends Modal {
       const loaderSpan = resolveBtn.createSpan({ cls: "fns-btn-loader" });
       setIcon(loaderSpan, "loader-2");
       resolveBtn.prepend(loaderSpan);
+      if (this.kind === "note") resolveBtn.setAttribute("aria-busy", "true");
 
       try {
         // Use raw textarea content directly — no diff markup to clean // 直接使用编辑器纯文本，无需清洗差异标记
-        const finalContent = this.editorEl.value;
+        const finalContent = read();
 
         if (this.kind === "setting") {
           await this.applySettingResolution(finalContent);
@@ -608,21 +1008,17 @@ export class ConflictResolveModal extends Modal {
           return;
         }
 
-        await this.submitResolvedNote(finalContent);
-
-        // 清理本地 conflict-notes 中的备份文件（含阶段 B 的元数据与本地侧备份）
-        // Clean up conflict-notes backups, including the stage-B metadata and local-side copy
-        try {
-          await removeConflictBackups(this.plugin, this.targetPath);
-        } catch (e) {
-          console.error("Failed to clean up conflict-notes files on resolve:", e);
+        if (await this.submitResolvedNote(finalContent)) {
+          this.close();
+          return;
         }
-
-        this.close();
-      } catch (err) {
-        console.error("Failed to resolve conflict:", err);
+        if (!this.closed) new Notice($("ui.long_merge.stale"));
+      } catch {
+        if (!this.closed) new Notice($("ui.conflict.action_failed"));
+      } finally {
         this.resolved = false;
         loaderSpan.remove();
+        resolveBtn.setAttribute("aria-busy", "false");
         resolveBtn.disabled = false;
         cancelBtn.disabled = false;
       }
@@ -777,7 +1173,7 @@ export class ConflictResolveModal extends Modal {
    * Creates the editable merged-content column (right column) with Use-Local/Use-Remote shortcuts.
    * 创建最终合并内容编辑列（右栏），支持一键填入本地/云端内容。
    */
-  private createEditorColumn(parent: HTMLElement): { textarea: HTMLTextAreaElement, lineNumbers: HTMLDivElement } {
+  private createEditorColumn(parent: HTMLElement) {
     const col = parent.createDiv({ cls: "conflict-diff-col" });
 
     // Header // 标题栏
@@ -837,12 +1233,12 @@ export class ConflictResolveModal extends Modal {
 
     // Update numbers on input change // 当输入改变时更新行号
     textarea.addEventListener("input", updateLineNumbers);
-    updateLineNumbers();
 
     // Trigger update on resize to recalculate line wraps if window size changes
     // 监听模态框大小改变，重算换行高度，防止放大拉伸后行号高低不对称
     if (typeof ResizeObserver !== "undefined") {
       const observer = new ResizeObserver(() => {
+        if (!textarea.clientHeight) return;
         updateLineNumbers();
         // Keep scroll synced after resize
         lineNumbers.scrollTop = textarea.scrollTop;
@@ -862,7 +1258,7 @@ export class ConflictResolveModal extends Modal {
       };
     }
 
-    return { textarea, lineNumbers };
+    return { textarea, lineNumbers, updateLineNumbers };
   }
 
   /**
@@ -885,7 +1281,10 @@ export class ConflictResolveModal extends Modal {
   }
 
   onClose() {
-    ConflictResolveModal.activePaths.delete(this.file.path);
+    this.closed = true;
+    this.pendingAck?.cancel();
+    this.viewId++;
+    ConflictResolveModal.activePaths.delete(this.targetPath);
     this.contentEl.empty();
   }
 }
@@ -907,6 +1306,19 @@ export function collectDiffHunkAnchors(
   const anchors: DiffHunkAnchor[] = [];
   const seenRemote = new Set<number>();
 
+  // 替换块可能以删除行开头，删除行在结果编辑器中没有行号。
+  // 定位到同一位置的首个保留/新增行；末尾纯删除则使用最后一行。
+  const editorLineAt = (index: number) => {
+    if (index < 0) return undefined;
+    for (let i = index; i < localDiffLines.length; i++) {
+      if (localDiffLines[i].lineNumber !== undefined) return localDiffLines[i].lineNumber;
+    }
+    for (let i = index - 1; i >= 0; i--) {
+      if (localDiffLines[i].lineNumber !== undefined) return localDiffLines[i].lineNumber;
+    }
+    return undefined;
+  };
+
   let inLocalHunk = false;
   for (let i = 0; i < localDiffLines.length; i++) {
     const line = localDiffLines[i];
@@ -924,7 +1336,7 @@ export function collectDiffHunkAnchors(
         anchors.push({
           localIndex: i,
           remoteIndex: remoteIdx,
-          editorLineNumber: line.lineNumber,
+          editorLineNumber: editorLineAt(i),
         });
       }
     } else {
@@ -946,7 +1358,6 @@ export function collectDiffHunkAnchors(
         if (localIdx === -1 && j < localDiffLines.length) {
           localIdx = j;
         }
-        const localMatch = localIdx >= 0 ? localDiffLines[localIdx] : undefined;
         const overlapsExisting = anchors.some(a =>
           (localIdx >= 0 && Math.abs(a.localIndex - localIdx) <= 1) ||
           (a.remoteIndex >= 0 && Math.abs(a.remoteIndex - j) <= 1)
@@ -955,7 +1366,7 @@ export function collectDiffHunkAnchors(
           anchors.push({
             localIndex: localIdx,
             remoteIndex: j,
-            editorLineNumber: localMatch?.lineNumber ?? line.lineNumber,
+            editorLineNumber: editorLineAt(localIdx) ?? line.lineNumber,
           });
         }
       }
@@ -990,8 +1401,8 @@ export interface DiffLine {
  * @param newText - New version text // 新版本文本
  */
 export function computeDiffLines(oldText: string, newText: string): DiffLine[] {
-  const oldLines = oldText.split(/\r?\n/);
-  const newLines = newText.split(/\r?\n/);
+  const oldLines = oldText.split(/\r\n?|\n/);
+  const newLines = newText.split(/\r\n?|\n/);
   const M = oldLines.length;
   const N = newLines.length;
 
@@ -1006,9 +1417,7 @@ export function computeDiffLines(oldText: string, newText: string): DiffLine[] {
   // 对大型附件（如较大的 drawio 图、JSON 导出）会长时间卡住弹窗甚至耗尽内存。
   // 当输入超过安全阈值时跳过差异计算并返回空数组，createDiffColumn 会改为渲染提示，
   // 用户仍可「使用本地/使用远端」或手动编辑来解决冲突。
-  const MAX_LINES_PER_SIDE = 4000;
-  const MAX_DP_CELLS = 1_000_000;
-  if (M > MAX_LINES_PER_SIDE || N > MAX_LINES_PER_SIDE || M * N > MAX_DP_CELLS) {
+  if (M > DIFF_LINES || N > DIFF_LINES || M * N > DIFF_CELLS) {
     return [];
   }
 

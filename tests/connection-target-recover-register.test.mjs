@@ -1,3 +1,4 @@
+import { connectionModules, mockAppStorage } from "./ux-connection-transaction.test.mjs";
 // R2-B01：分叉阻断 unRegister(true) 置 isRegister=false 后，确认目标成功必须能真正重新注册且只一次。
 // 旧实现 reloadServices 以 isRegister 为门 → 阻断后永不注册。修复只落在 main.ts 的调用判断：
 // register() 本身无 isRegister 门（菜单「启用同步」等调用方已表达连接意图）；reloadServices 区分
@@ -279,7 +280,9 @@ const helpersStub = new Proxy({
   showSyncNotice: noop, setLogEnabled: noop,
 }, { get: (t, k) => k in t ? t[k] : noopProxy });
 const { detectConnectionDivergence } = loadTs('src/lib/settings/connection_divergence.ts', {}, {}, { strict: false });
+const connModules = connectionModules(helpersStub);
 const main = loadTs('src/main.ts', new Proxy({}, { get: (_, id) => {
+  if (id in connModules) return connModules[id];
   if (id === 'obsidian') return { Plugin: class {}, Platform: {}, normalizePath: x => x };
   if (id.includes('helpers')) return helpersStub;
   if (id.includes('connection_divergence')) return { detectConnectionDivergence };
@@ -304,7 +307,7 @@ function makePlugin(initialRegister) {
   p.runtimeConfig = { runApi: '', runWsApi: '', wsSettingChange: false, connectionScope: '' };
   p.syncState = { activeSyncContext: null, pendingSyncType: null, pendingFullIntent: null,
     clearFullIntent() { this.pendingFullIntent = null; } };
-  p.websocket = {
+  p.websocket = { drainDispatched: async () => true,
     isRegister: initialRegister,
     userDisabledSync: false, // 只有菜单显式禁用才置位；保护性断开不得冒充
     unRegister: force => { if (force) { p.websocket.isRegister = false; calls.unregisterForced.push(force); } },
@@ -315,6 +318,8 @@ function makePlugin(initialRegister) {
   p.updateStatusBar = noop;
   p.retryQueue = { entries: [], clear() { this.entries = []; } };
   p.localStorageManager = { getMetadata: k => store.ls[k] ?? '', getInternalExcludes: () => [], setInternalExcludes: noop, clearSyncTime: noop };
+  mockAppStorage(p.app);
+  p.localStorageManager.setMetadata = (k, v) => { store.ls[k] = v; };
   p.settings = {};
   p.loadData = async () => store.data ? JSON.parse(JSON.stringify(store.data)) : null;
   p.saveData = async data => { store.data = JSON.parse(JSON.stringify(data)); };

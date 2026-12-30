@@ -318,14 +318,16 @@ for (const [label, data] of [
 {
   const { manager, client, syncState } = makeManagerFixture();
   client.options.onOpen(client);
-  authenticate(client);
+  authenticate(client, { largeFileConflictUpload: true });
   await settle();
+  assert.equal(syncState.largeFileConflictUpload, true);
   clientInfoReply(client, { syncBaselineVersion: 1, syncRoundReport: true });
   await settle();
   assert.equal(manager.reportSyncRoundDone("round-a"), true);
   assert.equal(client.jsonSent.length, 1);
 
   client.options.onClose(client, 1006, "closed");
+  assert.equal(syncState.largeFileConflictUpload, false);
   assert.equal(manager.reportSyncRoundDone("round-a"), false, "disconnect clears capability");
   assert.equal(syncState.negotiatedSyncBaselineVersion, 0, "baseline reset on disconnect is unchanged");
   assert.equal(client.jsonSent.length, 1);
@@ -333,6 +335,7 @@ for (const [label, data] of [
   client.options.onOpen(client);
   authenticate(client);
   await settle();
+  assert.equal(syncState.largeFileConflictUpload, false, "旧端不能继承上一连接的大附件冲突提交能力");
   assert.equal(manager.reportSyncRoundDone("round-a"), false, "new connection needs a fresh ClientInfo reply");
   clientInfoReply(client, { syncBaselineVersion: 1, syncRoundReport: true });
   await settle();

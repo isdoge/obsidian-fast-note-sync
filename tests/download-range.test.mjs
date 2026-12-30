@@ -751,7 +751,7 @@ const chunkFiles = (f) => [...f.disk.files.keys()].filter(k => /\/\d+\.bin$/.tes
     });
     plugin.websocket.unRegister = noop;
     plugin.websocket.isRegister = false;
-    const reloadScope = { RuntimeConfig, clearRangeResume: (p) => ops.testClearResume(p), dump: (...a) => void a, setLogEnabled: noop, window: { setTimeout: () => 1, clearTimeout: noop } };
+    const reloadScope = { SyncLogManager: { getInstance: () => ({ currentScope: () => 1 }) }, RuntimeConfig, clearRangeResume: (p) => ops.testClearResume(p), dump: (...a) => void a, setLogEnabled: noop, window: { setTimeout: () => 1, clearTimeout: noop } };
     const m = { exports: {} };
     vm.runInNewContext(compile(`class Host {\n${methods.reloadServices}\n${methods.updateRuntimeApi}\n}\nexports.Host = Host;`), {
       module: m, exports: m.exports, ...reloadScope,

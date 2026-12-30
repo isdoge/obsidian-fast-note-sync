@@ -136,3 +136,13 @@ function makePlugin() {
 }
 
 console.log("PASS: a failed conflict metadata write never enters the conflict set");
+
+// A pending write whose owner changed must not freeze the new target or touch the next file.
+{
+ const {plugin}=makePlugin();let writes=0;
+ plugin.app.vault.adapter.write=async()=>{writes++;plugin.settings.api='changed'};
+ plugin.pendingNoteModifies.set('a.md','new');
+ assert.equal(await store.storeSyncConflict(plugin,{kind:'note',path:'a.md',serverContent:String(1),baseContent:String(2),baseHash:'base'}),false);
+ assert.equal(writes,1);assert.equal(plugin.pendingNoteModifies.get('a.md'),'new');
+ assert.equal(plugin.syncState.conflictedPaths.size,0);
+}

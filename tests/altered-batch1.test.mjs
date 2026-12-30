@@ -247,7 +247,13 @@ function loadTsModule(relPath, requireStub, extraGlobals = {}) {
     if (id === "obsidian") return { ItemView: class {}, moment: () => ({ format: () => "" }), Platform: {}, normalizePath: (p) => p };
     if (id === "react-dom/client") return { createRoot: () => ({}) };
     if (id === "react") return {};
-    if (id === "../lib/sync/sync_log_manager") return { SyncLogManager: {} };
+    if (id === "../lib/sync/sync_log_manager") return loadTsModule("src/lib/sync/sync_log_manager.ts", (dep) => {
+      if (["obsidian", "../utils/helpers", "../utils/redact_log", "../../i18n/lang", "../utils/sync_diagnostics"].includes(dep)) return {};
+      throw new Error(`Unexpected dependency of log behavior: ${dep}`);
+    });
+    if (["../lib/utils/redact_log", "../lib/ui/log_rows", "../lib/ui/log_actions", "./sync-health-modal"].includes(id)) return {};
+    if (id === "../lib/ui/log_labels" || id === "../lib/sync/conflict_store") return {};
+    if (id === "../lib/ui/menu_toggle") return loadTsModule("src/lib/ui/menu_toggle.ts", () => { throw new Error("unexpected menu dependency"); });
     if (id === "../lib/sync/operator") return { retrySingleFile: async () => false };
     if (id === "../lib/utils/helpers") return { findPortableInvalidFileNameChars: () => [], getPathBaseName: (p) => p };
     if (id === "./confirm-modal") return { ConfirmModal: class {} };
@@ -264,6 +270,10 @@ function loadTsModule(relPath, requireStub, extraGlobals = {}) {
   assert.equal(classifyLogBehavior({ action: "FileRename", type: "receive" }), "rename");
   assert.equal(classifyLogBehavior({ action: "NoteSyncModify", type: "receive" }), "download");
   assert.equal(classifyLogBehavior({ action: "NoteModify", type: "send" }), "upload");
+  assert.equal(classifyLogBehavior({ action: "FileUploadAck", type: "receive" }), "upload");
+  assert.equal(classifyLogBehavior({ action: "SettingModifyAck", type: "receive" }), "upload");
+  assert.equal(classifyLogBehavior({ action: "FolderSyncModify", type: "receive" }), "download");
+  assert.equal(classifyLogBehavior({ action: "SyncRoundDone", type: "send" }), "other");
 
   assert.equal(isAbnormalLog({ status: "success", category: "note" }), false);
   assert.equal(isAbnormalLog({ status: "error", category: "note" }), true);
@@ -274,6 +284,8 @@ function loadTsModule(relPath, requireStub, extraGlobals = {}) {
 // 5. Conflict modal diff hunk anchor detection
 {
   const { collectDiffHunkAnchors } = loadTsModule("src/views/conflict-resolve-modal.ts", (id) => {
+    if (id === "../lib/sync/sync_log_manager") return { SyncLogManager: { getInstance: () => ({ currentScope: () => 1 }) } };
+    if (id === "./long-note-merge") return loadTsModule("src/views/long-note-merge.ts", () => { throw Error("Unexpected dependency"); });
     if (id === "obsidian") return { Modal: class {}, Platform: {}, normalizePath: (p) => p };
     if (id === "../i18n/lang") return { $: (k) => k };
     if (id === "../lib/utils/helpers") return {};

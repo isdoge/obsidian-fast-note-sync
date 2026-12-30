@@ -60,6 +60,17 @@ interface HashCache {
   hash: string;
   mtime: number;
   size: number;
+  /**
+   * 服务端确认那一刻本地字节的完整内容摘要（>15MiB 附件，SHA-256）。
+   * 协议哈希对大附件只采样头/中/尾，非采样区改动采样哈希不变；这个摘要只用于本地校验，
+   * 绝不作为 wire 哈希发送。只能由 Ack / 下载落盘等确认路径写入，扫描路径不得产生。
+   *
+   * Full-content digest of the local bytes at the moment the server confirmed them (>15MiB
+   * attachments, SHA-256). The protocol hash only samples head/middle/tail for large files, so
+   * an edit in a gap leaves it unchanged. This digest is for local verification only and is
+   * never sent on the wire. Only Ack / download landing paths may write it, never scans.
+   */
+  confirmedDigest?: string;
 }
 
 /**
@@ -554,7 +565,8 @@ export class FileHashManager {
             if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
             const rec = v as Record<string, unknown>;
             return typeof rec.hash === "string" && typeof rec.mtime === "number" && Number.isFinite(rec.mtime) &&
-              typeof rec.size === "number" && Number.isFinite(rec.size);
+              typeof rec.size === "number" && Number.isFinite(rec.size) &&
+              (rec.confirmedDigest === undefined || typeof rec.confirmedDigest === "string");
           };
           const isBucketRow = (row: unknown): row is [string, HashCache | null, string | null] =>
             Array.isArray(row) && row.length === 3 &&
@@ -1495,14 +1507,47 @@ export class FileHashManager {
    * 建立/前移服务端确认的基线。只允许在 Ack、远端落盘或内容一致确认后调用。
    * Establish/advance a server-confirmed baseline. Only Ack / remote landing / equality may call this.
    */
-  setConfirmedBaseline(path: string, hash: string, revision: string, mtime: number = 0, size: number = 0, cacheContent = true): void {
+  setConfirmedBaseline(path: string, hash: string, revision: string, mtime: number = 0, size: number = 0, cacheContent = true, digest?: string): void {
     this.ensureBaselineScope();
-    if (cacheContent) this.hashMap.set(path, { hash, mtime, size });
+    if (cacheContent) this.hashMap.set(path, this.cacheEntry(path, hash, mtime, size, digest));
     this.syncHashMap.set(path, hash);
     this.confirmedPaths.add(path);
     if (revision !== "") this.revisions.set(path, revision);
     this.touch(path);
     this.scheduleSave();
+  }
+
+  /**
+   * 写入本地缓存条目，并决定是否保留完整摘要。
+   * 显式传入的 digest 直接采用；未传时只有“同一内容（哈希与大小都相同）”才继承旧摘要，
+   * 内容一变旧摘要立即作废。扫描路径不传 digest 且哈希通常不同，因此不会凭扫描结果产生可信摘要。
+   *
+   * Build a local cache entry, deciding whether the full-content digest survives. An explicit
+   * digest is taken as-is; without one the previous digest is kept only for identical content
+   * (same hash and size) and dropped as soon as the content changes. Scans pass no digest and
+   * normally compute a different hash, so a scan can never mint a trusted digest.
+   */
+  private cacheEntry(path: string, hash: string, mtime: number, size: number, digest?: string): HashCache {
+    const previous = this.hashMap.get(path);
+    const confirmedDigest = digest ?? (previous?.hash === hash && previous.size === size ? previous.confirmedDigest : undefined);
+    return confirmedDigest ? { hash, mtime, size, confirmedDigest } : { hash, mtime, size };
+  }
+
+  /**
+   * 已确认的完整内容摘要（>15MiB 附件）。
+   * 只有服务端确认过（confirmedPaths）、且本地缓存条目的哈希仍等于当前基线时才返回；
+   * 升级自旧版、仅凭内容相等自证的基线没有摘要，返回 undefined，调用方必须按保守策略处理。
+   *
+   * The confirmed full-content digest of a large attachment. Returned only when the server
+   * confirmed this path and the local cache entry still equals the current baseline. Legacy
+   * baselines accepted by content equality alone carry no digest, so callers get undefined and
+   * must fall back to the conservative path.
+   */
+  getConfirmedDigest(path: string): string | undefined {
+    this.ensureBaselineScope();
+    if (!this.confirmedPaths.has(path)) return undefined;
+    const cache = this.hashMap.get(path);
+    return cache && cache.hash === this.syncHashMap.get(path) ? cache.confirmedDigest : undefined;
   }
 
   /**
@@ -1595,10 +1640,10 @@ export class FileHashManager {
   /**
    * 添加或更新单个文件的对齐基准哈希值 (在 Ack 确认或收到推送时调用)
    */
-  setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0, cacheContent = true, revision?: string): void {
+  setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0, cacheContent = true, revision?: string, digest?: string): void {
     this.ensureBaselineScope();
     // A rename confirms the server baseline, not the current local bytes.
-    if (cacheContent) this.hashMap.set(path, { hash, mtime, size });
+    if (cacheContent) this.hashMap.set(path, this.cacheEntry(path, hash, mtime, size, digest));
     else this.hashMap.delete(path);
     const previousHash = this.syncHashMap.get(path);
     this.syncHashMap.set(path, hash);
@@ -1625,7 +1670,7 @@ export class FileHashManager {
     let changed = false;
     for (const [path, hash] of entries) {
       const stat = getStat?.(path);
-      this.hashMap.set(path, { hash, mtime: stat?.mtime || 0, size: stat?.size || 0 });
+      this.hashMap.set(path, this.cacheEntry(path, hash, stat?.mtime || 0, stat?.size || 0));
       this.touch(path);
       changed = true;
     }
@@ -1714,7 +1759,12 @@ export class FileHashManager {
           migratedMap.set(path, { hash: value, mtime: 0, size: 0 });
           needsSave = true;
         } else {
-          migratedMap.set(path, value as HashCache);
+          const entry = value as HashCache;
+          // 完整摘要只接受字符串；旧记录没有这个字段，自然保持无摘要
+          // Only a string digest is accepted; legacy records simply carry none
+          migratedMap.set(path, typeof entry?.confirmedDigest === "string"
+            ? { hash: entry.hash, mtime: entry.mtime, size: entry.size, confirmedDigest: entry.confirmedDigest }
+            : { hash: entry.hash, mtime: entry.mtime, size: entry.size });
         }
       }
 
@@ -1822,6 +1872,7 @@ export class FileHashManager {
     this.confirmedPaths.clear();
     this.revisions.clear();
     this.resolvedSubmits.clear();
+    this.readonlyMissingPaths.clear();
     this.pendingDeleteBaselines.clear();
     const oldBucketMirrors = new Map(this.bucketMirrors);
     this.buckets = undefined;
@@ -1877,7 +1928,10 @@ export class FileHashManager {
     for (const [path, cache] of scanned) {
       const existing = this.hashMap.get(path);
       if (!existing || existing.mtime <= cache.mtime) {
-        this.hashMap.set(path, { hash: cache.hash, mtime: cache.mtime, size: cache.size });
+        // 扫描只刷新哈希/mtime/size；同一内容（哈希与大小相同）的已确认摘要随条目保留，内容变了则作废
+        // A scan only refreshes hash/mtime/size; a confirmed digest survives for identical content and
+        // is dropped once the content changes
+        this.hashMap.set(path, this.cacheEntry(path, cache.hash, cache.mtime, cache.size));
         this.touch(path);
         changed = true;
       }

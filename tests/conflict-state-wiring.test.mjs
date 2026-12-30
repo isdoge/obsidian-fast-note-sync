@@ -76,16 +76,13 @@ function assertClearThenReset(source, label) {
 }
 
 assertClearThenReset(read("src/lib/sync/operator.ts"), "resetSettingSyncTime");
-assertClearThenReset(read("src/main.ts"), "SSO/config import");
-assertClearThenReset(read("src/views/settings-view.tsx"), "apply remote config");
-
-{
-    const settings = read("src/setting.tsx");
-    const resetCalls = settings.match(/await resetConflictRecords\(this\.plugin\)/g) ?? [];
-    assert.ok(resetCalls.length >= 2, "both API/token change handlers clear conflict records");
-    const pairs = settings.match(/clearSyncTime\(\)[\s\S]{0,400}?await resetConflictRecords\(this\.plugin\)/g) ?? [];
-    assert.equal(pairs.length, resetCalls.length, "every sync-time reset in the settings tab clears conflict records");
+// Connection editors must not clear anything themselves. The real coordinator runs
+// the shared reset after save and read-back in ux-connection-transaction.test.mjs.
+for (const rel of ["src/views/settings-view.tsx", "src/setting.tsx"]) {
+    assert.doesNotMatch(read(rel), /clearSyncTime\(|resetConflictRecords\(/, rel + " never clears state during edits");
 }
+assert.match(read("src/main.ts"), /await resetConflictRecords\(this\)/);
+assert.match(read("src/lib/settings/vault_name.ts"), /storage.clearSyncTime\(\)/);
 
 // Baseline scope changes (target switch) in all three storage managers.
 for (const file of [

@@ -31,7 +31,7 @@ function loadModule(relPath, requireStub, globals = {}) {
 }
 
 const helpers = new Proxy({
-  hashContent: (s) => `h:${s}`,
+  hashContent: (s) => `h:${s}`, generateUUID: () => "test", isPathExcluded: () => false, isPathInConfigSyncDirs: () => false,
   hashContentAsync: async (s) => `h:${s}`,
   hashFileAsync: async () => "f",
   hashArrayBuffer: async () => "arr",
@@ -60,10 +60,18 @@ const realResolve = loadModule("src/lib/sync/conflict_resolve.ts", (id) => {
   return {};
 });
 
+const noteOps = loadModule("src/lib/sync/operator_note.ts", id => {
+  if (id === "./sync_log_manager") return { SyncLogManager: { getInstance: () => ({ beginNoteMerge: () => noop }) } };
+  if (id === "../utils/helpers") return helpers;
+  if (id === "obsidian") return { normalizePath: p => p };
+  return {};
+});
 const configModifyCalls = [];
 const cleanupCalls = [];
 const notices = [];
 const { ConflictResolveModal } = loadModule("src/views/conflict-resolve-modal.ts", (id) => {
+  if (id === "../lib/sync/sync_log_manager") return { SyncLogManager: { getInstance: () => ({ currentScope: () => 1, latestForPath: noop }) } };
+  if (id === "./long-note-merge") return loadModule("src/views/long-note-merge.ts", () => { throw Error("Unexpected dependency"); });
   if (id === "obsidian") {
     return {
       App: class {}, Modal: class { constructor(app) { this.app = app; } close() { this.__closed = true; } },
@@ -75,7 +83,12 @@ const { ConflictResolveModal } = loadModule("src/views/conflict-resolve-modal.ts
   if (id === "../lib/utils/helpers") return helpers;
   if (id === "../lib/storage/baseline_scope") return realBaselineScope;
   if (id === "../lib/sync/operator_note") {
-    return { removeConflictBackups: async (_plugin, p) => { cleanupCalls.push(p); } };
+    return {
+      ...noteOps,
+      removeConflictBackups: async (_plugin, p) => { cleanupCalls.push(p); },
+      readConflictMeta: async plugin => plugin.meta,
+      conflictBackupPaths: () => ({ localBackupPath: "backup.md" }),
+    };
   }
   if (id === "../lib/sync/operator_config") {
     return { configModify: async (...args) => { configModifyCalls.push(args); } };
@@ -248,13 +261,40 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
   const sent = [];
   const recorded = [];
   const { plugin, removed } = makePlugin();
-  plugin.settings = { vault: "v" };
-  plugin.app.vault.modify = async (f, content) => { f.__content = content; };
-  plugin.concurrencyLimiter = { waitForSlot: async () => true };
-  plugin.websocket = { SendMessage: async (action, data) => { sent.push([action, plain(data)]); } };
-  plugin.fileHashManager = { recordResolvedSubmit: (path, hash, revision) => recorded.push([path, hash, revision]) };
+  plugin.settings = { vault: "v", api: "offline", apiToken: "simulated", syncEnabled: true };
+  plugin.pendingNoteModifies = new Map();
+  plugin.pendingNoteDeleteAcks = new Set();
+  plugin.pendingDeleteNotePaths = new Set();
+  plugin.isSyncBaselineModeEnabled = () => true;
+  plugin.tokenCapabilities = { get: () => ({ readOnly: false, permissions: { noteWrite: true }, vaults: [] }) };
   const targetPath = "notes/both.md";
-  const both = new ConflictResolveModal(plugin.app, plugin, fileFor(targetPath), "local", "remote", "base", "h:remote", false, {
+  plugin.syncState = { conflictedPaths: new Set([targetPath]) };
+  plugin.meta = { serverHash: "h:remote", serverRevision: "rev-remote" };
+  plugin.app.vault.adapter = { exists: async () => false, write: async () => {}, read: async () => "local" };
+  let active;
+  plugin.app.vault.getFileByPath = () => active;
+  plugin.app.vault.read = async f => f.__content ?? "local";
+  plugin.app.vault.process = async (f, fn) => { f.__content = fn(await plugin.app.vault.read(f)); };
+  plugin.concurrencyLimiter = { waitForSlotWithLease: async () => ({ granted: true }), releaseSlotIfOwned: noop };
+  plugin.websocket = { ws: {}, isConnected: () => true, isAuth: true, isRegister: true, isOpen: true,
+    SendMessage: async (action, data, before, after, context) => {
+    assert.equal(before(), false);
+    sent.push([action, plain(data)]);
+    after();
+    assert.deepEqual(removed, [], "writing to the socket is not an ACK");
+    const result = data.content === "remote" ? {} : { contentHash: data.contentHash, revision: "rev-new" };
+    await noteOps.receiveNoteModifyAck({ path: data.path, context, lastTime: 1, ...result }, plugin);
+    return true;
+  } };
+  let evidence;
+  plugin.fileHashManager = {
+    isReady: () => true, awaitingRepair: () => false, requiresVerification: () => false,
+    recordResolvedSubmit: (path, hash, revision) => { evidence = {hash, revision}; recorded.push([path, hash, revision]); },
+    takeResolvedSubmit: () => { const record = evidence; evidence = null; return record; },
+    setConfirmedBaseline: noop, clearResolvedSubmit: noop,
+  };
+  active = fileFor(targetPath);
+  const both = new ConflictResolveModal(plugin.app, plugin, active, "local", "remote", "base", "h:remote", false, {
     path: targetPath, serverRevision: "rev-remote",
   });
   await both.submitResolvedNote("remote");
@@ -267,8 +307,10 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
   assert.deepEqual(removed, [targetPath], "note: the conflict marker is cleared");
 
   // 远端已删：不带内容哈希，墓碑哈希不冒充有效基线
-  sent.length = 0; recorded.length = 0;
-  const deleted = new ConflictResolveModal(plugin.app, plugin, fileFor(targetPath), "local", "remote", "base", "h:tombstone", true, {
+  sent.length = 0; recorded.length = 0; removed.length = 0;
+  plugin.meta = { serverHash: "h:tombstone", serverRevision: "rev-tomb", serverDeleted: true };
+  active = fileFor(targetPath);
+  const deleted = new ConflictResolveModal(plugin.app, plugin, active, "local", "remote", "base", "h:tombstone", true, {
     path: targetPath, serverRevision: "rev-tomb", serverDeleted: true,
   });
   await deleted.submitResolvedNote("resurrected");

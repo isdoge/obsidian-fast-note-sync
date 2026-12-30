@@ -1,3 +1,4 @@
+import { connectFixture, connectionModules } from "./ux-connection-transaction.test.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -368,9 +369,7 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
             },
         },
         websocket: { sendClientInfo: () => calls.push(["sendClientInfo"]) },
-        saveSettings: async () => { calls.push(["saveSettings"]); },
-        reloadServices: (...args) => { calls.push(["reloadServices", ...args]); },
-        settingTab: { refresh: () => calls.push(["refresh"]) },
+        settingTab: { refreshConnection: () => calls.push(["refresh"]) },
         // traps: applySetupPlan must not touch any sync entry
         handleSync: () => { throw new Error("sync must not run"); },
         reloadRuntimeServices: () => { throw new Error("sync must not run"); },
@@ -387,7 +386,14 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
             },
         },
     });
-    return { plugin, calls, metadata, apply };
+    const prepareFirstRun = () => {
+        connectFixture(plugin);
+        const save = plugin.saveData;
+        plugin.saveData = async next => { calls.push(["saveData"]); await save(next); };
+        const reload = plugin.reloadServices;
+        plugin.reloadServices = (...args) => { calls.push(["reloadServices", ...args]); reload.call(plugin, ...args); };
+    };
+    return { plugin, calls, metadata, apply, prepareFirstRun };
 }
 
 {
@@ -466,6 +472,7 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
     // First setup: no old state clear, but manual mode forced on before save/reload.
     const h = makeApplyHarness({ clientName: "" });
     h.plugin.settings = { api: "", apiToken: "", vault: "", manualSyncEnabled: false };
+    h.prepareFirstRun();
     const plan = planSetupApply({}, {
         api: "https://new.example.com",
         apiToken: "new-token",
@@ -479,10 +486,10 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
     assert.equal(h.plugin.settings.apiToken, "new-token");
     assert.equal(h.plugin.settings.vault, "NewVault");
     assert.equal(h.plugin.settings.manualSyncEnabled, true);
-    assert.equal(h.plugin.wsSettingChange, true);
+    assert.deepEqual(h.plugin.steps, ["file", "disconnect", "register"]);
     assert.deepEqual(h.calls, [
+        ["saveData"],
         ["setMetadata", "clientName", "Laptop"],
-        ["saveSettings"],
         ["reloadServices", true, "api"],
         ["refresh"],
     ]);
@@ -518,9 +525,10 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
     // First setup save failure: restore in-memory settings/metadata; never reload or clear caches first.
     const h = makeApplyHarness({ clientName: "Old" });
     h.plugin.settings = { api: "", apiToken: "", vault: "", manualSyncEnabled: false };
+    h.prepareFirstRun();
     h.plugin.wsSettingChange = false;
-    h.plugin.saveSettings = async () => {
-        h.calls.push(["saveSettings"]);
+    h.plugin.saveData = async () => {
+        h.calls.push(["saveData"]);
         throw new Error("disk full");
     };
     const plan = planSetupApply({
@@ -536,7 +544,7 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
         clientName: "Laptop",
     });
     assert.equal(plan.requiresSettingsFlow, false);
-    await assert.rejects(h.apply.applySetupPlan(h.plugin, plan), /disk full/);
+    await assert.rejects(h.apply.applySetupPlan(h.plugin, plan), /connection_not_saved/);
     assert.equal(h.plugin.settings.api, "");
     assert.equal(h.plugin.settings.apiToken, "");
     assert.equal(h.plugin.settings.vault, "");
@@ -544,9 +552,7 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
     assert.equal(h.plugin.wsSettingChange, false);
     assert.equal(h.metadata.get("clientName"), "Old", "client name metadata restored on save failure");
     assert.deepEqual(h.calls, [
-        ["setMetadata", "clientName", "Laptop"],
-        ["saveSettings"],
-        ["setMetadata", "clientName", "Old"],
+        ["saveData"],
     ]);
     assert.ok(!h.calls.some(([name]) => /reload|sendClientInfo|sync|clear|Conflict/i.test(name)),
         "failed first setup must not reload services, notify remote or clear old state");
@@ -617,6 +623,7 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
         },
         "../i18n/lang": { $: (key, params) => key + (params ? ` ${JSON.stringify(params)}` : "") },
         "../lib/sync/setup_guide": guide,
+        "./confirm-modal": { ConfirmModal: class {} },
         "../lib/settings/setup_apply": { applySetupPlan: async () => { throw new Error("must not save"); } },
         "../lib/utils/fault_diagnostics": {
             copyFaultDiagnostics: async () => true,
@@ -789,6 +796,7 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
         constructor(plugin) { this.plugin = plugin; }
         open() { openedWizardCount++; }
     }
+    const connModules = connectionModules(helperStub);
     const mainSource = path.join(root, "src/main.ts");
     const mainCode = ts.transpileModule(fs.readFileSync(mainSource, "utf8"), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -801,6 +809,7 @@ function makeApplyHarness({ clientName = "Work", metadataWorks = true } = {}) {
         setTimeout, clearTimeout, window: { setTimeout, clearTimeout },
         require(id) {
             if (id === "obsidian") return { Plugin: StubPlugin, Platform: { isMobile: false }, addIcon: noop };
+            if (id in connModules) return connModules[id];
             if (id === "./lib/utils/helpers") return helperStub;
             if (id === "./lib/settings/connection_divergence") return divergence;
             if (id === "./lib/sync/setup_guide") return guide;

@@ -1,4 +1,5 @@
 import { App, AbstractInputSuggest, TFolder, setIcon } from "obsidian";
+import { $ } from "../i18n/lang";
 import { dumpError } from "../lib/utils/helpers";
 
 
@@ -6,13 +7,13 @@ export interface PathSuggestOptions {
   onlyFolders?: boolean;
   onlyHidden?: boolean;
   excludeConfigDir?: boolean;
+  exclusionPreview?: boolean;
 }
 
 export class PathSuggest extends AbstractInputSuggest<string> {
   private onSelectCb: (value: string) => void;
   private inputEl: HTMLInputElement | HTMLTextAreaElement;
-  // @ts-ignore
-  public suggestEl: HTMLElement;
+  declare public suggestEl: HTMLElement;
   private options: PathSuggestOptions;
 
   constructor(app: App, inputEl: HTMLInputElement | HTMLTextAreaElement, onSelectCb: (value: string) => void, options: PathSuggestOptions = {}) {
@@ -22,10 +23,27 @@ export class PathSuggest extends AbstractInputSuggest<string> {
     this.options = options;
   }
 
-  async getSuggestions(query: string): Promise<string[]> {
+  private disposed = false;
+  private sequence = 0;
+
+  dispose(): void {
+    this.disposed = true;
+    this.close();
+  }
+
+  close(): void {
+    this.sequence++;
+    super.close();
+  }
+
+  async getSuggestions(): Promise<string[]> {
+    if (this.disposed) return [];
+    const sequence = ++this.sequence;
     // 注入关闭按钮 (主要针对移动端没有 Esc 键的情况)
     if (this.suggestEl && !this.suggestEl.querySelector(".fns-suggest-close")) {
-      const closeBtn = this.suggestEl.createDiv("fns-suggest-close");
+      const closeBtn = this.suggestEl.createEl("button", { cls: "fns-suggest-close", attr: {
+        type: "button", "aria-label": $("ui.rule_preview.close"),
+      } });
       setIcon(closeBtn, "x");
       closeBtn.onclick = (e) => {
         e.preventDefault();
@@ -68,11 +86,12 @@ export class PathSuggest extends AbstractInputSuggest<string> {
 
     // 2. 扫描隐藏文件 (以 . 开头的)
     try {
-      await this.scanDirectory("", lowerQuery, suggestions);
+      await this.scanDirectory("", lowerQuery, suggestions, sequence);
     } catch (e) {
       dumpError("FNS: PathSuggest scan error", e);
     }
 
+    if (this.disposed || sequence !== this.sequence || this.inputEl.value !== actualQuery) return [];
     return Array.from(suggestions)
       .sort((a, b) => {
         const aStart = a.toLowerCase().startsWith(lowerQuery);
@@ -84,10 +103,11 @@ export class PathSuggest extends AbstractInputSuggest<string> {
       .slice(0, 50);
   }
 
-  private async scanDirectory(path: string, query: string, suggestions: Set<string>, depth: number = 0) {
-    if (depth > 5) return;
+  private async scanDirectory(path: string, query: string, suggestions: Set<string>, sequence: number, depth = 0) {
+    if (depth > 5 || this.disposed || sequence !== this.sequence) return;
 
     const result = await this.app.vault.adapter.list(path);
+    if (this.disposed || sequence !== this.sequence) return;
     const configDir = this.app.vault.configDir;
 
     // 处理文件
@@ -106,6 +126,8 @@ export class PathSuggest extends AbstractInputSuggest<string> {
 
     // 处理并递归目录
     for (const dirPath of result.folders) {
+      if (this.disposed || sequence !== this.sequence) return;
+      if (this.options.excludeConfigDir && (dirPath === configDir || dirPath.startsWith(configDir + "/"))) continue;
       const folderName = dirPath.split("/").pop() || "";
 
       let displayPath = dirPath;
@@ -126,7 +148,7 @@ export class PathSuggest extends AbstractInputSuggest<string> {
       if (suggestions.size >= 100) return;
 
       if (folderName.startsWith(".") || dirPath.toLowerCase().includes(query) || depth < 2) {
-          await this.scanDirectory(dirPath, query, suggestions, depth + 1);
+          await this.scanDirectory(dirPath, query, suggestions, sequence, depth + 1);
       }
     }
   }
@@ -143,36 +165,14 @@ export class PathSuggest extends AbstractInputSuggest<string> {
   }
 
   selectSuggestion(value: string): void {
+    if (this.disposed || !this.inputEl.isConnected) return;
     this.inputEl.value = value;
     this.onSelectCb(value);
-    this.inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    this.inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-    this.inputEl.focus();
-    window.setTimeout(() => {
-      this.close();
-    }, 50);
+    this.close();
   }
 
-  public onKeyDown(event: KeyboardEvent) {
-    // 允许 Esc 键关闭菜单
-    if (event.key === "Escape") {
-      this.close();
-      return;
-    }
-
-    (Object.getPrototypeOf(PathSuggest.prototype) as { onKeyDown: (e: KeyboardEvent) => void }).onKeyDown.call(this, event);
-
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      window.setTimeout(() => {
-        const activeItem = activeDocument.querySelector(".suggestion-item.mod-active");
-        if (activeItem) {
-          const val = activeItem.textContent;
-          if (val) {
-            this.inputEl.value = val;
-            this.onSelectCb(val);
-          }
-        }
-      }, 50);
-    }
+  // Native suggestions own arrow navigation; merely highlighting a path is not an edit.
+  open(): void {
+    if (!this.disposed && this.inputEl.isConnected) super.open();
   }
 }

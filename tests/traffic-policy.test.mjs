@@ -1461,12 +1461,16 @@ for (const key of referenced) {
   assert.doesNotMatch(uploadBlock, /fileHashManager|lastSyncMtime|advanceLiveSyncTime|pendingUploadHashes/);
 
   // fileModify: defer before locking/hashing and before any pending upload bookkeeping
-  const modifyDeferIndex = fileSource.indexOf("evaluateUploadDeferral(file.path)");
-  const modifyLockIndex = fileSource.indexOf("await plugin.lockManager.withLock(file.path", modifyDeferIndex);
+  const modifyStart = fileSource.indexOf("export const fileModify =");
+  const modifyEnd = fileSource.indexOf("export const fileDelete =", modifyStart);
+  assert.ok(modifyStart > 0 && modifyEnd > modifyStart);
+  const modifySource = fileSource.slice(modifyStart, modifyEnd);
+  const modifyDeferIndex = modifySource.indexOf("evaluateUploadDeferral(file.path)");
+  const modifyLockIndex = modifySource.indexOf("plugin.lockManager.withLock(file.path");
   assert.ok(modifyDeferIndex > 0 && modifyLockIndex > modifyDeferIndex,
     "fileModify deferral must happen before the path lock and hashing");
   assert.doesNotMatch(
-    fileSource.slice(modifyDeferIndex, modifyLockIndex),
+    modifySource.slice(modifyDeferIndex, modifyLockIndex),
     /fileHashManager|lastSyncMtime|advanceLiveSyncTime|pendingUploadHashes|withLock/,
   );
 
@@ -1522,8 +1526,8 @@ for (const key of referenced) {
 {
   const mainSource = fs.readFileSync(path.join(root, "src/main.ts"), "utf8");
   const loadStart = mainSource.indexOf("async loadSettings()");
-  // B03 后 apiToken 赋值改为分叉阻断三元分支；模式跟随新代码形状，顺序语义不变
-  const tokenIndex = mainSource.indexOf("this.settings.apiToken = this.connectionTargetBlocked", loadStart);
+  // Connection fields are now published together, after resolving both stores.
+  const tokenIndex = mainSource.indexOf("this.settings = Object.assign(loaded, { api, apiToken, vault:", loadStart);
   const loadRefresh = mainSource.indexOf("this.trafficPolicy?.refresh?.()", tokenIndex);
   assert.ok(loadStart > 0 && tokenIndex > loadStart, "loadSettings loads apiToken");
   assert.ok(loadRefresh > tokenIndex && loadRefresh - tokenIndex < 400,

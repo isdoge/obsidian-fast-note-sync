@@ -246,6 +246,8 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
     }
     dump(`Receive folder modify:`, data.path, data.pathHash)
 
+    const logger = SyncLogManager.getInstance()
+    const logScope = logger.currentScope?.()
     const normalizedPath = normalizePath(data.path)
 
     try {
@@ -261,7 +263,9 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
                 try {
                     try {
                         await plugin.app.vault.createFolder(normalizedPath)
+                        logger.recordWrite?.("FolderSyncModify", data, logScope, "saved")
                     } catch (e) {
+                        if (!(plugin.app.vault.getAbstractFileByPath(normalizedPath) instanceof TFolder)) throw e
                         if (!checkAndNotifyCaseConflict(e, data.path, plugin, 'FolderModify')) {
                             // 文件夹可能因并发创建已存在（Linux 上会抛 "Folder already exists"），忽略此错误
                             // Folder may already exist due to concurrent creation (Linux throws "Folder already exists"), ignore

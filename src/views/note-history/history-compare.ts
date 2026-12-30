@@ -14,8 +14,9 @@ import { historyRestoredContent } from "../../lib/sync/history_batch_restore";
  */
 export async function readHistoryVersionContent(
   fetchDetail: () => Promise<{ content: string; diffs: { Type: number; Text: string }[] }>,
+  mode: "note" | "setting" = "note",
 ): Promise<string> {
-  return historyRestoredContent(await fetchDetail());
+  return historyRestoredContent(await fetchDetail(), mode);
 }
 
 /**
@@ -32,10 +33,16 @@ export async function readCurrentVersionContent(
     if (manager?.isVirtualPath(filePath)) {
       const key = manager.pathToKey(filePath);
       const value = key === null ? null : manager.getItemValue(key);
-      if (typeof value === "string") return value;
+      return typeof value === "string" ? value : null;
     }
   }
   const vault = plugin.app.vault;
+  if (mode === "setting") {
+    const bytes = await vault.adapter.readBinary(filePath);
+    if (typeof bytes?.byteLength !== "number") return null;
+    const text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+    return text.includes("\0") ? null : text;
+  }
   const file = vault.getFileByPath(filePath);
   if (file) return vault.read(file);
   try {
@@ -105,6 +112,7 @@ export class HistoryCompare extends Modal {
       }
     }
     window.requestAnimationFrame(() => {
+      if (grid.isConnected === false) return;
       grid.querySelector(".fns-compare-cell.add, .fns-compare-cell.delete")
         ?.scrollIntoView({ block: "center", behavior: "auto" });
     });

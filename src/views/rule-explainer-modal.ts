@@ -138,6 +138,7 @@ export class RuleExplainerModal extends Modal {
   private inputEl: HTMLInputElement | null = null;
   private resultEl: HTMLElement | null = null;
   private requestSeq = 0;
+  private suggest?: PathSuggest;
 
   constructor(app: App, plugin: FastSync, initialPath = "") {
     super(app);
@@ -160,7 +161,7 @@ export class RuleExplainerModal extends Modal {
         text.onChange((value) => {
           void this.evaluate(value);
         });
-        new PathSuggest(this.app, text.inputEl, (value) => {
+        this.suggest = new PathSuggest(this.app, text.inputEl, (value) => {
           text.setValue(value);
           void this.evaluate(value);
         });
@@ -183,6 +184,8 @@ export class RuleExplainerModal extends Modal {
   }
 
   onClose() {
+    this.suggest?.dispose();
+    this.suggest = undefined;
     this.requestSeq++;
     this.contentEl.empty();
   }

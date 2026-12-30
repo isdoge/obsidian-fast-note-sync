@@ -1,7 +1,7 @@
 import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath, Notice } from 'obsidian';
 
 import { startupSync, startupFullSync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes, cancelSync } from '../sync/operator';
-import { AppWithInternal, MenuItemWithDom, MenuWithHide, MenuItemWithInternal } from "../utils/types";
+import { AppWithInternal, MenuItemWithDom, MenuItemWithInternal } from "../utils/types";
 import { NoteHistoryModal } from '../../views/note-history/history-modal';
 import { RecycleBinModal } from '../../views/recycle-bin-modal';
 import { showSyncNotice } from '../utils/helpers';
@@ -9,8 +9,9 @@ import { ShareModal } from '../../views/share-modal';
 import { AboutModal } from '../../views/about-modal';
 import { $ } from "../../i18n/lang";
 import FastSync from "../../main";
+import { MenuToggleController } from "./menu_toggle";
 import { StatusBarManager } from './status_bar_manager';
-import { SyncLogManager } from '../sync/sync_log_manager';
+import { SyncLogManager, type SyncLog } from '../sync/sync_log_manager';
 import { conflictBackupPaths, readConflictMeta } from '../sync/operator_note';
 import { FireflyPostModal, CreateFireflyPostModal, CheckFireflyPostModal, activeMarkdownFile, triggerFireflyPublish } from '../../views/firefly-post-modal';
 import { readSyncModes } from '../sync/sync_mode_control';
@@ -23,7 +24,7 @@ import { RemoteCleanupModal } from '../../views/remote-cleanup-modal';
 
 export class MenuManager {
   private plugin: FastSync;
-  private activeMenu: Menu | null = null;
+  private readonly ribbonMenuToggle = new MenuToggleController();
 
   public ribbonIcon: HTMLElement;
   public ribbonIconStatus: boolean = false;
@@ -48,7 +49,7 @@ export class MenuManager {
   initRibbon() {
     const initialIcon = Platform.isMobile ? "wifi" : "wifi-off";
     this.ribbonIcon = this.plugin.addRibbonIcon(initialIcon, $("ui.menu.ribbon_title"), (event: MouseEvent) => {
-      this.showRibbonMenu(event);
+      this.showRibbonMenu(event, this.ribbonIcon);
     });
     this.ribbonIcon.addClass("fns-ribbon-container");
 
@@ -404,7 +405,7 @@ export class MenuManager {
       btn.empty();
       setIcon(btn as HTMLElement, status ? 'wifi' : 'wifi-off');
       btn.createDiv("fns-ribbon-badge");
-      (btn as HTMLElement).onclick = (e: MouseEvent) => this.showRibbonMenu(e);
+      (btn as HTMLElement).onclick = (e: MouseEvent) => this.showRibbonMenu(e, btn as HTMLElement);
     });
     this.refreshUpgradeBadge();
   }
@@ -422,6 +423,7 @@ export class MenuManager {
    * Cleanup UI elements
    */
   unload() {
+    this.ribbonMenuToggle.dispose();
     this.ribbonIcon?.remove();
     this.statusBarManager?.unload();
     this.historyStatusBarItem?.remove();
@@ -536,39 +538,25 @@ export class MenuManager {
     this.statusBarManager?.updateConflictBadge?.();
   }
 
-  showRibbonMenu(event?: MouseEvent) {
-    if (this.activeMenu) {
-      this.activeMenu.hide();
-      this.activeMenu = null;
-      return;
-    }
-
-    this.buildRibbonMenu(event, this.plugin.tokenCapabilities?.get() ?? null);
-
-    // 打开菜单时轻量刷新令牌能力：有缓存直接渲染，无缓存则拉取后重建一次菜单
-    // Lightly refresh token capabilities on open: render from cache, or rebuild once the
-    // first fetch lands.
+  showRibbonMenu(event?: MouseEvent, anchor?: HTMLElement | null) {
+    const trigger = anchor ?? this.ribbonIcon ?? null;
+    if (this.ribbonMenuToggle.consumeToggleClose(trigger)) return;
+    const before = this.plugin.tokenCapabilities?.get() ?? null;
+    const menu = this.buildRibbonMenu(event, before, trigger);
     if (this.plugin.websocket.isAuth && this.plugin.tokenCapabilities) {
-      const before = this.plugin.tokenCapabilities.get();
       void this.plugin.tokenCapabilities.refresh().then((caps) => {
         this.refreshModeIndicators();
-        if (!before && caps && this.activeMenu) {
-          const menu = this.activeMenu;
-          menu.hide();
-          this.buildRibbonMenu(undefined, caps);
+        // 旧请求返回时可能已经切换入口或关闭菜单。
+        if (!before && caps && this.ribbonMenuToggle.isActive(menu)) {
+          this.buildRibbonMenu(event, caps, trigger);
         }
       });
     }
   }
 
-  /**
-   * 构建并显示同步菜单（供首次渲染与令牌能力到达后重建复用）。
-   * Build and show the sync menu (shared by the first render and the rebuild after token
-   * capabilities arrive).
-   */
-  private buildRibbonMenu(event: MouseEvent | undefined, caps: TokenCapabilities | null) {
+  private buildRibbonMenu(event: MouseEvent | undefined, caps: TokenCapabilities | null, trigger: HTMLElement | null): Menu {
     const menu = new Menu();
-    this.activeMenu = menu;
+    this.ribbonMenuToggle.track(menu, trigger);
 
     // 隐藏部分快捷项后避免出现连续或开头的分隔线 / Avoid consecutive or leading separators when quick actions are hidden
     const originalAddSeparator = menu.addSeparator.bind(menu) as () => Menu;
@@ -589,14 +577,6 @@ export class MenuManager {
       return result;
     };
 
-    const menuWithHide = menu as unknown as MenuWithHide;
-    const originalHide = () => {
-      (Object.getPrototypeOf(menuWithHide) as { hide: () => void }).hide.call(menuWithHide);
-    };
-    menuWithHide.hide = () => {
-      if (this.activeMenu === menu) this.activeMenu = null;
-      originalHide();
-    };
 
     // 菜单顶部：令牌实际权限提示（只读令牌 / 缺少写权限 / 库不在允许列表）
     // Top of the menu: token capability warnings (read-only, missing write, vault not allowed)
@@ -804,7 +784,7 @@ export class MenuManager {
         if (this.plugin.websocket.isAuth) {
           void this.plugin.shareIndicatorManager?.syncWithServer().then(() => {
             const newCount = this.plugin.shareIndicatorManager?.getSharedCount() ?? 0;
-            if (this.activeMenu === menu) {
+            if (this.ribbonMenuToggle.isActive(menu)) {
               item.setTitle($("ui.menu.sharing", { count: newCount }));
             }
           });
@@ -828,7 +808,7 @@ export class MenuManager {
         if (this.plugin.websocket.isAuth) {
           void this.plugin.api.getWSClients().then(clients => {
             const count = clients?.length || 0;
-            if (count > 0 && this.activeMenu === menu) {
+            if (count > 0 && this.ribbonMenuToggle.isActive(menu)) {
               item.setTitle($("ui.system.websocketClients") + ` (${count})`);
             }
           });
@@ -941,14 +921,15 @@ export class MenuManager {
       });
     }
 
-    if (event) {
+    if (event && (event.clientX || event.clientY)) {
       menu.showAtMouseEvent(event);
-    } else if (this.ribbonIcon) {
-      const rect = this.ribbonIcon.getBoundingClientRect();
-      menu.showAtPosition({ x: rect.left, y: rect.bottom });
+    } else if (trigger) {
+      const rect = trigger.getBoundingClientRect();
+      menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 }, trigger.ownerDocument);
     } else {
-      menu.showAtPosition({ x: 0, y: 0 });
+      menu.showAtPosition({ x: 24, y: 80 });
     }
+    return menu;
   }
 
   /**
@@ -1102,7 +1083,12 @@ export class MenuManager {
     this.plugin.statusBarManager.updateConflictBadge();
   }
 
-  async openConflictResolverForPath(path: string) {
+  async openConflictResolverForPath(path: string, expectedLog?: SyncLog) {
+    const manager = SyncLogManager.getInstance();
+    const scope = manager.currentScope?.();
+    const valid = () => !this.plugin.connectionTargetBlocked && !this.plugin.unloaded &&
+      manager.currentScope?.() === scope && (!expectedLog || (expectedLog.path === path && manager.isLatestConflict(expectedLog)));
+    if (!valid()) return;
     const normalizedPath = normalizePath(path);
     if (!this.plugin.syncState.conflictedPaths.has(normalizedPath)) {
       new Notice($("ui.conflict.resolved_notice") || "冲突已解决");
@@ -1122,6 +1108,13 @@ export class MenuManager {
       const unified = typeof conflictStoreMod.readUnifiedConflictMeta === "function"
         ? await conflictStoreMod.readUnifiedConflictMeta(this.plugin, normalizedPath)
         : null;
+      if (expectedLog) {
+        const { conflictMatchesLog } = await import("./log_labels");
+        if (!valid() || !conflictMatchesLog(expectedLog, unified ?? meta)) {
+          new Notice($("ui.conflict.open_failed", {path: normalizedPath}));
+          return;
+        }
+      }
       const configPrefix = `${this.plugin.app.vault.configDir}/`;
       const conflictKind = unified?.kind
         || ((this.plugin.app.vault.configDir && normalizedPath.startsWith(configPrefix)) || normalizedPath.startsWith("_localStorage/")
@@ -1141,11 +1134,13 @@ export class MenuManager {
         : (conflictKind === "note" || conflictKind === "setting");
       if (binarySetting || !supportsDiff || (!file && conflictKind !== "setting" && unified)) {
         const { ConflictChoiceModal } = await import("../../views/conflict-choice-modal");
+        if (!valid()) return;
         new ConflictChoiceModal(this.plugin.app, this.plugin, normalizedPath).open();
         return;
       }
       if (!file && conflictKind !== "setting") {
         new Notice($("ui.conflict.missing_local", { path: normalizedPath }));
+        if (!valid()) return;
         new NoteHistoryModal(this.plugin.app, this.plugin, normalizedPath).open();
         return;
       }
@@ -1183,6 +1178,7 @@ export class MenuManager {
         // TFile does not cover .obsidian: hand the modal a minimal path object; the write branch
         // uses the adapter for settings
         const pseudoFile = { path: normalizedPath, stat: { ctime: 0, mtime: 0 } } as unknown as NonNullable<typeof file>;
+        if (!valid()) return;
         new ConflictResolveModal(this.plugin.app, this.plugin, pseudoFile, settingLocalContent, serverContent, baseContent,
           unified?.serverHash || unified?.remoteHash || "", baseMissing, {
             kind: "setting",
@@ -1196,6 +1192,7 @@ export class MenuManager {
 
       if (!file) {
         new Notice($("ui.conflict.missing_local", { path: normalizedPath }));
+        if (!valid()) return;
         new NoteHistoryModal(this.plugin.app, this.plugin, normalizedPath).open();
         return;
       }
@@ -1219,14 +1216,11 @@ export class MenuManager {
 
       const localContent = await this.plugin.app.vault.read(file);
 
-      interface SyncLogItem {
-        path?: string;
-        action?: string;
-        message?: string;
-      }
-      const logs = SyncLogManager.getInstance().getLogs();
-      const targetLog = (logs as SyncLogItem[]).find((l) => l.path && normalizePath(l.path) === normalizedPath && l.action === "NoteManualMergeConflict");
-      let serverHash = "";
+      // Legacy only: never borrow bodies from a same-path manual conflict for a unified record.
+      const targetLog = !unified?.kind && meta?.reason?.startsWith("manual_merge")
+        ? manager.getLogs().find(l => l.path === normalizedPath && l.action === "NoteManualMergeConflict"
+          && manager.isLatestConflict(l) && l.revision === meta.remoteHash) : undefined;
+      let serverHash = meta?.remoteHash ?? "";
       if (targetLog && targetLog.message) {
         try {
           const conflictData = JSON.parse(targetLog.message) as Record<string, unknown>;
@@ -1245,6 +1239,7 @@ export class MenuManager {
       serverHash = unified?.serverHash || serverHash;
       if (baseMissing && meta?.remoteHash && !serverHash) serverHash = meta.remoteHash;
       const { ConflictResolveModal } = await import("../../views/conflict-resolve-modal");
+      if (!valid()) return;
       new ConflictResolveModal(this.plugin.app, this.plugin, file, localContent, missingNote ? "" : serverContent, baseContent, serverHash, baseMissing, {
         ...(missingNote ? { missingNoteHash: unified.localHashAtDetection || "" } : {}),
         kind: conflictKind,

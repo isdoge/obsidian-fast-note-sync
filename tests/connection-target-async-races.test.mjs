@@ -1,3 +1,4 @@
+import { connectionModules, mockAppStorage } from "./ux-connection-transaction.test.mjs";
 // R3-B04：真实 main.ts 异步竞态。用可控 Promise 交错确认、清理、探测与用户禁用，
 // 不依赖静态代码匹配，也不把旧目标凭据写到输出。
 import assert from 'node:assert/strict';
@@ -63,7 +64,9 @@ const helpers = {
   obfuscateToken: (_app, value) => enc(value), deobfuscateToken: (_app, value) => dec(value),
   showSyncNotice: noop, setLogEnabled: noop, store: { ls: {}, data: null },
 };
+const connModules = connectionModules(helpers);
 const main = loadTs('src/main.ts', new Proxy({}, { get: (_target, id) => {
+  if (id in connModules) return connModules[id];
   if (id === 'obsidian') return { Plugin: class {}, Platform: {}, normalizePath: value => value };
   if (id.includes('helpers')) return new Proxy(helpers, { get: (target, key) => target[key] ?? genericStub });
   if (id.includes('connection_divergence')) return { detectConnectionDivergence };
@@ -105,7 +108,7 @@ function makePlugin({ initiallyDisabled = false, probe = null } = {}) {
     conflictedPaths: new Set(),
   };
   const calls = { register: 0, forcedUnregister: 0 };
-  plugin.websocket = {
+  plugin.websocket = { drainDispatched: async () => true,
     isRegister: !initiallyDisabled,
     userDisabledSync: initiallyDisabled,
     unregisterGenerationValue: 0,
@@ -133,14 +136,16 @@ function makePlugin({ initiallyDisabled = false, probe = null } = {}) {
     getMetadata: key => store.ls[key] ?? '', getInternalExcludes: () => [],
     setInternalExcludes: noop, clearSyncTime: noop,
   };
+  mockAppStorage(plugin.app);
+  plugin.localStorageManager.setMetadata = (k, v) => { store.ls[k] = v; };
   plugin.settings = {};
   plugin.loadData = async () => store.data ? JSON.parse(JSON.stringify(store.data)) : null;
   plugin.saveData = async data => { store.data = JSON.parse(JSON.stringify(data)); };
-  plugin.saveSettingsImpl = plugin.saveSettings;
+  const writeFile = plugin.saveData;
   let confirmedSaves = 0;
-  plugin.saveSettings = async function (opts) {
-    if (opts?.confirmedTargetWrite) confirmedSaves++;
-    return this.saveSettingsImpl(opts);
+  plugin.saveData = async function (data) {
+    if (plugin.changingConnection) confirmedSaves++;
+    return writeFile(data);
   };
   plugin.getConfirmedSaveCount = () => confirmedSaves;
   plugin.store = store;
@@ -182,6 +187,7 @@ for (const pending of ['full', 'incremental', null]) {
   const first = plugin.confirmConnectionTarget('local');
   const second = plugin.confirmConnectionTarget('local');
   assert.equal(await second, false, 'second concurrent confirmation is rejected');
+  await tick();
   assert.equal(plugin.getConfirmedSaveCount(), 1, 'only one target save');
   assert.equal(plugin.connectionTargetBlocked, true);
   cleanupGate.resolve();
@@ -396,6 +402,19 @@ const { WebSocketManager } = loadTs('src/lib/sync/websocket_manager.ts', {
   await explicitRegister;
   await tick();
   assert.equal(wsConstructs.length, 1, 'real manager explicit enable connects once');
+  const originalCleanup = manager.cleanupDisconnectedSync;
+  let cleanups = 0;
+  manager.cleanupDisconnectedSync = () => { cleanups++; };
+  manager.forceReconnect('online');
+  assert.equal(manager.reconnectIfStale(0, 'wake'), false);
+  assert.equal(wsConstructs.length, 1, '同轮恢复保持已有握手');
+  assert.equal(cleanups, 0, '没有断线就不应清空协商和待放行队列');
+  manager.client.ws.readyState = MockWebSocket.OPEN;
+  manager.client.isOpen = true;
+  manager.forceReconnect('online');
+  assert.equal(cleanups, 1, '真正断开重建时仍需清理一次');
+  manager.cleanupDisconnectedSync = originalCleanup;
+  await tick();
   assert.equal(manager.userDisabledSync, false, 'explicit enable clears the user disable flag');
   manager.unRegister(true); // 收掉握手超时定时器，避免测试悬挂
 }
@@ -412,20 +431,25 @@ console.log('PASS: real WebSocketManager forwards unregister generation to the p
   plugin.getClientName = () => 'test-client';
   plugin.versionManager = { isPluginNew: () => false, isServerNew: () => false, getVersionData: () => ({ server: { current: '0.0.0' } }) };
   plugin.statusBarManager = { renderModeIndicators: noop };
-  plugin.shareIndicatorManager = { getSharedCount: () => 0 };
+  plugin.shareIndicatorManager = { getSharedCount: () => 0, resetForConnection: noop };
   const manager = new WebSocketManager(plugin);
   plugin.websocket = manager;
   manager.unRegister(true); // 冷启动那次阻断的保护性断开
   plugin.settings.autoRedirectEnabled = true;
 
   // 真实 MenuManager：按当前 isRegister 渲染「禁用同步」/「启用同步」并返回其点击回调。
+  let renderedMenu;
   const { MenuManager } = loadTs('src/lib/ui/menu_manager.ts', {
+    './menu_toggle': loadTs('src/lib/ui/menu_toggle.ts', {}, {
+      window: { addEventListener: noop, removeEventListener: noop, setTimeout, clearTimeout },
+    }),
     'obsidian': {
       Menu: class {
-        constructor() { this.items = []; }
+        constructor() { this.items = []; renderedMenu = this; }
         addItem(cb) { this.items.push(cb); return this; }
         addSeparator() { return this; }
-        hide() {}
+        onHide(cb) { this.onDismiss = cb; return this; }
+        hide() { this.onDismiss?.(); }
         show() {}
         showAtPosition() {}
       },
@@ -444,9 +468,11 @@ console.log('PASS: real WebSocketManager forwards unregister generation to the p
   // 按标题取出「禁用同步」/「启用同步」那一项的点击回调（菜单还有其它项，不能按下标）。
   // Pick the disable/enable item by title — the menu carries other entries too.
   function syncToggleClick(title) {
-    menuManager.buildRibbonMenu(undefined, null);
+    renderedMenu = null;
+    menuManager.showRibbonMenu();
+    assert.ok(renderedMenu, 'built a fresh sync menu');
     let handler = null;
-    for (const cb of menuManager.activeMenu.items) {
+    for (const cb of renderedMenu.items) {
       let itemTitle = '';
       const item = {
         dom: { setAttribute: noop },
@@ -457,6 +483,7 @@ console.log('PASS: real WebSocketManager forwards unregister generation to the p
       cb(item);
     }
     assert.ok(handler, `menu renders the "${title}" item`);
+    renderedMenu.hide();
     return handler;
   }
 
@@ -508,6 +535,23 @@ console.log('PASS: real WebSocketManager forwards unregister generation to the p
   assert.equal(wsConstructs.length, 3, 'menu enable connects through the real client');
   assert.equal(manager.userDisabledSync, false, 'menu enable clears the recorded intent');
   manager.unRegister(true);
+
+  // 两个入口先后打开。旧请求迟到不能替换新菜单，已关闭的菜单也不能被刷新重新打开。
+  const requests = [];
+  plugin.websocket = { isAuth: true };
+  plugin.tokenCapabilities = { get: () => null, refresh: () => new Promise(resolve => requests.push(resolve)) };
+  const anchor = left => ({ getBoundingClientRect: () => ({ left, bottom: 20 }), setAttribute: noop, contains(node) { return node === this; } });
+  menuManager.showRibbonMenu(undefined, anchor(11));
+  const first = renderedMenu;
+  menuManager.showRibbonMenu(undefined, anchor(22));
+  const second = renderedMenu;
+  assert.notEqual(second, first);
+  assert.equal(requests.length, 2);
+  requests[0]({}); await tick();
+  assert.equal(renderedMenu, second, '旧请求不能重建另一个入口的菜单');
+  second.hide();
+  requests[1]({}); await tick();
+  assert.equal(renderedMenu, second, '菜单关闭后不重新打开');
 }
 console.log('PASS: menu disable is distinguished from protective disconnects across divergences');
 

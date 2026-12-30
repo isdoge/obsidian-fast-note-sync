@@ -1,3 +1,5 @@
+import type FastSync from "../../main";
+
 /**
  * 切换「远端笔记库名」时的旧库状态清理。
  * Clearing the previous remote vault's sync ownership when the user switches
@@ -54,7 +56,6 @@ export interface VaultNameSettingsOwner {
   settings: { vault: string }
   wsSettingChange: boolean
   localStorageManager: VaultScopedStorage
-  saveAndReloadServices(): Promise<void>
   fileHashManager?: VaultScopedHashManager
   configHashManager?: VaultScopedHashManager
   folderSnapshotManager?: VaultScopedHashManager
@@ -65,6 +66,10 @@ export interface VaultNameSettingsOwner {
   pendingNoteModifies?: Map<string, string>
   pendingUploadHashes?: Map<string, string>
   pendingConfigModifies?: Map<string, string>
+  pendingDeleteNotePaths?: Set<string>
+  pendingDeleteFilePaths?: Set<string>
+  pendingDeleteFolderPaths?: Set<string>
+  pendingDeleteConfigPaths?: Set<string>
   pendingNoteDeleteAcks?: Set<string>
   pendingFileDeleteAcks?: Set<string>
   pendingConfigDeleteAcks?: Set<string>
@@ -73,7 +78,7 @@ export interface VaultNameSettingsOwner {
   pendingNoteRenames?: ClearableCollection
   pendingFileRenames?: ClearableCollection
   /** 删除旧库遗留的冲突备份（插件目录 conflict-notes/）/ Drop old conflict backups */
-  clearVaultConflictBackups?(): void | Promise<void>
+  clearVaultConflictBackups?(removeBodies?: boolean): void | Promise<void>
 }
 
 type ClearableCollection = { clear?(): void; length?: number; splice?(start: number, deleteCount: number): unknown[] }
@@ -99,7 +104,9 @@ function clearCollection(collection: ClearableCollection | undefined): void {
  * folderSnapshot / fileBaselineState / folderBaselineState / configHashMap / syncState
  * timestamps and isInitSync / retryQueue / pending conflicts and in-flight uploads.
  */
-export async function clearVaultScopedSyncState(plugin: VaultNameSettingsOwner): Promise<void> {
+export async function clearVaultScopedSyncState(
+  plugin: VaultNameSettingsOwner, previousScope?: string, removeBodies = true,
+): Promise<void> {
   const storage = plugin.localStorageManager
 
   // 顺序很重要：先清哈希/快照/重试队列，再清同步时间——clearSyncTime 会顺带把
@@ -130,6 +137,10 @@ export async function clearVaultScopedSyncState(plugin: VaultNameSettingsOwner):
   plugin.pendingNoteModifies?.clear()
   plugin.pendingUploadHashes?.clear()
   plugin.pendingConfigModifies?.clear()
+  plugin.pendingDeleteNotePaths?.clear()
+  plugin.pendingDeleteFilePaths?.clear()
+  plugin.pendingDeleteFolderPaths?.clear()
+  plugin.pendingDeleteConfigPaths?.clear()
   plugin.pendingNoteDeleteAcks?.clear()
   plugin.pendingFileDeleteAcks?.clear()
   plugin.pendingConfigDeleteAcks?.clear()
@@ -157,24 +168,20 @@ export async function clearVaultScopedSyncState(plugin: VaultNameSettingsOwner):
     state.configSyncParticipatedThisRound = false
   }
 
-  // 旧库遗留的冲突/待对齐备份文件
-  await plugin.clearVaultConflictBackups?.()
-
-  // 旧库的设备本地驱逐记录：按作用域清理，绝不把旧库附件状态带到新库
-  // Device-local eviction records of the old vault: clear by scope, never carry them into a new vault
-  await plugin.cloudAttachmentEviction?.clearScope?.()
+  // A credential/endpoint change resets the conflict list and metadata but keeps backup bodies.
+  await plugin.clearVaultConflictBackups?.(removeBodies)
+  // The settings already point at the destination. Never clear its eviction journal.
+  // The journal intentionally omits credentials. Rotating a token is not a new
+  // eviction domain; forgetting its entries could turn local releases into deletions.
+  const nextScope = plugin.cloudAttachmentEviction?.currentScope?.()
+  if (previousScope && nextScope && previousScope !== nextScope) {
+    await plugin.cloudAttachmentEviction?.clearScope?.(previousScope)
+  }
 }
 
-export async function updateVaultName(plugin: VaultNameSettingsOwner, value: string): Promise<void> {
-  if (value === plugin.settings.vault) return
-
-  // 切库前先记下旧作用域，用于清理该库的设备本地驱逐记录
-  // Capture the old scope before switching so its eviction records can be cleared
-  const previousEvictionScope = plugin.cloudAttachmentEviction?.currentScope?.()
-  plugin.wsSettingChange = true
-  plugin.settings.vault = value
-  // 先清干净旧库状态，再重连；新库会走一次干净的首次同步，本地笔记与附件直接上传
-  if (previousEvictionScope) await plugin.cloudAttachmentEviction?.clearScope?.(previousEvictionScope)
-  await clearVaultScopedSyncState(plugin)
-  await plugin.saveAndReloadServices()
+export async function updateVaultName(plugin: FastSync, value: string, current?: () => boolean): Promise<void> {
+  const vault = value.trim()
+  if (vault === plugin.settings.vault) return
+  const { api, apiToken } = plugin.settings
+  await plugin.applyConnectionTarget({ api, apiToken, vault }, current)
 }

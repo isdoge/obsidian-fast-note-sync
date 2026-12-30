@@ -477,6 +477,8 @@ assert.equal(confirmedAfterClick, 1, "确认后才允许执行导入回写");
 
 // 4. 任意两版本 diff 与并排对比弹窗
 const conflictModule = loadModule("src/views/conflict-resolve-modal.ts", (id) => {
+  if (id === "../lib/sync/sync_log_manager") return { SyncLogManager: { getInstance: () => ({ currentScope: () => 1 }) } };
+  if (id === "./long-note-merge") return loadModule("src/views/long-note-merge.ts", () => { throw Error("Unexpected dependency"); });
   if (id === "obsidian") {
     return {
       App: class {},
@@ -586,11 +588,12 @@ assert.equal(largeModal.contentEl.querySelectorAll(".fns-compare-cell").length, 
   // 三个版本依次为 v1-alpha / v2-beta / v3-gamma。服务端保存的详情：content 为修改前内容，diffs 为修改后内容。
   const historyDetails = new Map([
     [196, { content: "", diffs: [{ Type: 1, Text: "v1-alpha\n" }] }],
-    [197, { content: "v1-alpha\n", diffs: [{ Type: 0, Text: "v2-beta\n" }] }],
-    [198, { content: "v2-beta\n", diffs: [{ Type: 0, Text: "v3-gamma\n" }] }],
+    [197, { content: "v1-alpha\n", diffs: [{ Type: -1, Text: "v1-alpha\n" }, { Type: 1, Text: "v2-beta\n" }] }],
+    [198, { content: "v2-beta\n", diffs: [{ Type: -1, Text: "v2-beta\n" }, { Type: 1, Text: "v3-gamma\n" }] }],
   ]);
   const fetchDetail = (id) => Promise.resolve(historyDetails.get(id));
   const { readHistoryVersionContent } = historyCompareModule;
+  await assert.rejects(() => readHistoryVersionContent(async () => ({ content: "v2-beta\n", diffs: [{Type:0, Text:"v3-gamma\n"}] })));
   const [left, right] = await Promise.all([readHistoryVersionContent(() => fetchDetail(196)), readHistoryVersionContent(() => fetchDetail(198))]);
   assert.equal(left, "v1-alpha\n", "对比左侧必须是对应历史版本修改后的内容，而不是差异基准");
   assert.equal(right, "v3-gamma\n", "对比右侧必须是对应历史版本修改后的内容，而不是差异基准");
@@ -600,7 +603,7 @@ assert.equal(largeModal.contentEl.querySelectorAll(".fns-compare-cell").length, 
   // 差异中的删除片段（Type -1）不属于修改后的内容
   assert.equal(await readHistoryVersionContent(() => Promise.resolve({
     content: "abXcd",
-    diffs: [{ Type: 0, Text: "ab" }, { Type: -1, Text: "X" }, { Type: 1, Text: "cd" }],
+    diffs: [{ Type: 0, Text: "ab" }, { Type: -1, Text: "X" }, { Type: 0, Text: "cd" }],
   })), "abcd");
 }
 

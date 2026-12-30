@@ -1,14 +1,17 @@
-import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRenderer, Component, requestUrl, Modal, setIcon, TextComponent, ButtonComponent } from "obsidian";
+import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRenderer, Component, requestUrl, Modal, setIcon, TextComponent, ButtonComponent, Menu, type SliderComponent } from "obsidian";
 import { createRoot, Root } from "react-dom/client";
+import { bindShortcutSetting } from "./lib/ui/shortcut_controls";
 import { unzipSync } from "fflate";
 
 import { parseRules, SyncRule, getPluginDir, debounce, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
 import { copySyncDiagnostics } from "./lib/utils/sync_diagnostics";
 import { buildSanitizedDebugInfo, copyFaultDiagnostics } from "./lib/utils/fault_diagnostics";
 import { testConnectionAndNotify } from "./lib/ui/connection_test";
+import { MenuToggleController } from "./lib/ui/menu_toggle";
 import { SetupGuideModal } from "./views/setup-guide";
 import { handleSync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes } from "./lib/sync/operator";
-import { resetConflictRecords } from "./lib/sync/conflict_store";
+import { ConnectionDraft, normalizeConnection, validConnection, type ConnectionTarget } from "./lib/settings/connection_draft";
+import { isValidSetupVaultName } from "./lib/sync/setup_guide";
 import { SettingsView, SupportView } from "./views/settings-view";
 import { RuleEditorModal } from "./views/rule-editor-modal";
 import { PathSuggestOptions } from "./views/path-suggest";
@@ -281,9 +284,89 @@ function showTestToast(top: number) {
   }, 2500)
 }
 
+// The number field is a draft until Enter or change (blur). Never persist partial input.
+export function bindConcurrencyLimit(setting: Setting, plugin: FastSync): void {
+  const label = $("setting.sync.max_concurrency")
+  let slider: SliderComponent
+  let input: HTMLInputElement
+  const render = (value: number) => {
+    slider.setValue(value)
+    input.value = String(value)
+    input.removeAttribute("aria-invalid")
+  }
+  let saving = false
+  let queued: number | undefined
+  const commit = async (value: number) => {
+    if (!Number.isInteger(value) || value < 1 || value > 200) {
+      render(queued ?? plugin.settings.maxConcurrentUploads)
+      showSyncNotice($("ui.status.limit_error"))
+      return
+    }
+    render(value)
+    queued = value
+    if (saving) return
+    saving = true
+    try {
+      while (queued !== undefined) {
+        const next: number = queued
+        queued = undefined
+        const previous = plugin.settings.maxConcurrentUploads
+        if (previous === next) continue
+        plugin.settings.maxConcurrentUploads = next
+        plugin.menuManager.refreshConcurrencyIndicator()
+        try {
+          await plugin.saveAndReloadServices("maxConcurrentUploads")
+        } catch {
+          if (plugin.settings.maxConcurrentUploads === next) {
+            plugin.settings.maxConcurrentUploads = previous
+            plugin.menuManager.refreshConcurrencyIndicator()
+            if (queued === undefined) render(previous)
+            showSyncNotice($("ui.status.limit_failed"))
+          }
+        }
+      }
+    } finally { saving = false }
+  }
+  setting.setName(label).addSlider(control => {
+    slider = control
+    slider.sliderEl.setAttribute("aria-label", label)
+    slider.setLimits(1, 200, 1).setValue(plugin.settings.maxConcurrentUploads).onChange(commit)
+  }).addText(control => {
+    input = control.inputEl
+    input.type = "number"
+    input.min = "1"
+    input.max = "200"
+    input.step = "1"
+    input.inputMode = "numeric"
+    input.addClass("fns-limit-number")
+    input.setAttribute("aria-label", label)
+    input.value = String(plugin.settings.maxConcurrentUploads)
+    const valid = () => /^\d{1,3}$/.test(input.value) && Number(input.value) >= 1 && Number(input.value) <= 200
+    const apply = () => commit(valid() ? Number(input.value) : NaN)
+    input.addEventListener("input", () => input.setAttribute("aria-invalid", String(!valid())))
+    input.addEventListener("change", () => { void apply() })
+    input.addEventListener("keydown", evt => {
+      if (evt.isComposing || (evt.key !== "Enter" && evt.key !== "Escape")) return
+      evt.preventDefault()
+      evt.stopPropagation()
+      if (evt.key === "Enter") void apply()
+      else render(slider.getValue())
+    })
+  })
+}
+
 export class SettingTab extends PluginSettingTab {
   plugin: FastSync
   roots: Root[] = []
+  private readonly inlineRules = new Set<RuleEditor>()
+  private ruleModal?: RuleEditorModal
+
+  closeRuleEditors() {
+    for (const editor of Array.from(this.inlineRules)) editor.unload()
+    this.inlineRules.clear()
+    this.ruleModal?.close()
+    this.ruleModal = undefined
+  }
 
   // 设置当前活动选项卡，默认为通用
   activeTab: TabId = "GENERAL"
@@ -294,8 +377,10 @@ export class SettingTab extends PluginSettingTab {
   private contentEl: HTMLElement | null = null
   private searchComponent: SearchComponent | null = null
   private lastViewMode: string = "" // 用于记录上次渲染的模式 (TabId 或 "SEARCH")
+  private lastSearchQuery: string = ""
 
   private component: Component = new Component()
+  private tabMenuToggle = new MenuToggleController()
 
   private blogStatusState: {
     loading: boolean
@@ -318,14 +403,90 @@ export class SettingTab extends PluginSettingTab {
     return []
   }
 
+  private draft?: ConnectionDraft
+  private recoveryMatch?: Parameters<FastSync["recoverConnectionTarget"]>[1]
+  private tokenInput?: HTMLInputElement
+  private connectionVisible = false
+
+  forgetConnectionDraft() {
+    if (this.tokenInput) {
+      this.tokenInput.type = "password"
+      this.tokenInput.value = ""
+      this.tokenInput = undefined
+    }
+    this.draft = undefined
+    this.recoveryMatch = undefined
+  }
+
+  refreshConnection() {
+    if (this.draft && !this.draft.saving && !this.draft.current()) {
+      if (this.draft.dirty) showSyncNotice($("ui.connection_draft.stale"))
+      this.forgetConnectionDraft()
+    }
+    if (this.connectionVisible && !this.plugin.unloaded) this.refresh()
+  }
+
+  private closeConnectionEditor() {
+    this.connectionVisible = false
+    if (this.tokenInput) {
+      this.tokenInput.type = "password"
+      this.tokenInput.value = ""
+      this.tokenInput = undefined
+    }
+    const draft = this.draft
+    if (draft?.saving) return
+    if (!draft?.dirty || this.plugin.unloaded) {
+      this.forgetConnectionDraft()
+      return
+    }
+    const revision = draft.revision
+    // Obsidian's hide hook cannot veto closing. Dismissal keeps a masked, session-only
+    // draft; neither choice writes settings or changes the active connection.
+    new ConfirmModal(this.app, $("ui.connection_draft.unsaved"), $("ui.connection_draft.close_desc"), () => {
+      if (this.draft !== draft || draft.saving || revision !== draft.revision) return
+      this.forgetConnectionDraft()
+      this.refreshConnection()
+    }, $("ui.connection_draft.discard"), $("ui.connection_draft.keep")).open()
+  }
+
+  private async saveConnection(draft: ConnectionDraft, vault?: string): Promise<boolean> {
+    if (draft.saving || this.draft !== draft || !draft.current() || !!this.plugin.connectionTargetBlocked !== !!this.recoveryMatch) {
+      showSyncNotice($(this.plugin.connectionTargetBlocked ? "ui.connection_draft.blocked" : "ui.connection_draft.stale"))
+      this.refreshConnection()
+      return false
+    }
+    const target = normalizeConnection({ ...draft.fields, vault: vault ?? draft.fields.vault })
+    if (!validConnection(target)) {
+      showSyncNotice($("ui.connection_draft.invalid"))
+      return false
+    }
+    draft.saving = true
+    this.refreshConnection()
+    try {
+      if (this.recoveryMatch) await this.plugin.recoverConnectionTarget(target, this.recoveryMatch, draft.current)
+      else if (vault !== undefined) await updateVaultName(this.plugin, vault, draft.current)
+      else await this.plugin.applyConnectionTarget(target, draft.current)
+      if (this.draft === draft) this.forgetConnectionDraft()
+      showSyncNotice($("ui.connection_draft.saved"))
+      return true
+    } catch {
+      showSyncNotice($(this.plugin.connectionTargetBlocked ? "ui.connection_draft.blocked" : "ui.connection_draft.failed"))
+      return false
+    } finally {
+      draft.saving = false
+      this.refreshConnection()
+    }
+  }
+
   hide(): void {
+    this.closeConnectionEditor()
     this.blogStatusReqSeq++
+    this.closeTabMenu()
     if (this.blogFollowupTimer !== null) {
       window.clearTimeout(this.blogFollowupTimer)
       this.blogFollowupTimer = null
     }
-    this.roots.forEach((root) => root.unmount())
-    this.roots = []
+    this.unmountRoots()
     this.component.unload()
   }
 
@@ -334,11 +495,18 @@ export class SettingTab extends PluginSettingTab {
   }
 
   display(): void {
+    this.connectionVisible = true
+    if (this.tokenInput) {
+      this.tokenInput.type = "password"
+      this.tokenInput.value = ""
+      this.tokenInput = undefined
+    }
     this.component.load()
     const { containerEl: set } = this
 
-    // 记录当前的滚动位置 / Record current scroll position
+    // 记录当前的滚动位置与上一个视图模式 / Record current scroll position and previous view mode
     const savedScrollTop = set.scrollTop
+    let prevViewMode = this.lastViewMode
 
     // 1. 初始化基础布局结构 (仅在首次或容器被清空时)
     const headerEl = set.querySelector(".fns-setting-tab-header") as HTMLElement
@@ -352,6 +520,7 @@ export class SettingTab extends PluginSettingTab {
       this.renderHeader(set)
       this.contentEl = set.createDiv("fns-setting-tab-content")
       this.lastViewMode = "" // 重置模式以强制重新渲染内容
+      prevViewMode = "" // 重置模式以强制从顶部开始渲染
     } else {
       // 如果结构已存在，则同步更新 Header 的选中状态 (避免 Tab 无法切换的视觉错觉)
       this.updateHeaderSelection(headerEl)
@@ -386,6 +555,7 @@ export class SettingTab extends PluginSettingTab {
 
     // 3. 根据搜索状态或标签页渲染内容
     const currentMode = this.searchQuery ? "SEARCH" : this.activeTab
+    const searchQueryChanged = currentMode === "SEARCH" && this.lastSearchQuery !== this.searchQuery
 
     // 关键修正：每次 display 时都清空并重新渲染，除非是在极高频的搜索过滤中
     // 之前因为判断 lastViewMode 导致重新打开窗口时内容为空
@@ -423,38 +593,116 @@ export class SettingTab extends PluginSettingTab {
       }
     }
     this.lastViewMode = currentMode
+    this.lastSearchQuery = this.searchQuery
 
     // 4. 执行搜索过滤 (如果是搜索模式)
     if (this.searchQuery) {
       this.applySearchFilter(contentEl)
     }
 
-    // 还原滚动位置 / Restore scroll position
-    set.scrollTop = savedScrollTop
+    // 仅在同一视图模式下还原滚动位置；切换标签或搜索模式时归零
+    // Only restore scroll position when staying in the same view mode; reset to 0 on tab switch
+    const targetScrollTop = prevViewMode === currentMode && !searchQueryChanged ? savedScrollTop : 0
+    set.scrollTop = targetScrollTop
     window.requestAnimationFrame(() => {
-      set.scrollTop = savedScrollTop
+      if (this.contentEl === contentEl && this.lastViewMode === currentMode && contentEl.isConnected) {
+        set.scrollTop = targetScrollTop
+      }
     })
+  }
+
+  private scrollTabIntoView(el: HTMLElement) {
+    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true
+    el.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", inline: "center", block: "nearest" })
   }
 
   private updateHeaderSelection(headerEl: HTMLElement) {
     const tabs = headerEl.querySelectorAll(".fns-setting-tab-item")
     tabs.forEach((tabEl) => {
       const el = tabEl as HTMLElement
-      if (el.dataset.tabId === this.activeTab && !this.searchQuery) {
+      const isCurrentTab = el.dataset.tabId === this.activeTab
+      const selected = isCurrentTab && !this.searchQuery
+      el.setAttribute("aria-selected", String(selected))
+      // 搜索模式下保留当前 Tab 的键盘焦点入口 / Keep current tab keyboard-focusable while searching
+      el.tabIndex = isCurrentTab ? 0 : -1
+      if (selected) {
         el.addClass("is-active")
-        el.setAttribute("aria-selected", "true")
-        el.tabIndex = 0
         // 确保选中的 Tab 可见
-        el.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" })
+        this.scrollTabIntoView(el)
       } else {
         el.removeClass("is-active")
-        el.setAttribute("aria-selected", "false")
-        el.tabIndex = -1
       }
     })
+    const picker = headerEl.querySelector<HTMLElement>(".fns-setting-tab-picker")
+    if (picker) this.updateMobilePicker(picker)
+  }
+
+  private getTabs(): { id: TabId; label: string; icon: string }[] {
+    const meta: Record<TabId, { labelKey: Parameters<typeof $>[0]; icon: string }> = {
+      GENERAL: { labelKey: "setting.tab.general", icon: "settings" },
+      DISPLAY: { labelKey: "setting.tab.display", icon: "palette" },
+      REMOTE: { labelKey: "setting.tab.remote", icon: "server" },
+      SYNC: { labelKey: "setting.tab.sync", icon: "refresh-cw" },
+      SHORTCUT: { labelKey: "setting.tab.shortcut", icon: "keyboard" },
+      CLOUD: { labelKey: "setting.tab.cloud", icon: "cloud" },
+      BLOG: { labelKey: "setting.tab.blog", icon: "newspaper" },
+      DEBUG: { labelKey: "setting.tab.debug", icon: "bug" },
+    }
+    return SETTING_TAB_ORDER.map((id) => ({ id, label: $(meta[id].labelKey), icon: meta[id].icon }))
+  }
+
+  private prepareTab(tabId: TabId) {
+    this.searchQuery = "" // 切换标签时清空搜索 / Clear search when switching tabs
+    if (this.searchComponent) this.searchComponent.setValue("")
+    this.activeTab = tabId
+  }
+
+  private selectTab(tabId: TabId) {
+    this.prepareTab(tabId)
+    this.refresh()
+  }
+
+  private closeTabMenu() {
+    this.tabMenuToggle.dispose()
+  }
+
+  private updateMobilePicker(picker: HTMLElement) {
+    const tabs = this.getTabs()
+    const tab = tabs.find((item) => item.id === this.activeTab) ?? tabs[0]
+    const iconEl = picker.querySelector<HTMLElement>(".fns-setting-tab-icon")
+    if (iconEl) {
+      iconEl.empty()
+      setIcon(iconEl, tab.icon)
+    }
+    const labelEl = picker.querySelector<HTMLElement>(".fns-setting-tab-picker-label")
+    if (labelEl) labelEl.setText(tab.label)
+  }
+
+  private openTabMenu(picker: HTMLElement) {
+    if (this.tabMenuToggle.consumeToggleClose(picker)) {
+      picker.setAttribute("aria-expanded", "false")
+      return
+    }
+    const menu = new Menu()
+    this.tabMenuToggle.track(menu, picker, () => {
+      picker.setAttribute("aria-expanded", "false")
+    })
+    for (const tab of this.getTabs()) {
+      menu.addItem((item) =>
+        item
+          .setTitle(tab.label)
+          .setIcon(tab.icon)
+          .setChecked(!this.searchQuery && this.activeTab === tab.id)
+          .onClick(() => this.selectTab(tab.id)),
+      )
+    }
+    picker.setAttribute("aria-expanded", "true")
+    const rect = picker.getBoundingClientRect()
+    menu.showAtPosition({ x: rect.left, y: rect.bottom + 4, width: rect.width })
   }
 
   private unmountRoots() {
+    this.closeRuleEditors()
     this.roots.forEach((root) => {
       try {
         root.unmount()
@@ -471,20 +719,15 @@ export class SettingTab extends PluginSettingTab {
     const threshold = 50
 
     if (Math.abs(deltaX) > threshold && Math.abs(deltaX) > Math.abs(deltaY) * 1.5) {
-      const currentIndex = SETTING_TAB_ORDER.indexOf(this.activeTab)
+      const tabs: TabId[] = this.getTabs().map((tab) => tab.id)
+      const currentIndex = tabs.indexOf(this.activeTab)
 
       if (deltaX > 0) {
         // Swipe right -> Previous tab
-        if (currentIndex > 0) {
-          this.activeTab = SETTING_TAB_ORDER[currentIndex - 1]
-          this.refresh()
-        }
+        if (currentIndex > 0) this.selectTab(tabs[currentIndex - 1])
       } else {
         // Swipe left -> Next tab
-        if (currentIndex < SETTING_TAB_ORDER.length - 1) {
-          this.activeTab = SETTING_TAB_ORDER[currentIndex + 1]
-          this.refresh()
-        }
+        if (currentIndex < tabs.length - 1) this.selectTab(tabs[currentIndex + 1])
       }
     }
   }
@@ -492,6 +735,7 @@ export class SettingTab extends PluginSettingTab {
   private renderSearch(containerEl: HTMLElement) {
     const searchContainer = containerEl.createDiv("fns-setting-search-container")
     const search = new SearchComponent(searchContainer).setPlaceholder($("setting.search.placeholder")).setValue(this.searchQuery)
+    search.inputEl.setAttribute("aria-label", $("setting.search.placeholder"))
 
     this.searchComponent = search
 
@@ -533,7 +777,9 @@ export class SettingTab extends PluginSettingTab {
       // 对于其他 div (如 React 渲染的容器)，检查其整体文本内容
       const otherText = item.classList.contains("setting-item") ? "" : item.textContent?.toLowerCase() || ""
 
-      if (name.includes(query) || desc.includes(query) || otherText.includes(query)) {
+      const paste = (item.classList.contains("fast-note-sync-settings") || item.classList.contains("fns-draft-editor")) &&
+        $("setting.remote.paste_config").toLowerCase().includes(query)
+      if (name.includes(query) || desc.includes(query) || otherText.includes(query) || paste) {
         item.removeClass("fns-hidden")
         hasVisibleItem = true
       } else {
@@ -566,80 +812,81 @@ export class SettingTab extends PluginSettingTab {
     containerEl.querySelectorAll(".fns-setting-no-results").forEach((el) => el.remove())
 
     if (!hasVisibleItem) {
-      containerEl.createDiv("fns-setting-no-results").setText("No results found.")
+      containerEl.createDiv({ cls: "fns-setting-no-results", attr: { role: "status" } }).setText($("ui.setting.no_results"))
     }
   }
 
   private renderHeader(containerEl: HTMLElement) {
-    const headerEl = containerEl.createDiv("fns-setting-tab-header")
-    headerEl.setAttribute("role", "tablist")
+    this.closeTabMenu()
+    const headerEl = containerEl.createDiv({ cls: "fns-setting-tab-header" })
 
-    const tabLabels: Record<TabId, string> = {
-      GENERAL: $("setting.tab.general"),
-      DISPLAY: $("setting.tab.display"),
-      REMOTE: $("setting.tab.remote"),
-      SYNC: $("setting.tab.sync"),
-      SHORTCUT: $("setting.tab.shortcut"),
-      CLOUD: $("setting.tab.cloud"),
-      BLOG: $("setting.tab.blog"),
-      DEBUG: $("setting.tab.debug"),
-    }
-    const tabs = SETTING_TAB_ORDER.map((id) => ({ id, label: tabLabels[id] }))
+    // 1. 窄屏下拉菜单（窗口宽度 <= 720px 显示，宽屏走顶栏）
+    // Narrow-viewport dropdown picker (shown when window width <= 720px; wide viewports use top bar)
+    const picker = headerEl.createEl("button", {
+      cls: "fns-setting-tab-picker",
+      attr: { type: "button", "aria-haspopup": "menu", "aria-expanded": "false" },
+    })
+    picker.createSpan({ cls: "fns-setting-tab-icon", attr: { "aria-hidden": "true" } })
+    picker.createSpan({ cls: "fns-setting-tab-picker-label" })
+    const chevron = picker.createSpan({ cls: "fns-setting-tab-picker-chevron", attr: { "aria-hidden": "true" } })
+    setIcon(chevron, "chevron-down")
+    this.updateMobilePicker(picker)
+    picker.onclick = () => this.openTabMenu(picker)
 
+    // 2. 宽屏顶栏（窗口宽度 > 720px 显示）
+    // Wide-viewport top tab bar (shown when window width > 720px)
+    const tabListEl = headerEl.createDiv({
+      cls: "fns-setting-tab-list",
+      attr: { role: "tablist", "aria-label": $("ui.menu.settings") },
+    })
+
+    const tabs = this.getTabs()
     let activeTabEl: HTMLElement | null = null
-    const tabEls: HTMLElement[] = []
 
-    const activateTab = (id: TabId) => {
-      this.searchQuery = "" // 切换标签时清空搜索
-      if (this.searchComponent) this.searchComponent.setValue("")
-      this.activeTab = id
-      this.refresh()
-    }
-
-    tabs.forEach((tab, idx) => {
-      const tabEl = headerEl.createDiv("fns-setting-tab-item")
-      tabEl.setText(tab.label)
+    tabs.forEach((tab) => {
+      const tabEl = tabListEl.createEl("button", {
+        cls: "fns-setting-tab-item",
+        attr: { type: "button", role: "tab" },
+      })
+      const iconEl = tabEl.createSpan({ cls: "fns-setting-tab-icon", attr: { "aria-hidden": "true" } })
+      setIcon(iconEl, tab.icon)
+      tabEl.createSpan({ cls: "fns-setting-tab-label", text: tab.label })
+      const selected = this.activeTab === tab.id && !this.searchQuery
+      tabEl.setAttribute("aria-selected", String(selected))
+      tabEl.tabIndex = this.activeTab === tab.id ? 0 : -1
       tabEl.dataset.tabId = tab.id // 设置标识用于后续更新状态
-      tabEl.setAttribute("role", "tab")
-      const isActive = this.activeTab === tab.id
-      tabEl.setAttribute("aria-selected", isActive ? "true" : "false")
-      tabEl.tabIndex = isActive ? 0 : -1
-      if (isActive) {
+      if (selected) {
         tabEl.addClass("is-active")
         activeTabEl = tabEl
       }
-      tabEl.onclick = () => {
-        activateTab(tab.id)
-      }
-      tabEl.addEventListener("keydown", (e: KeyboardEvent) => {
-        let nextIdx = -1
-        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length
-        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length
-        else if (e.key === "Home") nextIdx = 0
-        else if (e.key === "End") nextIdx = tabs.length - 1
-        else if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault()
-          activateTab(tab.id)
-          return
-        }
-        if (nextIdx !== -1) {
-          e.preventDefault()
-          activateTab(tabs[nextIdx].id)
-          tabEls[nextIdx]?.focus()
-        }
-      })
-      tabEls.push(tabEl)
+      tabEl.onclick = () => this.selectTab(tab.id)
     })
 
-    headerEl.scrollLeft = this.headerScrollLeft
-    headerEl.onscroll = () => {
-      this.headerScrollLeft = headerEl.scrollLeft
+    // 方向键 / Home / End 在标签间切换，符合 tablist 键盘惯例
+    // Arrow keys / Home / End move between tabs following tablist keyboard conventions
+    tabListEl.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
+      const ids = this.getTabs().map((tab) => tab.id)
+      let index = Math.max(0, ids.indexOf(this.activeTab))
+      if (event.key === "ArrowLeft") index = (index - 1 + ids.length) % ids.length
+      else if (event.key === "ArrowRight") index = (index + 1) % ids.length
+      else if (event.key === "Home") index = 0
+      else index = ids.length - 1
+      event.preventDefault()
+      const next = ids[index]
+      this.selectTab(next)
+      tabListEl.querySelector<HTMLElement>(`.fns-setting-tab-item[data-tab-id="${next}"]`)?.focus()
+    })
+
+    tabListEl.scrollLeft = this.headerScrollLeft
+    tabListEl.onscroll = () => {
+      this.headerScrollLeft = tabListEl.scrollLeft
     }
 
     if (activeTabEl) {
       window.requestAnimationFrame(() => {
         if (!activeTabEl) return
-        activeTabEl.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" })
+        this.scrollTabIntoView(activeTabEl)
       })
     }
   }
@@ -1293,16 +1540,30 @@ export class SettingTab extends PluginSettingTab {
   private renderRemoteSettings(set: HTMLElement) {
     new Setting(set).setDesc($("setting.remote.setup_desc")).setHeading().setClass("fast-note-sync-settings-tag-desc")
 
-    const apiSet = set.createDiv()
-    apiSet.addClass("fast-note-sync-settings")
-
+    if (this.draft && !this.draft.current() && !this.draft.saving) {
+      if (this.draft.dirty) showSyncNotice($("ui.connection_draft.stale"))
+      this.forgetConnectionDraft()
+    }
+    const draft = this.draft ??= new ConnectionDraft(this.plugin)
+    const editable = () => this.draft === draft && this.connectionVisible && !draft.saving && draft.current() &&
+      !!this.plugin.connectionTargetBlocked === !!this.recoveryMatch && !this.plugin.changingConnection
+    const apiSet = set.createDiv("fast-note-sync-settings")
     const root = createRoot(apiSet)
     this.roots.push(root)
-    // 预设一个小文本，防止被搜索逻辑判定为“空元素”而隐藏
-    apiSet.setText(" ")
-    window.setTimeout(() => {
-      root.render(<SettingsView plugin={this.plugin} />)
-    }, 50)
+    const preparePaste = () => {
+      const revision = draft.revision
+      return (config: ConnectionTarget) => {
+        if (!this.roots.includes(root) || !editable() || draft.revision !== revision) return false
+        draft.edit(config)
+        apiInput.setValue(config.api)
+        tokenInput.setValue(config.apiToken)
+        vaultInput.setValue(config.vault)
+        mask(true)
+        update()
+        return true
+      }
+    }
+    root.render(<SettingsView plugin={this.plugin} preparePaste={preparePaste} />)
 
     // 连接测试 / 首次配置向导 / 脱敏故障诊断（只读或需确认，不自动改配置、不触发同步）
     // Connection test / setup wizard / sanitized fault diagnostics (read-only or confirmed;
@@ -1329,7 +1590,8 @@ export class SettingTab extends PluginSettingTab {
       .addButton((button) => {
         button.setButtonText($("ui.setup.open"))
         button.onClick(() => {
-          new SetupGuideModal(this.plugin).open()
+          if (draft.dirty || draft.saving) showSyncNotice($("ui.connection_draft.pending"))
+          else new SetupGuideModal(this.plugin).open()
         })
       })
       .addButton((button) => {
@@ -1343,10 +1605,22 @@ export class SettingTab extends PluginSettingTab {
       })
 
     // 连接目标分叉阻断：分别展示两存储的公开信息；凭据只比较，不展示。
-    if (this.plugin.connectionTargetBlocked) {
+    if (this.plugin.connectionTargetBlocked && !this.recoveryMatch) {
       const warnEl = set.createDiv("fns-setting-warning");
       warnEl.setText($("setting.remote.connection_diverged_warning"));
       void this.plugin.getConnectionTargetComparison().then((comparison) => {
+        if (!this.plugin.connectionTargetBlocked || !this.roots.includes(root)) return;
+        if (comparison.usable && !comparison.usable.local && !comparison.usable.data) {
+          warnEl.setText($("ui.connection_draft.reenter_help"));
+          new Setting(set).addButton(btn => btn.setButtonText($("ui.connection_draft.reenter")).onClick(() => {
+            if (!this.plugin.connectionTargetBlocked || this.plugin.changingConnection || !this.roots.includes(root)) return;
+            this.forgetConnectionDraft();
+            this.draft = new ConnectionDraft(this.plugin, true);
+            this.recoveryMatch = comparison.matches;
+            this.refreshConnection();
+          }));
+          return;
+        }
         let localButton: ButtonComponent;
         let dataButton: ButtonComponent;
         for (const side of ["local", "data"] as const) {
@@ -1359,6 +1633,7 @@ export class SettingTab extends PluginSettingTab {
           row.addButton((btn) => {
             if (side === "local") localButton = btn;
             else dataButton = btn;
+            btn.setDisabled(comparison.usable?.[side] === false);
             btn.setButtonText($(`setting.remote.connection_diverged_use_${side}`)).setCta().onClick(() => {
               new ConfirmModal(
                 this.app,
@@ -1368,12 +1643,11 @@ export class SettingTab extends PluginSettingTab {
                   // 在途时立即锁住两侧按钮；后端仍保留幂等保护，双击不会重复保存或清理。
                   // Disable both sides immediately; the backend also rejects concurrent confirmations.
                   for (const button of [localButton, dataButton]) button.setDisabled(true);
-                  void this.plugin.confirmConnectionTarget(side).then((ok) => {
-                    showSyncNotice($(ok ? "setting.remote.connection_diverged_confirmed" : "setting.remote.connection_diverged_confirm_failed"));
-                    if (ok) (this as unknown as { display(): void }).display();
-                    else for (const button of [localButton, dataButton]) button.setDisabled(false);
-                  }).catch((e) => {
-                    dumpError("confirmConnectionTarget failed", e);
+                  void this.plugin.confirmConnectionTarget(side, comparison.matches).then((ok) => {
+                    showSyncNotice($(!ok ? "setting.remote.connection_diverged_confirm_failed" :
+                      this.plugin.websocket?.userDisabledSync ? "ui.connection_draft.saved" : "setting.remote.connection_diverged_confirmed"));
+                    this.refreshConnection();
+                  }).catch(() => {
                     showSyncNotice($("setting.remote.connection_diverged_confirm_failed"));
                     for (const button of [localButton, dataButton]) button.setDisabled(false);
                   });
@@ -1382,83 +1656,141 @@ export class SettingTab extends PluginSettingTab {
             });
           });
         }
-      }).catch((e) => dumpError("getConnectionTargetComparison failed", e));
+      }).catch(() => showSyncNotice($("ui.connection_draft.blocked")));
+      return;
     }
 
-    new Setting(set)
+    // Keep the three fields, status and actions together in search results, too.
+    const editor = set.createDiv("fns-draft-editor")
+    let apiInput: TextComponent
+    let vaultInput: TextComponent
+    let tokenInput: TextComponent
+    let reveal: ButtonComponent
+    let apply: ButtonComponent
+    let cancel: ButtonComponent
+    const mask = (hidden: boolean) => {
+      tokenInput.inputEl.type = hidden ? "password" : "text"
+      const label = $(hidden ? "ui.connection_draft.show" : "ui.connection_draft.hide")
+      reveal.setIcon(hidden ? "eye" : "eye-off").setTooltip(label)
+      reveal.buttonEl.setAttribute("aria-label", label)
+      reveal.buttonEl.setAttribute("aria-pressed", String(!hidden))
+    }
+    const update = () => {
+      const dirty = draft.dirty
+      const busy = draft.saving || this.plugin.changingConnection
+      apply.setDisabled(!editable() || !dirty)
+      cancel.setDisabled(busy || (!dirty && !this.recoveryMatch))
+      status.setText($(busy ? "ui.connection_draft.saving" : this.recoveryMatch ? "ui.connection_draft.reenter_help" : dirty ? "ui.connection_draft.pending" : "ui.connection_draft.hint"))
+      warning.toggleClass("fns-hidden", !draft.fields.api.trim().toLowerCase().startsWith("http://"))
+    }
+
+    new Setting(editor)
       .setClass("fns-setting-item-vertical")
       .setName($("setting.remote.api_url"))
-      .addText((text) =>
-        text
-          .setPlaceholder($("setting.remote.api_url_placeholder"))
-          .setValue(this.plugin.settings.api)
-          .onChange(async (value) => {
-            if (value != this.plugin.settings.api) {
-              this.plugin.wsSettingChange = true
-              this.plugin.settings.api = value
-              this.plugin.localStorageManager.clearSyncTime()
-              // 换服务器后旧目标的冲突记录不再适用：路径集合与元数据一并清掉
-              // Conflicts belong to the old target: clear the set and its metadata as well
-              await resetConflictRecords(this.plugin)
-              await this.plugin.saveAndReloadServices()
-            }
-          }),
-      )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.api_url_desc"))
+      .addText((text) => {
+        apiInput = text
+        text.inputEl.setAttribute("aria-label", $("setting.remote.api_url"))
+        text.setDisabled(!editable()).setPlaceholder($("setting.remote.api_url_placeholder")).setValue(draft.fields.api)
+          .onChange((api) => { draft.edit({ api }); update() })
+      })
+    this.setDescWithBreaks(editor.lastElementChild as HTMLElement, $("setting.remote.api_url_desc"))
+    const warning = editor.createDiv("fns-setting-warning")
+    warning.setText($("setting.remote.http_warning"))
 
-    if (this.plugin.settings.api && this.plugin.settings.api.toLowerCase().startsWith("http://")) {
-      const warningEl = set.createDiv("fns-setting-warning");
-      warningEl.setText($("setting.remote.http_warning"));
-    }
-
-    // 填写顺序刻意保持「服务地址 → 远端笔记库名 → 授权令牌」：
-    // 先确定库名再连上服务端，避免按本地文件夹名自动新建一个多余的库。
-    // Keep the order "server URL → remote vault name → token" so the vault name is chosen
-    // before the plugin connects, instead of auto-creating an extra library from the local folder name.
-    new Setting(set)
+    new Setting(editor)
       .setName($("setting.remote.vault_name"))
       .addText((text) => {
-        text
-          .setPlaceholder($("setting.remote.vault_name"))
-          .setValue(this.plugin.settings.vault);
+        vaultInput = text
+        text.setDisabled(!editable()).setPlaceholder($("setting.remote.vault_name")).setValue(draft.fields.vault)
+        text.inputEl.readOnly = true
+        text.inputEl.addClass("fns-clickable")
+        text.inputEl.setAttribute("role", "button")
+        text.inputEl.setAttribute("aria-haspopup", "dialog")
+        text.inputEl.setAttribute("aria-label", $("setting.remote.vault_name"))
+        const editVault = () => {
+          if (!editable()) return
+          const revision = draft.revision
+          // Editing a vault name may not implicitly submit an unrelated URL/token draft.
+          const stage = !!this.recoveryMatch || draft.dirty || !draft.fields.api || !draft.fields.apiToken
+          new VaultNameModal(this.app, draft.fields.vault, async (vault) => {
+            if (!editable() || revision !== draft.revision) {
+              showSyncNotice($("ui.connection_draft.stale"))
+              return false
+            }
+            if (stage) {
+              draft.edit({ vault })
+              text.setValue(vault)
+              update()
+              return true
+            }
+            return this.saveConnection(draft, vault)
+          }, stage).open()
+        }
+        text.inputEl.onclick = editVault
+        text.inputEl.addEventListener("keydown", event => {
+          if ((event.key === "Enter" || event.key === " ") && !event.isComposing) {
+            event.preventDefault()
+            editVault()
+          }
+        })
+      })
+    this.setDescWithBreaks(editor.lastElementChild as HTMLElement, $("setting.remote.vault_name_desc"))
 
-        text.inputEl.readOnly = true;
-        text.inputEl.addClass("fns-clickable");
-
-        text.inputEl.addEventListener("focus", () => {
-          text.inputEl.blur();
-        });
-
-        text.inputEl.onclick = () => {
-          new VaultNameModal(this.app, this.plugin.settings.vault, async (newValue) => {
-            await updateVaultName(this.plugin, newValue);
-            text.setValue(newValue);
-            showSyncNotice($("setting.debug.clear_cache_success") || "Sync cache cleared successfully");
-          }).open();
-        };
-      });
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.vault_name_desc"))
-
-    new Setting(set)
+    new Setting(editor)
       .setClass("fns-setting-item-vertical")
       .setName($("setting.remote.api_token"))
-      .addText((text) =>
-        text
-          .setPlaceholder($("setting.remote.api_token_placeholder"))
-          .setValue(this.plugin.settings.apiToken)
-          .onChange(async (value) => {
-            if (value != this.plugin.settings.apiToken) {
-              this.plugin.wsSettingChange = true
-              this.plugin.settings.apiToken = value
-              this.plugin.localStorageManager.clearSyncTime()
-              // 换账号/令牌后旧作用域的冲突记录不再适用
-              // Conflicts belong to the old scope: clear the set and its metadata as well
-              await resetConflictRecords(this.plugin)
-              await this.plugin.saveAndReloadServices()
-            }
-          }),
-      )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.api_token_desc"))
+      .addText((text) => {
+        tokenInput = text
+        this.tokenInput = text.inputEl
+        text.inputEl.type = "password"
+        text.inputEl.spellcheck = false
+        text.inputEl.autocomplete = "off"
+        text.inputEl.setAttribute("aria-label", $("setting.remote.api_token"))
+        text.setDisabled(!editable()).setPlaceholder($("setting.remote.api_token_placeholder")).setValue(draft.fields.apiToken)
+          .onChange((apiToken) => { draft.edit({ apiToken }); update() })
+      })
+      .addButton((button) => {
+        reveal = button
+        button.setDisabled(!editable()).onClick(() => mask(tokenInput.inputEl.type !== "password"))
+        mask(true)
+      })
+    this.setDescWithBreaks(editor.lastElementChild as HTMLElement, $("setting.remote.api_token_desc"))
+
+    const status = editor.createDiv({ cls: "fns-draft-message", attr: { role: "status", "aria-live": "polite" } })
+    new Setting(editor)
+      .setClass("fns-draft-actions")
+      .addButton((button) => {
+        cancel = button
+        button.setButtonText($("ui.button.cancel")).onClick(() => {
+          if (draft.saving || draft !== this.draft) return
+          this.forgetConnectionDraft()
+          this.refreshConnection()
+        })
+      })
+      .addButton((button) => {
+        apply = button
+        button.setButtonText($("ui.connection_draft.apply")).setCta().onClick(() => {
+          if (!editable() || !draft.dirty) return
+          const target = normalizeConnection(draft.fields)
+          const old = normalizeConnection(this.plugin.settings)
+          if (this.recoveryMatch && validConnection(target)) {
+            const revision = draft.revision
+            new ConfirmModal(this.app, $("ui.connection_draft.reenter"), $("ui.connection_draft.reenter_confirm"), () => {
+              if (editable() && revision === draft.revision && this.recoveryMatch) void this.saveConnection(draft)
+            }).open()
+          } else if (validConnection(target) && target.api !== old.api && target.apiToken === old.apiToken) {
+            // Applying a URL alone sends the saved credential to a different endpoint.
+            const revision = draft.revision
+            new ConfirmModal(this.app, $("ui.connection_draft.apply"), $("ui.connection_draft.reuse_token"), () => {
+              if (editable() && revision === draft.revision) void this.saveConnection(draft)
+              else showSyncNotice($("ui.connection_draft.stale"))
+            }).open()
+          } else {
+            void this.saveConnection(draft)
+          }
+        })
+      })
+    update()
 
     new Setting(set).setName($("setting.remote.auto_redirect")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.autoRedirectEnabled).onChange(async (value) => {
@@ -1515,166 +1847,40 @@ export class SettingTab extends PluginSettingTab {
   private renderShortcutSettings(set: HTMLElement) {
     new Setting(set).setDesc($("setting.shortcut.title_desc")).setHeading().setClass("fast-note-sync-settings-tag-desc")
 
-    const shortcutSetting = new Setting(set).setName($("setting.shortcut.open_log")).setDesc($("setting.shortcut.open_log_desc"))
-
-    const displayShortcut = (val: string) => {
-      if (!val) return ""
-      let display = val
-      if (Platform.isMacOS) {
-        display = display.replace(/Mod/g, "Cmd").replace(/Ctrl/g, "Control")
-      } else {
-        display = display.replace(/Mod/g, "Ctrl")
-      }
-      return display
+    const onReset = () => {
+      this.lastViewMode = "" // 强制重新渲染内容
+      this.refresh()
     }
 
-    shortcutSetting.addText((text) => {
-      text.setPlaceholder("Ctrl+Shift+Q").setValue(displayShortcut(this.plugin.getCommandHotkey("open-sync-log")))
+    bindShortcutSetting(
+      set,
+      this.plugin,
+      $("setting.shortcut.open_log"),
+      $("setting.shortcut.open_log_desc"),
+      "open-sync-log",
+      "Mod+Shift+Q",
+      onReset,
+    )
 
-      text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-        void (async () => {
-          e.preventDefault()
-          e.stopPropagation()
+    bindShortcutSetting(
+      set,
+      this.plugin,
+      $("setting.shortcut.open_menu"),
+      $("setting.shortcut.open_menu_desc"),
+      "open-sync-menu",
+      "Mod+Shift+W",
+      onReset,
+    )
 
-          const modifiers = []
-          if (e.ctrlKey) modifiers.push(Platform.isMacOS ? "Control" : "Ctrl")
-          if (e.metaKey) modifiers.push(Platform.isMacOS ? "Cmd" : "Meta")
-          if (e.altKey) modifiers.push("Alt")
-          if (e.shiftKey) modifiers.push("Shift")
-
-          let key = e.key
-          if (["Control", "Meta", "Alt", "Shift"].includes(key)) {
-            key = ""
-          }
-
-          if (modifiers.length > 0 || key) {
-            let shortcutStr = modifiers.join("+")
-            if (key) {
-              if (shortcutStr) shortcutStr += "+"
-              shortcutStr += key.toUpperCase()
-            }
-
-            let storageStr = shortcutStr
-            if (Platform.isMacOS) {
-              storageStr = storageStr.replace(/Cmd/g, "Mod").replace(/Control/g, "Ctrl")
-            } else {
-              storageStr = storageStr.replace(/Ctrl/g, "Mod")
-            }
-
-            text.setValue(shortcutStr)
-            await this.plugin.setCommandHotkey("open-sync-log", storageStr)
-          }
-        })();
-      })
-    })
-
-    shortcutSetting.addButton((btn) => {
-      btn.setButtonText($("ui.button.reset")).onClick(async () => {
-        await this.plugin.setCommandHotkey("open-sync-log", "Ctrl+Shift+Q")
-        this.lastViewMode = "" // 强制重新渲染内容
-        this.refresh()
-      })
-    })
-
-    const menuShortcutSetting = new Setting(set).setName($("setting.shortcut.open_menu")).setDesc($("setting.shortcut.open_menu_desc"))
-
-    menuShortcutSetting.addText((text) => {
-      text.setPlaceholder("Ctrl+Shift+W").setValue(displayShortcut(this.plugin.getCommandHotkey("open-sync-menu")))
-
-      text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-        void (async () => {
-          e.preventDefault()
-          e.stopPropagation()
-
-          const modifiers = []
-          if (e.ctrlKey) modifiers.push(Platform.isMacOS ? "Control" : "Ctrl")
-          if (e.metaKey) modifiers.push(Platform.isMacOS ? "Cmd" : "Meta")
-          if (e.altKey) modifiers.push("Alt")
-          if (e.shiftKey) modifiers.push("Shift")
-
-          let key = e.key
-          if (["Control", "Meta", "Alt", "Shift"].includes(key)) {
-            key = ""
-          }
-
-          if (modifiers.length > 0 || key) {
-            let shortcutStr = modifiers.join("+")
-            if (key) {
-              if (shortcutStr) shortcutStr += "+"
-              shortcutStr += key.toUpperCase()
-            }
-
-            let storageStr = shortcutStr
-            if (Platform.isMacOS) {
-              storageStr = storageStr.replace(/Cmd/g, "Mod").replace(/Control/g, "Ctrl")
-            } else {
-              storageStr = storageStr.replace(/Ctrl/g, "Mod")
-            }
-
-            text.setValue(shortcutStr)
-            await this.plugin.setCommandHotkey("open-sync-menu", storageStr)
-          }
-        })();
-      })
-    })
-
-    menuShortcutSetting.addButton((btn) => {
-      btn.setButtonText($("ui.button.reset")).onClick(async () => {
-        await this.plugin.setCommandHotkey("open-sync-menu", "Ctrl+Shift+W")
-        this.lastViewMode = "" // 强制重新渲染内容
-        this.refresh()
-      })
-    })
-
-    const settingShortcutSetting = new Setting(set).setName($("setting.shortcut.open_settings")).setDesc($("setting.shortcut.open_settings_desc"))
-
-    settingShortcutSetting.addText((text) => {
-      text.setPlaceholder("Ctrl+Shift+S").setValue(displayShortcut(this.plugin.getCommandHotkey("open-settings")))
-
-      text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-        void (async () => {
-          e.preventDefault()
-          e.stopPropagation()
-
-          const modifiers = []
-          if (e.ctrlKey) modifiers.push(Platform.isMacOS ? "Control" : "Ctrl")
-          if (e.metaKey) modifiers.push(Platform.isMacOS ? "Cmd" : "Meta")
-          if (e.altKey) modifiers.push("Alt")
-          if (e.shiftKey) modifiers.push("Shift")
-
-          let key = e.key
-          if (["Control", "Meta", "Alt", "Shift"].includes(key)) {
-            key = ""
-          }
-
-          if (modifiers.length > 0 || key) {
-            let shortcutStr = modifiers.join("+")
-            if (key) {
-              if (shortcutStr) shortcutStr += "+"
-              shortcutStr += key.toUpperCase()
-            }
-
-            let storageStr = shortcutStr
-            if (Platform.isMacOS) {
-              storageStr = storageStr.replace(/Cmd/g, "Mod").replace(/Control/g, "Ctrl")
-            } else {
-              storageStr = storageStr.replace(/Ctrl/g, "Mod")
-            }
-
-            text.setValue(shortcutStr)
-            await this.plugin.setCommandHotkey("open-settings", storageStr)
-          }
-        })();
-      })
-    })
-
-    settingShortcutSetting.addButton((btn) => {
-      btn.setButtonText($("ui.button.reset")).onClick(async () => {
-        await this.plugin.setCommandHotkey("open-settings", "Ctrl+Shift+S")
-        this.lastViewMode = "" // 强制重新渲染内容
-        this.refresh()
-      })
-    })
+    bindShortcutSetting(
+      set,
+      this.plugin,
+      $("setting.shortcut.open_settings"),
+      $("setting.shortcut.open_settings_desc"),
+      "open-settings",
+      "Mod+Shift+S",
+      onReset,
+    )
   }
 
   private renderSyncSettings(set: HTMLElement) {
@@ -1807,18 +2013,7 @@ export class SettingTab extends PluginSettingTab {
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.concurrency_control_desc"))
 
     if (this.plugin.settings.concurrencyControlEnabled) {
-      new Setting(set).setName($("setting.sync.max_concurrency")).addSlider((slider) =>
-        slider
-          .setLimits(1, 200, 1)
-          .setValue(this.plugin.settings.maxConcurrentUploads)
-          .onChange(async (value) => {
-            if (value != this.plugin.settings.maxConcurrentUploads) {
-              this.plugin.settings.maxConcurrentUploads = value
-              this.plugin.menuManager.refreshConcurrencyIndicator()
-              await this.plugin.saveAndReloadServices("maxConcurrentUploads")
-            }
-          }),
-      )
+      bindConcurrencyLimit(new Setting(set), this.plugin)
       this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.max_concurrency_desc"))
     }
 
@@ -1893,6 +2088,7 @@ export class SettingTab extends PluginSettingTab {
       () => parseRules(this.plugin.settings.syncExcludeFolders),
       async (rules) => {
         this.plugin.settings.syncExcludeFolders = JSON.stringify(rules)
+        if (this.plugin.unloaded) return this.plugin.saveSettings()
         await this.plugin.saveAndReloadServices()
       },
       true,
@@ -1900,6 +2096,7 @@ export class SettingTab extends PluginSettingTab {
       $("setting.sync.exclude_placeholder"),
       $("ui.button.edit_exclude"),
       true,
+      { exclusionPreview: true },
     )
 
     this.addRuleSetting(
@@ -1909,6 +2106,7 @@ export class SettingTab extends PluginSettingTab {
       () => parseRules(this.plugin.settings.syncExcludeExtensions),
       async (rules) => {
         this.plugin.settings.syncExcludeExtensions = JSON.stringify(rules)
+        if (this.plugin.unloaded) return this.plugin.saveSettings()
         await this.plugin.saveAndReloadServices()
       },
       false,
@@ -1924,6 +2122,7 @@ export class SettingTab extends PluginSettingTab {
       () => parseRules(this.plugin.settings.syncExcludeWhitelist),
       async (rules) => {
         this.plugin.settings.syncExcludeWhitelist = JSON.stringify(rules)
+        if (this.plugin.unloaded) return this.plugin.saveSettings()
         await this.plugin.saveAndReloadServices()
       },
       true,
@@ -1945,6 +2144,7 @@ export class SettingTab extends PluginSettingTab {
         if (changed) {
           this.plugin.localStorageManager.setMetadata("lastConfigSyncTime", 0)
         }
+        if (this.plugin.unloaded) return this.plugin.saveSettings()
         await this.plugin.saveAndReloadServices(changed ? "configSyncOtherDirs" : "")
       },
       false,
@@ -2623,7 +2823,7 @@ ${$("setting.traffic.network_unknown_hint")}`
       descEl.empty()
       descEl.addClass("fns-setting-desc-markdown")
       // 动态替换配置目录占位符 / Dynamically replace config directory placeholder
-      const finalDesc = desc.replace(/\$\{configDir\}/g, this.app.vault.configDir);
+      const finalDesc = desc.replace(/\$\{configDir\}/g, () => this.app.vault.configDir);
       void MarkdownRenderer.render(this.app, finalDesc, descEl, "", this.component)
     }
   }
@@ -2700,11 +2900,15 @@ ${$("setting.traffic.network_unknown_hint")}`
     inlineContainer.hide()
 
     const defaultEditBtnText = editButtonText || $("ui.button.edit_rule")
+    let inlineEditor: RuleEditor | null = null
 
     setting.addButton((btn) => {
       btn.setButtonText(defaultEditBtnText).onClick(() => {
         if (Platform.isMobile) {
-          if (inlineContainer.isShown()) {
+          if (inlineEditor) {
+            inlineEditor.unload()
+            this.inlineRules.delete(inlineEditor)
+            inlineEditor = null
             inlineContainer.hide()
             btn.setButtonText(defaultEditBtnText)
             inlineContainer.empty()
@@ -2712,11 +2916,15 @@ ${$("setting.traffic.network_unknown_hint")}`
             inlineContainer.show()
             btn.setButtonText($("ui.button.collapse") || "收起")
             const editor = new RuleEditor(inlineContainer, this.app, name, "", getRules(), onSave, showCaseSensitive, addButtonText, inputPlaceholder, usePathSuggest, pathSuggestOptions)
+            inlineEditor = editor
+            this.inlineRules.add(editor)
             editor.load()
             editor.render()
           }
         } else {
-          new RuleEditorModal(this.app, name, desc, getRules(), onSave, showCaseSensitive, addButtonText, inputPlaceholder, usePathSuggest, pathSuggestOptions).open()
+          this.ruleModal?.close()
+          this.ruleModal = new RuleEditorModal(this.app, name, desc, getRules(), onSave, showCaseSensitive, addButtonText, inputPlaceholder, usePathSuggest, pathSuggestOptions)
+          this.ruleModal.open()
         }
       })
     })
@@ -2801,14 +3009,16 @@ export class InputModal extends Modal {
  * 优雅的原生库名输入模态框，用于点击库名输入框时弹出进行修改
  */
 export class VaultNameModal extends Modal {
-  private onSubmit: (value: string) => Promise<void> | void;
+  private onSubmit: (value: string) => Promise<boolean | void> | void;
+  private saving = false;
   private currentValue: string;
   private inputEl: HTMLInputElement;
 
   constructor(
     app: App,
     currentValue: string,
-    onSubmit: (value: string) => Promise<void> | void
+    onSubmit: (value: string) => Promise<boolean | void> | void,
+    private stage = false,
   ) {
     super(app);
     this.currentValue = currentValue;
@@ -2820,7 +3030,7 @@ export class VaultNameModal extends Modal {
     titleEl.setText($("setting.remote.vault_name_confirm_title") || "确认修改远端笔记库名");
 
     contentEl.createEl("p", {
-      text: $("setting.remote.vault_name_confirm_desc") || "修改远端笔记库名将会清空本地同步时间缓存，并在下一次同步时重新同步所有笔记。确定要修改吗？",
+      text: $(this.stage ? "ui.connection_draft.stage_vault" : "setting.remote.vault_name_confirm_desc"),
       cls: "fns-modal-desc"
     });
 
@@ -2837,7 +3047,7 @@ export class VaultNameModal extends Modal {
     this.inputEl.select();
 
     this.inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
         e.stopPropagation();
         void this.submit();
@@ -2847,7 +3057,7 @@ export class VaultNameModal extends Modal {
     const buttonContainer = contentEl.createDiv("fns-modal-button-container");
 
     const confirmBtn = buttonContainer.createEl("button", {
-      text: $("ui.button.confirm") || "确认"
+      text: $(this.stage ? "ui.connection_draft.fill" : "ui.button.confirm")
     });
     confirmBtn.addClass("mod-cta");
     confirmBtn.onclick = () => this.submit();
@@ -2858,15 +3068,36 @@ export class VaultNameModal extends Modal {
     cancelBtn.onclick = () => this.close();
   }
 
+  close() {
+    if (!this.saving) super.close();
+  }
+
   private async submit() {
+    if (this.saving) return;
     const val = this.inputEl.value.trim();
-    if (!val) {
-      showSyncNotice($("setting.remote.vault_name_empty") || "库名不能为空！");
+    if (!isValidSetupVaultName(val)) {
+      showSyncNotice($(val ? "ui.connection_draft.invalid" : "setting.remote.vault_name_empty"));
       return;
     }
-    this.close();
-    if (val !== this.currentValue) {
-      await this.onSubmit(val);
+    this.saving = true;
+    this.inputEl.disabled = true;
+    this.contentEl.setAttribute("aria-busy", "true");
+    const buttons = this.contentEl.querySelectorAll("button");
+    buttons.forEach(button => { button.disabled = true; });
+    try {
+      if (val !== this.currentValue && await this.onSubmit(val) === false) return;
+      this.saving = false;
+      this.close();
+    } catch {
+      showSyncNotice($("ui.connection_draft.failed"));
+    } finally {
+      if (this.saving) {
+        this.saving = false;
+        this.inputEl.disabled = false;
+        this.contentEl.setAttribute("aria-busy", "false");
+        buttons.forEach(button => { button.disabled = false; });
+        this.inputEl.focus();
+      }
     }
   }
 
